@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/GeiserX/vettarr/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat-square" alt="License: AGPL-3.0-or-later"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-%3E%3D3.12-blue?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+"></a>
+  <a href="https://owndata.club/projects/jellyfin/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 
 <p align="center"><strong>Send it a link, a post, a magnet, a torrent, a Seerr request or an AudioBookRequest request. Your rules decide whether it downloads.</strong></p>
