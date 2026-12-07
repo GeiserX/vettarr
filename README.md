@@ -12,7 +12,7 @@
 
 <p align="center"><strong>Send it a link, a post, a magnet, a torrent, a Seerr request or an AudioBookRequest request. Your rules decide whether it downloads.</strong></p>
 
-Licensed under the GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)).
+Licensed under the GNU Affero General Public License, version 3 or later ([LICENSE](https://github.com/GeiserX/vettarr/blob/main/LICENSE)).
 
 You see a film somewhere: a link a friend sends, a post in a Telegram group, a magnet, a `.torrent`, a request in Seerr. Send it to vettarr, or let vettarr watch the group. It looks the title up, checks it against the rules you wrote (age rating, how violent IMDb says it is, genres and keywords you never want, size, seeders, whether you already have it), and either downloads it, asks you first, or says no and tells you why. Films, series, books and magazines. Your trackers, your rules, your box.
 
@@ -62,9 +62,9 @@ The compose file publishes the UI on this machine only, because the example conf
 
 Secrets stay in the environment: any value in the file can be `${VAR}`, read at start from the container's environment (the compose file passes `.env`). `dry_run: true` turns every outside write into a recorded "would have", which is a safe way to try a new setup on real posts.
 
-[docs/CONFIG.md](docs/CONFIG.md) is the full reference for `config.yaml`. [docs/DEV.md](docs/DEV.md) covers running the web UI with demo data, the browser checks and the screenshots.
+[docs/CONFIG.md](https://github.com/GeiserX/vettarr/blob/main/docs/CONFIG.md) is the full reference for `config.yaml`. [docs/DEV.md](https://github.com/GeiserX/vettarr/blob/main/docs/DEV.md) covers running the web UI with demo data, the browser checks and the screenshots.
 
-## The IMDb parents guide
+### The IMDb parents guide
 
 The IMDb signals (`imdb.violence`, `imdb.nudity`, `imdb.profanity`, `imdb.frightening`, `imdb.alcohol`) come from IMDb's undocumented website API. IMDb's terms forbid automated access without its consent. Use them on a private, single-user instance only, at your own risk; they can stop working without notice. vettarr never proxies or redistributes IMDb data. A severity voted by fewer than `min_votes` people counts as missing. TMDB certifications by country are the licensed alternative, and the example config ships a rule on them.
 
@@ -90,7 +90,7 @@ vettarr demo-seed                fill an empty database with fake items
 
 `media-triage`, the command's old name, still runs the same program and says it has been renamed.
 
-## Database and upgrades
+### Database and upgrades
 
 Postgres 17 (the compose file runs one). The schema is managed with Alembic and upgraded on every start; migrations only add columns and tables. `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` come from the environment and default to `localhost`, `5432` and `vettarr`.
 
@@ -98,7 +98,21 @@ A setup that predates `config.yaml` and ran from environment variables alone sti
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Tests: `python -m unittest discover -s tests`.
+See [CONTRIBUTING.md](https://github.com/GeiserX/vettarr/blob/main/CONTRIBUTING.md). Tests: `python -m unittest discover -s tests`.
+
+## Support this project
+
+**Disclosure.** The links below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
+
+- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB): 20% off your first plan with code `ZETQINFOOMAB`, for a VPS for vettarr, its Postgres and your download stack.
+- [Railway](https://railway.com?referralCode=QfZlHJ): $20 of starter credit when you move to a paid plan, to host vettarr and its database as managed services.
+- [RapidSeedbox](https://members.rapidseedbox.com/aff.php?aff=2342): a managed seedbox with qBittorrent, a delivery target for approved downloads.
+
+See every offer and more ways to support GeiserX at [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
+
+[CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that runs passive-income apps on hardware you already have. What it earns depends on your country, ISP and hardware. Its sign-up links are referral links that also support these projects.
+
+A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
 
 ## Licence
 
