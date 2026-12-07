@@ -102,7 +102,7 @@ See [CONTRIBUTING.md](https://github.com/GeiserX/vettarr/blob/main/CONTRIBUTING.
 
 ## Support this project
 
-**Disclosure.** The links below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
+**Disclosure.** The links in the list below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
 
 - [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB): 20% off your first plan with code `ZETQINFOOMAB`, for a VPS for vettarr, its Postgres and your download stack.
 - [Railway](https://railway.com?referralCode=QfZlHJ): $20 of starter credit when you move to a paid plan, to host vettarr and its database as managed services.
