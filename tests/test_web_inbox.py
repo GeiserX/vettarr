@@ -322,14 +322,13 @@ class CardTests(unittest.TestCase):
     def test_an_item_without_a_title_is_not_searched(self) -> None:
         self.assertFalse(self.rows.card(self.rows.one(_S.PARSE_FAILED)).can_search)
 
-    def test_the_reject_dialog_says_what_happens_to_the_post_in_the_bot_s_words(self) -> None:
-        """It said "deleted or reacted to as its source's on_reject says" for every item."""
-        from vettarr.bot import handlers
-
-        for effect in ("delete", "react", "none"):
-            card = self.rows.card(self.rows.violent, on_reject=effect)
-            self.assertEqual(f"Reject this item? {card.reject_confirm}", handlers._REJECT_PROMPTS[effect])
-        self.assertEqual(self.rows.card(self.rows.violent, on_reject="delete").reject_confirm, "Its post will be deleted.")
+    def test_the_reject_dialog_says_what_happens_to_the_post(self) -> None:
+        """It said "deleted or reacted to as its source's on_reject says" for every item. The bot asks with the same line."""
+        for effect, said in (
+            ("delete", "Its post will be deleted."), ("react", "Its post will get a reaction."),
+            ("none", "Its post stays where it is."),
+        ):
+            self.assertEqual(self.rows.card(self.rows.violent, on_reject=effect).reject_confirm, said)
 
     def test_rejecting_a_post_nobody_could_read_keeps_it(self) -> None:
         unread = self.rows.card(self.rows.one(_S.PARSE_FAILED), on_reject="delete")
@@ -379,7 +378,8 @@ class CardTests(unittest.TestCase):
         self.assertEqual(cards.ago((NOW - timedelta(minutes=7)).replace(tzinfo=None), NOW), "7 min ago")
         self.assertEqual(cards.ago(NOW, NOW), "just now")
         self.assertEqual(cards.ago(None), "")
-        self.assertEqual(cards.stamp(datetime(2026, 10, 2, 9, 5, tzinfo=timezone.utc)), "2 Oct 2026, 09:05 UTC")
+        # On the server's clock, whatever it is where the test runs.
+        self.assertEqual(cards.stamp(datetime(2026, 10, 2, 9, 5).astimezone(timezone.utc)), "2 Oct 2026, 09:05")
 
 
 class DetailTests(unittest.TestCase):
@@ -1544,8 +1544,8 @@ class AuditCardTests(unittest.TestCase):
         self.assertTrue(cards.Card(self.item(_S.PARSE_FAILED, title=None), direct_add="magnet").can_approve)
         self.assertEqual(cards.Card(self.item(_S.PENDING_REVIEW)).reject_label, "Reject")
 
-    def test_an_item_in_error_offers_a_retry(self) -> None:
-        self.assertEqual(cards.Card(self.item(_S.ERROR)).approve_label, "Retry")
+    def test_an_approved_item_in_error_offers_a_retry(self) -> None:
+        self.assertEqual(cards.Card(self.item(_S.ERROR, reviewed_at=NOW)).approve_label, "Retry")
         self.assertEqual(cards.Card(self.item(_S.PENDING_REVIEW)).approve_label, "Approve")
 
     def test_a_claim_marker_is_never_shown_as_the_reason(self) -> None:

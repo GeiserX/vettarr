@@ -8,14 +8,15 @@ line, which the page shows as a toast.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
 from vettarr import actions
 from vettarr.checker import policy
-from vettarr.models import MediaType
+from vettarr.config import settings
+from vettarr.models import REVIEWABLE_STATUSES, MediaType
 from vettarr.web import cards, shell
 from vettarr.web.ui import ID_MAX, ItemId, ItemRoute, templates
 
@@ -54,17 +55,25 @@ async def index(request: Request, tab: str | None = None, page: str | None = Non
         "inbox": inbox,
         "media_types": [t.value for t in MediaType],
         "outcomes": policy.OUTCOMES,
+        # A new install: no item, and no source one could come from.
+        "no_source": not (inbox.counts["all"] or filters.any or settings.config.sources),
     })
 
 
-async def _rows(request: Request, ids: Sequence[int], *, oob: bool, headers: dict[str, str] | None = None):
+async def _rows(
+    request: Request, ids: Sequence[int], *, oob: bool,
+    headers: dict[str, str] | Callable[[list[cards.Card]], dict[str, str]] | None = None,
+):
     """The rows of ``ids`` as they are now, and the tab counts out of band.
 
     ``oob`` sends every row out of band too, for an answer to the bulk bar,
-    which has no row of its own to replace.
+    which has no row of its own to replace. ``headers`` may be made from the
+    rows, for an answer that says what they are now.
     """
     tab, filters = cards.where(request)
     loaded, counts = await cards.load_rows(ids, filters)
+    if callable(headers):
+        headers = headers(loaded)
     # With the tab, a row whose item has left it shrinks to one line.
     parts = [cards.render("partials/inbox_row.html", card=card, oob=oob, tab=tab) for card in loaded]
     parts.append(cards.render(
@@ -120,14 +129,31 @@ def _left_out(asked: int, done: int) -> str:
     return f" {left} {'was' if left == 1 else 'were'} left as {'it is' if left == 1 else 'they are'}: already decided or being processed."
 
 
+def _not_approved(ids: Sequence[int], done: Sequence[int], loaded: Sequence[cards.Card]) -> str:
+    """How many of the ticked items were not approved, and why."""
+    left = [card for card in loaded if card.id not in done]
+    rejected = sum(card.rejected_by_policy for card in left)
+    untitled = sum(card.item.status in REVIEWABLE_STATUSES and not card.can_approve for card in left)
+    said = ""
+    if rejected:
+        said += f" {rejected} left out: rejected by the policy. Use Approve anyway on the item itself."
+    if untitled:
+        said += f" {untitled} left out: no title to search for."
+    return said + _left_out(len(ids) - rejected - untitled, len(done))
+
+
 @router.post("/bulk/approve", response_class=HTMLResponse)
 async def bulk_approve(request: Request):
     ids = await _selected(request)
     if not ids:
         return HTMLResponse("Select at least one item.", status_code=422)
     done = await actions.approve_many(ids)
-    text = f"{actions.queued_word()} {len(done)} for download." + _left_out(len(ids), len(done))
-    return await _rows(request, ids, oob=True, headers=cards.announce(text, "ok" if done else "error"))
+
+    def said(loaded: list[cards.Card]) -> dict[str, str]:
+        text = f"{actions.queued_word()} {len(done)} for download." + _not_approved(ids, done, loaded)
+        return cards.announce(text, "ok" if done else "error")
+
+    return await _rows(request, ids, oob=True, headers=said)
 
 
 @router.post("/bulk/reject", response_class=HTMLResponse)

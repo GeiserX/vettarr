@@ -53,6 +53,7 @@ from vettarr.ingester import telegram_reader
 from vettarr.models import ItemStatus, MediaType
 from vettarr.searcher import search_service
 from vettarr.searcher.search_service import ItemRef
+from vettarr.web import cards
 from policy_fixture import FLAGGED_GENRE_ID
 from test_pipeline_auto_approve import (
     FakeResult,
@@ -1570,7 +1571,8 @@ class RejectWordingTests(unittest.TestCase):
         ):
             with self.subTest(effect=effect):
                 respond = mock.AsyncMock()
-                with mock.patch.object(ingest, "reject_effect", mock.AsyncMock(return_value=effect)), \
+                card = cards.Card(make_item("x", status=ItemStatus.PENDING_REVIEW), on_reject=effect)
+                with mock.patch.object(cards, "load_detail", mock.AsyncMock(return_value=cards.Detail(card))), \
                         mock.patch.object(handlers, "_respond", respond):
                     asyncio.run(handlers._handle_reject(object(), 1))
                 self.assertIn(phrase, respond.await_args.kwargs["text"])

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 from html import escape as _h
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import func, select
@@ -20,7 +21,7 @@ from telegram.ext import (
     filters,
 )
 
-from vettarr import actions, delivery, ingest
+from vettarr import actions, delivery, dryrun, events, ingest
 from vettarr.bot.keyboards import (
     confirm_reject_keyboard,
     review_keyboard,
@@ -40,6 +41,7 @@ from vettarr.models import (
     SeverityRating,
 )
 from vettarr.telegram_writes import GuardedBotRequest
+from vettarr.web import cards, words
 
 if TYPE_CHECKING:
     from vettarr.ingest import PostActions
@@ -137,7 +139,7 @@ def _auto_decision_line(item: MediaItem) -> str | None:
     if item.auto_decision is None:
         return None
     label = _AUTO_LABELS.get(item.auto_decision, item.auto_decision.value)
-    reasons = "; ".join(item.auto_reasons or [])
+    reasons = "; ".join(words.reason(r) for r in item.auto_reasons or [])
     return f"\n{label}" + (f"\n{_h(reasons)}" if reasons else "")
 
 
@@ -216,7 +218,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
 
     # A duplicate's reason is already the decision line above; say it once.
     if is_flagged and item.error_message and item.error_message not in (item.auto_reasons or []):
-        parts.append(f"\n\u26a0\ufe0f <b>Flagged:</b> {_h(item.error_message)}")
+        parts.append(f"\n\u26a0\ufe0f <b>Flagged:</b> {_h(words.reason(item.error_message))}")
 
     # Where approving sends it, when that is not the download client.
     going = delivery.where(item)
@@ -285,6 +287,48 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         )
 
 
+#: The most of a reason a message carries: Telegram takes 4096 characters.
+_REASON_MAX = 500
+
+
+@dryrun.about_item("item_id")
+async def _push_failure(item_id: int | None, payload: dict[str, Any]) -> None:
+    """Tell every reviewer, in one line, that an approved title did not arrive.
+
+    Never raises. Each reviewer is tried on their own and a flood limit is
+    waited out once, as ``ingest.held_for_review`` does for a review card.
+    """
+    try:
+        if not payload.get("reason") and item_id is not None:
+            async with async_session() as session:
+                item = await session.get(MediaItem, item_id)
+            payload = {**payload, "reason": cards.Card(item).failed if item is not None else None}
+        said = " ".join(cards.delivery_line(events.DELIVERY_FAILED, payload).split())
+        if len(said) > _REASON_MAX:
+            said = f"{said[:_REASON_MAX]}\u2026"
+        text = f"\u26a0\ufe0f <b>{_h(str(payload.get('title') or 'An approved item'))}</b>: {_h(said)}."
+        url = item_url(item_id) if item_id is not None else None
+        if url:
+            text += f' <a href="{_h(url)}">Open in vettarr</a>'
+        everyone = ingest.reviewers()
+    except Exception:
+        log.exception("Could not tell the reviewers that item %s failed", item_id)
+        return
+    for reviewer in everyone:
+        try:
+            try:
+                await _bot_app.bot.send_message(chat_id=reviewer, text=text, parse_mode="HTML")
+            except Exception as exc:
+                wait = ingest._retry_after(exc)
+                if wait is None:
+                    raise
+                await asyncio.sleep(wait)
+                await _bot_app.bot.send_message(chat_id=reviewer, text=text, parse_mode="HTML")
+        except Exception as exc:
+            # Not the reviewer's id: a log line names no person.
+            log.warning("Could not tell one reviewer that item %s failed: %s", item_id, type(exc).__name__)
+
+
 async def _send_next(chat_id: int) -> None:
     """Send the next pending-review item, if any."""
     item = await actions.next_for_review()
@@ -318,6 +362,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ItemStatus.AWAITING_DATA,
             ItemStatus.NO_MATCH,
             ItemStatus.PARSE_FAILED,
+            ItemStatus.ERROR,
             ItemStatus.IGNORED,
             ItemStatus.DOWNLOADING,
             ItemStatus.COMPLETED,
@@ -333,6 +378,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"  Waiting for content data: {counts.get('awaiting_data', 0)}",
         f"  No match: {counts.get('no_match', 0)}",
         f"  Parse failed: {counts.get('parse_failed', 0)}",
+        f"  Failed: {counts.get('error', 0)}",
         f"  Ignored (not media): {counts.get('ignored', 0)}",
         f"  Downloading: {counts.get('downloading', 0)}",
         f"  Completed: {counts.get('completed', 0)}",
@@ -473,18 +519,17 @@ async def _handle_approve(query, item_id: int) -> None:
     await _send_next(query.message.chat_id)
 
 
-# What the reviewer is asked before a rejection, by what it will do to the post.
-_REJECT_PROMPTS = {
-    "delete": "Reject this item? Its post will be deleted.",
-    "react": "Reject this item? Its post will get a reaction.",
-    "none": "Reject this item? Its post stays where it is.",
-}
-
-
 async def _handle_reject(query, item_id: int) -> None:
-    keyboard = confirm_reject_keyboard(item_id)
-    effect = await ingest.reject_effect(item_id)
-    await _respond(query, text=_REJECT_PROMPTS[effect], reply_markup=keyboard)
+    """Ask first, with the title and the words the web's dialog uses for what a rejection does."""
+    detail = await cards.load_detail(item_id)
+    if detail is None:
+        await _respond(query, text=actions.NOT_FOUND_MESSAGE)
+        return
+    card = detail.card
+    await _respond(
+        query, text=f"{card.reject_label} <b>{_h(card.title)}</b>? {_h(card.reject_confirm)}",
+        reply_markup=confirm_reject_keyboard(item_id),
+    )
 
 
 async def _handle_confirm_reject(query, item_id: int) -> None:
@@ -796,4 +841,5 @@ def create_bot_app(ingester: PostActions | None) -> Application:
     app.add_handler(MessageHandler(INTAKE_FILTER, on_message))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     ingest.set_review_pusher(_send_review)
+    events.set_failure_pusher(_push_failure)
     return app

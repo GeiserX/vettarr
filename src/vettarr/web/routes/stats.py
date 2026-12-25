@@ -25,7 +25,6 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import and_, func, not_, or_, select, text
 
 from vettarr import dryrun, events
-from vettarr.delivery import ABREQ, LABELS as TARGET_LABELS
 from vettarr.checker.policy import AUTO_APPROVE_OFF, SCOPE_LEAD
 from vettarr.config.runtime import get_config
 from vettarr.database import async_session
@@ -66,9 +65,7 @@ _AFTER_APPROVAL = frozenset({
 })
 
 
-def _local(at: datetime) -> datetime:
-    """An event's time on the server's clock (``TZ``), which is the operator's."""
-    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone()
+_local = cards.local
 
 
 # --- decisions ----------------------------------------------------------------
@@ -652,28 +649,9 @@ def _sentence(kind: str, payload: dict[str, Any]) -> str:
     if kind == events.BOT_ADDED:
         source = payload.get("source")
         return f"Added through the bot{' (' + str(source) + ')' if source else ''}."
-    target = str(payload.get("target") or "")
-    where = TARGET_LABELS.get(target, target)
-    note = str(payload.get("note") or "").rstrip(".")
-    failed = reason.rstrip(".")
-    if kind == events.DELIVERED:
-        return f"Handed to {where or 'its target'}."
-    if kind == events.COMPLETED:
-        if not where or target == "none":
-            return f"Done: {note}." if note else "Done."
-        if target == ABREQ:
-            return f"{where} handed it to its download client."
-        if note.startswith("assumed complete"):
-            return f"{note.capitalize()}."
-        return f"{where} has it: {note}." if note else f"{where} has it."
-    if kind == events.DELIVERY_FAILED:
-        if payload.get("retrying"):
-            return f"{where or 'The target'} could not be asked{': ' + failed if failed else ''}. It is tried again."
-        if not where or target == "none":
-            return f"It could not be delivered{': ' + failed if failed else ''}."
-        return f"{where} did not take it{': ' + failed if failed else ''}."
-    if kind == events.DECLINED:
-        return f"{failed}." if failed else "Its Seerr request was declined."
+    delivered = cards.delivery_line(kind, payload)
+    if delivered:
+        return f"{delivered}."
     if kind == events.WEBHOOK_TEST:
         source = payload.get("source")
         app = payload.get("app") or "Seerr"

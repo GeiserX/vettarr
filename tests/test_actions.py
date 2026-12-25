@@ -501,9 +501,9 @@ class SearchTests(ActionTestCase):
         self.assertEqual(ts.best_match_guid, "guid-1")
         self.assertEqual(result.message, "Found 2 releases.")
 
-    def test_nothing_found_is_no_match(self) -> None:
+    def test_nothing_found_for_an_approved_item_is_no_match(self) -> None:
         self.prowlarr.search.return_value = SearchResult(results=[])
-        item = make_item(self.store, 1)
+        item = make_item(self.store, 1, status=ItemStatus.ERROR, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.NO_MATCH)
@@ -520,9 +520,9 @@ class SearchTests(ActionTestCase):
         self.assertEqual([r["guid"] for r in result.releases], ["guid-3"])
         self.assertEqual(self.prowlarr.search.await_count, 2)
 
-    def test_prowlarr_down_is_an_error_the_item_shows(self) -> None:
+    def test_prowlarr_down_is_an_error_an_approved_item_shows(self) -> None:
         self.prowlarr.search.return_value = SearchResult(error="ConnectError")
-        item = make_item(self.store, 1)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertEqual(result.status, actions.Status.FAILED)
         self.assertEqual(item.status, ItemStatus.ERROR)
@@ -575,7 +575,7 @@ class SearchTests(ActionTestCase):
         """The worker's ItemRef carries the ids; a person's search asked by name alone,
         so the two could list different films of the same name."""
         self.prowlarr.search.return_value = SearchResult(results=[])
-        make_item(self.store, 1)
+        make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         self.store.put(ContentCheck(id=1, media_item_id=1, tmdb_id=603, imdb_id="tt0133093"))
         client, result = self.search_with_a_direct_provider(([], None))
         client.search_with_status.assert_called_once_with(
@@ -591,7 +591,7 @@ class SearchTests(ActionTestCase):
 
     def test_every_search_down_reads_as_it_does_for_the_worker(self) -> None:
         self.prowlarr.search.return_value = SearchResult(error="ConnectError")
-        item = make_item(self.store, 1)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         _, result = self.search_with_a_direct_provider(([], "session expired"))
         self.assertEqual(result.status, actions.Status.FAILED)
         self.assertEqual(item.status, ItemStatus.ERROR)

@@ -28,6 +28,7 @@ from vettarr import delivery, dryrun, ingest
 from vettarr.checker.policy import unread_torrent
 from vettarr.database import async_session
 from vettarr.models import (
+    OP_APPROVAL,
     OP_MANUAL_DOWNLOAD,
     OP_MANUAL_SEARCH,
     REVIEWABLE_STATUSES,
@@ -148,10 +149,31 @@ def _not_found(item_id: int, cls=ActionResult, message: str = NOT_FOUND_MESSAGE)
     return cls(item_id=item_id, status=Status.NOT_FOUND, message=message)
 
 
-def _approve_statement(item_ids: Iterable[int]):
+def _not_approvable(item: MediaItem) -> str:
+    """Why an item is not approved, by what it is: only what is being worked on is "being processed"."""
+    status = item.status
+    if status is ItemStatus.REJECTED:
+        return "This item was already rejected by a person." if item.reviewed_at else "This item was already rejected."
+    if status is ItemStatus.COMPLETED:
+        # A type `deliver` says none for is completed with nothing fetched.
+        fetched = delivery.request_kind(item.origin_key) or delivery.target_for(item.media_type) != delivery.NONE
+        if not fetched:
+            return "This item is already approved, and nothing is fetched for its type."
+        return "This item is already downloaded."
+    if status is ItemStatus.IGNORED:
+        return "This item was ignored: it is not media."
+    if status is ItemStatus.DOWNLOADING:
+        return "This item is already downloading."
+    if status is ItemStatus.APPROVED or (status is ItemStatus.SEARCHING and item.error_message == OP_APPROVAL):
+        return "This item is already approved."
+    return BUSY_MESSAGE
+
+
+def _approve_statement(item_ids: Iterable[int], *, overrule: bool = True):
     # A rejection the policy made is a person's to overrule: nobody has
     # looked at the item, and its post is still there. One a person made
-    # (`reviewed_at` is set) stays final.
+    # (`reviewed_at` is set) stays final. `overrule` is off for several at once:
+    # that takes a click on the item itself.
     rejected_by_policy = and_(
         MediaItem.status == ItemStatus.REJECTED,
         MediaItem.reviewed_at.is_(None),
@@ -161,7 +183,8 @@ def _approve_statement(item_ids: Iterable[int]):
         update(MediaItem)
         .where(
             MediaItem.id.in_(list(item_ids)),
-            or_(MediaItem.status.in_(REVIEWABLE_STATUSES), rejected_by_policy),
+            or_(MediaItem.status.in_(REVIEWABLE_STATUSES), rejected_by_policy)
+            if overrule else MediaItem.status.in_(REVIEWABLE_STATUSES),
         )
         .values(
             status=ItemStatus.APPROVED,
@@ -211,8 +234,10 @@ async def approve(item_id: int) -> ActionResult:
     async with async_session() as session:
         row = (await session.execute(_approve_statement([item_id]))).one_or_none()
         if row is None:
-            exists = await session.get(MediaItem, item_id)
-            return _busy(item_id) if exists is not None else _not_found(item_id)
+            item = await session.get(MediaItem, item_id)
+            if item is None:
+                return _not_found(item_id)
+            return ActionResult(item_id=item_id, status=Status.BUSY, message=_not_approvable(item))
         await session.commit()
     title = row.title
     return ActionResult(
@@ -224,7 +249,10 @@ async def approve(item_id: int) -> ActionResult:
 
 
 async def approve_many(item_ids: Iterable[int]) -> list[int]:
-    """Approve every item that may be approved; return the ids that were."""
+    """Approve every item that may be approved; return the ids that were.
+
+    Never one the policy rejected: overruling it is a decision about that one item (`approve`).
+    """
     ids = [int(i) for i in item_ids]
     if not ids:
         return []
@@ -233,7 +261,7 @@ async def approve_many(item_ids: Iterable[int]) -> list[int]:
     if not ids:
         return []
     async with async_session() as session:
-        rows = (await session.execute(_approve_statement(ids))).all()
+        rows = (await session.execute(_approve_statement(ids, overrule=False))).all()
         await session.commit()
     return [row.id for row in rows]
 
@@ -283,6 +311,10 @@ async def search(
 
     The query is the worker's: the season, never the quality, and no year for
     books. `/rescan` passes NO_MATCH as the only status it may claim from.
+
+    Searching decides nothing: when it finds nothing or fails, an item nobody
+    approved goes back to the status and the message it had. Only an approved
+    one is NO_MATCH or ERROR, as after the worker's own search.
     """
     statuses = list(from_statuses)
     async with async_session() as session:
@@ -297,10 +329,12 @@ async def search(
         if not search_service.has_search():
             # It could only fail: nothing is claimed, stored or changed.
             return SearchOutcome(item_id=item_id, status=Status.FAILED, message=NO_SEARCH_MESSAGE)
+        before, error_before, approved = item.status, item.error_message, item.reviewed_at is not None
         claim = await session.execute(
             update(MediaItem)
             .where(
                 MediaItem.id == item_id,
+                MediaItem.status == before,
                 MediaItem.status.in_(statuses),
             )
             .values(status=ItemStatus.SEARCHING, error_message=op)
@@ -341,6 +375,7 @@ async def search(
             if result.results
             else ItemStatus.ERROR if result.error else ItemStatus.NO_MATCH
         )
+        put_back = not approved and not result.results
         await session.execute(
             update(MediaItem)
             .where(
@@ -349,18 +384,19 @@ async def search(
                 MediaItem.error_message == op,
             )
             .values(
-                status=final_status,
-                error_message=failure,
+                status=before if put_back else final_status,
+                error_message=error_before if put_back else failure,
             )
         )
         await session.commit()
         search_id = ts.id if ts is not None else None
         releases = list(ts.prowlarr_results or []) if ts is not None else []
 
+    left = " The item is left as it was." if put_back else ""
     if failure:
         return SearchOutcome(
             item_id=item_id, status=Status.FAILED, title=claimed.title,
-            message=f"{failure}.", search_id=search_id, ran=True,
+            message=f"{failure}.{left}", search_id=search_id, ran=True,
         )
     count = len(result.results)
     return SearchOutcome(
@@ -369,7 +405,7 @@ async def search(
         title=claimed.title,
         message=(
             f"Found {count} release{'s' if count != 1 else ''}."
-            if count else "No releases found."
+            if count else f"No releases found.{left}"
         ),
         search_id=search_id,
         releases=releases,

@@ -345,6 +345,25 @@ async function swipe(page, dx) {
     await settle(page);
     check('a refused bulk action says so in a toast', refused.length === 1 && (await toasts(page)).some((t) => t.includes('Refused')), { refused, toasts: await toasts(page) });
 
+    // --- the Inbox: a bulk approval that has to ask ----------------------------
+    const quiet = await page.evaluate(() => document.querySelector('#bulk-bar [data-wait]').dataset.confirm);
+    check('approving only items that need you asks nothing', quiet === '', quiet);
+    await page.goto(`${BASE}/?tab=waiting`);
+    await page.check('[data-select-all]');
+    const waiting = await page.locator('input[name="ids"]').count();
+    const unasked = await hold(page, '**/bulk/*', 403, 'Refused: this request came from another site.');
+    await page.click('#bulk-bar [hx-post="/bulk/approve"]');
+    await settle(page);
+    const approveAsks = await page.evaluate(() => ({
+      open: document.getElementById('confirm').open,
+      text: document.querySelector('#confirm [data-confirm-text]').textContent,
+    }));
+    check('approving items still waiting for data asks first and says how many', approveAsks.open && unasked.length === 0 && approveAsks.text.includes(`waiting for data: ${waiting}.`), { approveAsks, waiting, unasked });
+    await page.keyboard.press('Escape');
+    await settle(page);
+    check('and Escape sends nothing', unasked.length === 0, unasked);
+    await page.goto(`${BASE}/?tab=needs`);
+
     // --- the Inbox: the item in the slide-over --------------------------------
     await page.click(`#row-${row} .row-title a`);
     await page.waitForSelector('#drawer[open] #item-panel');

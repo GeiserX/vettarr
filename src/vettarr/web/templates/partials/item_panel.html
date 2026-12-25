@@ -25,6 +25,7 @@
             </p>
             {% endif %}
 
+            {% if card.doubted_match %}<p class="notice notice-warn mt-2">{{ card.doubted_match }}</p>{% endif %}
             <div class="panel-actions">
                 {% if card.can_approve %}
                 <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>

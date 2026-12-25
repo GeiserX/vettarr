@@ -79,7 +79,7 @@ Every write to the outside world is not sent, and becomes a `would_have` event w
 
 - the download client: adds (magnet, `.torrent`, link), deletes, and the `.torrent` it would fetch from an indexer link;
 - Radarr, Sonarr, Seerr and AudioBookRequest: every POST, PUT and DELETE (adds, monitoring changes, searches, requests, approve, decline, withdraw, auto-download, delete);
-- Telegram, through the userbot and the bot: sending (review cards, `notify_on_review` pushes, replies), editing, deleting, reacting, answering a button;
+- Telegram, through the userbot and the bot: sending (review cards, `notify_on_review` pushes, failed deliveries, replies), editing, deleting, reacting, answering a button;
 - a tracker: the thank, the keep-alive visit, any request with a body (a login), the cookie file the session would save, and a `.torrent` fetched from it (`download.php`, a post's linked torrent). That fetch is read-only HTTP, but a private tracker counts it as a download. The item gets the reason `dry run: torrent not fetched`, the file signals (`file_count`, `file_extensions`) that need it read as unavailable for that reason, and a release only the tracker's own search found is not added;
 - the Setup page's cookie upload, which writes nothing;
 - the `notify` POST.
