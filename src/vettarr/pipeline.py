@@ -14,7 +14,7 @@ from sqlalchemy import and_, func, or_, select, update
 from vettarr import delivery, dryrun, events, ingest, language
 from vettarr.checker.book_client import BookVerdict, check_book
 from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
-from vettarr.checker.folding import fold, normalise, written_names
+from vettarr.checker.folding import fold, normalise, only_scripts_of, written_names
 from vettarr.checker.gather import context_signals, gather_signals, identity, title_rule_hits
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
@@ -191,6 +191,11 @@ def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
         # issue number and month are out of the way.
         a, b = _without_edition(a), _without_edition(b)
     na, nb = normalize_title(a, media_type), normalize_title(b, media_type)
+    # "Lumo" and "Lumo 架空の灯台" are one film: the second name says nothing about the first.
+    if not (na.isascii() and nb.isascii()):
+        na, nb = only_scripts_of(na, [nb]), only_scripts_of(nb, [na])
+    if na and na == nb and not na.isascii():
+        return True  # A few signs are a whole title in some scripts.
     if not na or not nb or len(na) < _MIN_NORM_LEN or len(nb) < _MIN_NORM_LEN:
         return False
     if na == nb:
@@ -258,6 +263,11 @@ class Work:
         """The name without spaces, with ü as u and as ue: where to look for a word cheaply."""
         name = releases._prepared(self.title)
         return fold(f"{name}|{name.translate(releases._UMLAUTS)}").replace(" ", "")
+
+    @functools.cached_property
+    def spelled_out(self) -> str:
+        """Its title as `titles_match` reads it, with what stands in brackets: often its name in another script."""
+        return normalize_title(re.sub(r"[()\[\]]", " ", self.title), self.media_type)
 
     @functools.cached_property
     def readings(self) -> list[Work]:
@@ -366,6 +376,10 @@ def same_work(ours: Work, theirs: Work) -> bool:
 def _named_alike(ours: Work, theirs: Work) -> bool:
     """What `titles_match` cannot see: a short title, 2 for II, a dropped article, a release under the original title."""
     if ours.squeezed and ours.squeezed == theirs.squeezed:
+        return True
+    # "Lumo" and "Lumo (架空の灯台)": what one says in a script the other does not use is no difference.
+    a, b = ours.spelled_out, theirs.spelled_out
+    if not (a.isascii() and b.isascii()) and (shared := only_scripts_of(a, [b])) and shared == only_scripts_of(b, [a]):
         return True
     # Either book may be the one that leaves out its author.
     return _reads_as(theirs, ours) or (ours.media_type in _BOOK_TYPES and _reads_as(ours, theirs))

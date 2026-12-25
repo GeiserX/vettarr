@@ -78,7 +78,7 @@ class EmptyListTests(unittest.TestCase):
         "{check: keyword, any_of: empty}": ("it never hits", False),
         "{not: {check: keyword, any_of: empty}}": ("`not` around it holds", True),
         "{all: [{check: keyword, any_of: empty}, {check: size_gb, at_least: 1}]}": ("`all` around it never holds", False),
-        "{any: [{check: keyword, any_of: empty}, {check: size_gb, at_least: 1}]}": ("only its other conditions", True),
+        "{any: [{check: keyword, any_of: empty}, {check: size_gb, at_least: 1}]}": ("once its data is in, the `any` around it reads only its other conditions", True),
     }
 
     def test_the_warning_says_what_the_check_does(self) -> None:

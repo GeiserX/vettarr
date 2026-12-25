@@ -246,6 +246,12 @@ class SameWorkTests(unittest.TestCase):
         # A record that is not the title asked for lends it no name.
         self.assertIsNone(found(asked, name, tmdb=record(5, "Harbor Light", 2019)))
 
+    def test_a_second_name_in_another_script_is_no_difference(self) -> None:
+        both = [media_item(name, M) for name in ("Lumo 架空の灯台", "Lumo (架空の灯台)")]
+        self.both_ways(self.held, [(media_item(name, M), b) for name in ("Lumo", "架空の灯台") for b in both])
+        self.both_ways(self.let_through, [
+            (media_item(name, M), both[0]) for name in ("Dino", "海岸の物語", "Lumo 海岸の物語", "Lumo 2 架空の灯台", "架空の灯台 2")])
+
     def test_what_was_held_before_still_is(self) -> None:
         self.held([
             (media_item("Harbor's Light", M, 2019), "Harbors.Light.2019.1080p.BluRay-KITE"),

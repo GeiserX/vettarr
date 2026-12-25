@@ -28,7 +28,8 @@ def fold(text: object, keep: str = "") -> str:
     t = _WIDTH_FORMS.sub(lambda m: unicodedata.normalize("NFKC", m[0]), t)
     out: list[str] = []
     marks_stay = False
-    for c in unicodedata.normalize("NFD", t.lower()):
+    # "ς" is how "σ" is written at the end of a word.
+    for c in unicodedata.normalize("NFD", t.lower().replace("ς", "σ")):
         kind = unicodedata.category(c)
         if kind[0] == "M":
             if marks_stay:
@@ -60,14 +61,28 @@ def beyond_latin(folded: str) -> str:
     return " ".join(re.sub(f"[a-z0-9{LATIN}]", " ", folded).split())
 
 
+def _script(c: str) -> str:
+    """The script of one letter. Japanese mixes three and Chinese is one of them, so those are one."""
+    script = unicodedata.name(c, "?").split()[0].split("-")[0]
+    return "CJK" if script in ("HIRAGANA", "KATAKANA") else script
+
+
 def by_script(folded: str) -> dict[str, str]:
-    """``beyond_latin``, one entry per script. Japanese mixes three and Chinese is one of them, so those are one."""
+    """A folded title, one entry per script. The digits 0-9 are in the "LATIN" one."""
     parts: dict[str, str] = {}
     for c in beyond_latin(folded).replace(" ", ""):
-        script = unicodedata.name(c, "?").split()[0].split("-")[0]
-        script = "CJK" if script in ("HIRAGANA", "KATAKANA") else script
-        parts[script] = parts.get(script, "") + c
-    return parts
+        parts[_script(c)] = parts.get(_script(c), "") + c
+    latin = " ".join(re.sub(f"[^a-z0-9{LATIN}]", " ", folded).split())
+    return {**parts, "LATIN": latin} if latin else parts
+
+
+def only_scripts_of(folded: str, others: list[str], *, keep_latin: bool = False) -> str:
+    """A folded title without its words in a script none of the others has: nothing there can agree or disagree."""
+    def written(c: str) -> bool:  # A vowel sign goes with its letter. A number belongs to no script.
+        return unicodedata.category(c)[0] in "LM"
+
+    known = {_script(c) for other in others for c in other if written(c)} | ({"LATIN"} if keep_latin else set())
+    return " ".join("".join(c if not written(c) or _script(c) in known else " " for c in folded).split())
 
 
 def written_names(title: str | None, original: str | None) -> list[str]:
