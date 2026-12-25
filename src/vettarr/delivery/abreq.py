@@ -110,7 +110,7 @@ class AbreqClient:
         """Every book somebody asked for, downloaded or not, by ASIN. One call."""
         found = await self._api.request("GET", "/api/requests", params={"filter": ALL})
         if not isinstance(found, list):
-            raise DeliveryError("AudioBookRequest answered its list of requests with something that is not a list")
+            raise DeliveryError("AudioBookRequest answered its list of requests with something that is not a list", unanswered=True)
         return {asin: entry for entry in found if (asin := asin_of(entry)) is not None}
 
     async def entry(self, asin: str) -> dict[str, Any] | None:

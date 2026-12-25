@@ -15,7 +15,7 @@ from unittest import mock
 
 from test_actions import Store, make_item
 
-from vettarr import actions, delivery, events, ingest, pipeline, review, search_jobs
+from vettarr import actions, delivery, events, ingest, pipeline, retry, review, search_jobs
 from vettarr.checker import gather
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.tmdb_client import TMDBResult
@@ -252,6 +252,36 @@ class LinkedTorrentTests(WorkerCase):
         self.linked = body
         self.approve(item)
         self.qbt.add_torrent_file.assert_awaited_once()
+
+    def test_the_approved_torrent_is_asked_for_again_when_its_tracker_was_down(self) -> None:
+        for outage, certificate, status, said in (
+            (120.0, None, ItemStatus.APPROVED, None),
+            (None, "self-signed certificate", ItemStatus.ERROR, "certificate of"),
+        ):
+            with self.subTest(outage=outage):
+                self.linked = torrent("Some.Other.Film.2019.1080p")
+                item = self.film(external_links=[LINK])
+                self.approve(item)
+                self.linked = None
+                tracker = SimpleNamespace(
+                    name=CONFIG.providers[0].key, outage=lambda o=outage: o,
+                    session=SimpleNamespace(certificate=certificate),
+                )
+                with mock.patch.object(search_service, "_trackers", [tracker]), mock.patch.object(retry, "_down", {}):
+                    self.approve(item)
+                self.search.assert_not_awaited()
+                self.assertEqual(item.status, status)
+                if said:
+                    self.assertIn(said, item.error_message)
+                    continue
+                self.assertGreater(item.retry_after, retry.now())
+                # The next try asks the link once more, and still no search.
+                item.retry_after = None
+                self.linked = torrent("Some.Other.Film.2019.1080p")
+                [ref] = run(search_jobs._claim_approved_items(1))
+                run(search_jobs._process_item(ref, None))
+                self.search.assert_not_awaited()
+                self.assertEqual(item.status, ItemStatus.DOWNLOADING)
 
     def test_a_link_nobody_was_asked_about_still_falls_back_to_the_search(self) -> None:
         self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p")])

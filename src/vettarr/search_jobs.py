@@ -2,27 +2,38 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
-from sqlalchemy import select, text, update
+import httpx
+from sqlalchemy import or_, select, text, update
 
-from vettarr import delivery, dryrun
+from vettarr import delivery, dryrun, events, ingest, retry
+from vettarr.config import settings
 from vettarr.database import async_session, engine
 from vettarr.ingest import add_direct
 from vettarr.models import (
     OP_APPROVAL,
+    OP_MANUAL_DOWNLOAD,
     OP_RECHECK,
     OP_REPARSE,
     ContentCheck,
     Download,
+    DownloadStatus,
     ItemStatus,
     MediaItem,
+    record_torrent_origin,
 )
 from vettarr.searcher.fits import episode_asked
+from vettarr.searcher.qbittorrent_client import AddOutcome, before_add
 from vettarr.searcher.search_service import (
     ItemRef,
     qbittorrent,
+    record_download,
     search_and_download,
+    still_ours,
 )
 
 if TYPE_CHECKING:
@@ -65,6 +76,12 @@ async def _recover_interrupted_jobs() -> int:
             )
             .values(status=ItemStatus.APPROVED, error_message=None)
         )
+        # A release a person picked: whether it was added is not known.
+        picked = (await session.execute(
+            select(MediaItem.id, MediaItem.title).where(
+                MediaItem.status == ItemStatus.SEARCHING, MediaItem.error_message == OP_MANUAL_DOWNLOAD,
+            )
+        )).all()
         await session.execute(
             update(MediaItem)
             .where(MediaItem.status == ItemStatus.SEARCHING)
@@ -99,16 +116,20 @@ async def _recover_interrupted_jobs() -> int:
             )
         )
         await session.commit()
-        return approval_result.rowcount
+    reason = "The app stopped while the picked release was being added. Look in qBittorrent, then pick it again or reject"
+    for item_id, title in picked:
+        events.emit(events.DELIVERY_FAILED, item_id, title=title, target=delivery.QBITTORRENT, reason=reason)
+        events.emit(events.NEEDS_YOU, item_id, title=title, target=delivery.QBITTORRENT, reasons=[reason])
+    return approval_result.rowcount
 
 
 async def _claim_approved_items(limit: int) -> list[ItemRef]:
-    # A Seerr request whose approval Seerr did not answer waits its turn out
-    # here, so an outage is not asked about every two seconds.
-    approved = select(MediaItem).where(MediaItem.status == ItemStatus.APPROVED)
-    waiting = delivery.held_back()
-    if waiting:
-        approved = approved.where(MediaItem.id.notin_(waiting))
+    # An item whose hand-over met an outage waits its turn out here, so a
+    # service that is down is not asked every two seconds.
+    approved = select(MediaItem).where(
+        MediaItem.status == ItemStatus.APPROVED,
+        or_(MediaItem.retry_after.is_(None), MediaItem.retry_after <= retry.now()),
+    )
     async with async_session() as session:
         result = await session.execute(
             approved
@@ -127,6 +148,8 @@ async def _claim_approved_items(limit: int) -> list[ItemRef]:
         for item in items:
             item.status = ItemStatus.SEARCHING
             item.error_message = OP_APPROVAL
+            # The wait is over; the count goes on until the item settles.
+            item.retry_after = None
         await session.commit()
 
         return [
@@ -152,12 +175,31 @@ async def _claim_approved_items(limit: int) -> list[ItemRef]:
         ]
 
 
+_WHAT_TO_PRESS = ". Press Approve to try again, or Reject; the service log has the details"
+
+
+def _unreached(exc: BaseException | None) -> str | None:
+    """Which service an httpx error is about, by the integration at that address. None for any other error."""
+    if not isinstance(exc, httpx.HTTPError):
+        return None
+    try:
+        host = exc.request.url.netloc.decode()
+    except RuntimeError:
+        return None
+    name = "A service"
+    for key in ("qbittorrent", "prowlarr"):
+        block = getattr(settings.config.integrations, key)
+        if block is not None and urlsplit(block.url).netloc == host:
+            name = delivery.LABELS.get(key, key.capitalize())
+    return str(retry.failure_of(name, exc))
+
+
 async def _mark_failed(item_id: int, exc: BaseException | None = None) -> None:
-    reason = "Search/download failed; see service logs"
-    if exc is not None:
-        reason = f"{reason} ({type(exc).__name__})"
+    """An error nothing expected: the item goes back to a person, with what is known and what to press."""
+    problem = _unreached(exc) or "Search or download failed" + (f" ({type(exc).__name__})" if exc else "")
+    reason = f"{problem[:_ERROR_MESSAGE_LIMIT - len(_WHAT_TO_PRESS)]}{_WHAT_TO_PRESS}"
     async with async_session() as session:
-        await session.execute(
+        moved = await session.execute(
             update(MediaItem)
             .where(
                 MediaItem.id == item_id,
@@ -166,10 +208,19 @@ async def _mark_failed(item_id: int, exc: BaseException | None = None) -> None:
             )
             .values(
                 status=ItemStatus.ERROR,
-                error_message=reason[:_ERROR_MESSAGE_LIMIT],
+                error_message=reason,
+                **retry.CLEARED,
             )
+            .returning(MediaItem.title, MediaItem.media_type)
         )
+        row = moved.one_or_none()
+        await delivery.forget_marks(session, [item_id])
         await session.commit()
+    if row is None:
+        return
+    about = {"title": row.title, "media_type": getattr(row.media_type, "value", None)}
+    events.emit(events.DELIVERY_FAILED, item_id, reason=reason, **about)
+    events.emit(events.NEEDS_YOU, item_id, reasons=[reason], **about)
 
 
 async def _finish_no_match_if_needed(item_id: int) -> None:
@@ -184,6 +235,7 @@ async def _finish_no_match_if_needed(item_id: int) -> None:
             .values(status=ItemStatus.NO_MATCH)
         )
         await session.commit()
+    await delivery.no_release(item_id)
 
 
 async def _recorded_torrent_hash(item_id: int) -> str | None:
@@ -209,10 +261,85 @@ async def _download_confirmed(item_id: int) -> bool:
     return False
 
 
+async def _pending_add(session, item_id: int) -> Download | None:
+    """The add of this item whose outcome nobody recorded, if there is one."""
+    return (
+        await session.execute(select(Download).where(
+            Download.media_item_id == item_id,
+            Download.status == DownloadStatus.PENDING,
+            Download.qbittorrent_hash.is_not(None),
+            Download.delivery_target.is_(None),
+        ))
+    ).scalar_one_or_none()
+
+
+async def _remember_add(item_id: int, info_hash: str, held_before: bool, **release) -> Callable[[], Awaitable[None]]:
+    """Write down the torrent about to be added, and whether the client held it already (`before_add`).
+
+    Returns what to call when the add never reached the client: that torrent
+    is then no more this item's than it was.
+    """
+    async with async_session() as session:
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item_id))
+        ).scalar_one_or_none()
+        if dl is None:
+            dl = Download(media_item_id=item_id)
+            session.add(dl)
+        was_ours = bool(dl.created_torrent and dl.qbittorrent_hash == info_hash)
+        record_torrent_origin(dl, still_ours(dl, AddOutcome(hash=info_hash, created=not held_before)))
+        for name in ("download_url", "magnet_url", "torrent_search_id"):
+            setattr(dl, name, release.get(name))
+        dl.status, dl.progress, dl.started_at = DownloadStatus.PENDING, 0.0, None
+        await session.commit()
+
+    async def never_sent() -> None:
+        async with async_session() as session:
+            await session.execute(
+                update(Download)
+                .where(Download.media_item_id == item_id, Download.qbittorrent_hash == info_hash)
+                .values(created_torrent=was_ours)
+            )
+            await session.commit()
+
+    return never_sent
+
+
+async def _attach(ref: ItemRef) -> bool:
+    """Take up the torrent an earlier try added and never heard back about, if the client holds it.
+
+    Asked before any search: a new one can pick another release, and the
+    title would download twice. Raises ``HandoverError`` when the client
+    cannot say. A torrent that never arrived is forgotten.
+    """
+    async with async_session() as session:
+        dl = await _pending_add(session, ref.id)
+        if dl is None:
+            return False
+        if not await qbittorrent.holds(dl.qbittorrent_hash):
+            record_torrent_origin(dl, None)
+            await session.commit()
+            return False
+        await record_download(
+            session, ref.id, AddOutcome(hash=dl.qbittorrent_hash, created=dl.created_torrent), op=OP_APPROVAL,
+            media_type=ref.media_type, download_url=dl.download_url, magnet_url=dl.magnet_url,
+            torrent_search_id=dl.torrent_search_id,
+        )
+    ingest.forget_torrent(ref.id)
+    log.info("Item %d goes on with the torrent an earlier try added", ref.id)
+    return True
+
+
 async def _to_download_client(ref: ItemRef) -> str:
     """The download client's path: the post's own torrent, else its linked one, else a search."""
-    # A torrent the post carried itself (a .torrent, a magnet) needs no search.
-    return await add_direct(ref) or await search_and_download(ref)
+    if await _attach(ref):
+        return "downloading"
+    token = before_add.set(partial(_remember_add, ref.id))
+    try:
+        # A torrent the post carried itself (a .torrent, a magnet) needs no search.
+        return await add_direct(ref) or await search_and_download(ref)
+    finally:
+        before_add.reset(token)
 
 
 @dryrun.about_item("ref")

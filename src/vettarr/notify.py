@@ -71,6 +71,8 @@ def _body(event: dict[str, Any]) -> str:
     reasons = payload.get("reasons")
     if isinstance(reasons, list) and reasons:
         parts.append("; ".join(str(r) for r in reasons[:3]))
+    elif payload.get("reason"):
+        parts.append(str(payload["reason"]))
     return " - ".join(parts) or event.get("kind", "")
 
 
