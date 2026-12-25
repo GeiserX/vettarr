@@ -360,11 +360,18 @@ class Card:
 
         Never an action's claim marker (``operation:...``): that is how the
         worker tells who holds an item, not a sentence.
+
+        A .torrent that was not read is said first, and for as long as the
+        item can be approved: a search clears the message, not the file.
         """
         message = str(self.item.error_message or "")
+        said = []
         if self.item.status in (_S.ERROR, _S.PARSE_FAILED) and message and not message.startswith("operation:"):
-            return message
-        return None
+            said.append(message)
+        unread = policy.unread_torrent(self.item.reasons)
+        if unread and unread not in said and self.item.status in REVIEWABLE_STATUSES:
+            said.insert(0, unread)
+        return " ".join(said) or None
 
     @property
     def outcome(self) -> str | None:
@@ -383,7 +390,7 @@ class Card:
         what the settings did, and the rest says what the policy found."""
         lines = []
         for reason in policy.legacy_reasons(self.item.reasons, self.item.auto_reasons):
-            if not reason.text:
+            if not reason.text or (reason.kind == policy.UNREAD and self.failed):
                 continue
             text = words.reason(reason.text)
             note = reason.kind if reason.rule and reason.kind != policy.RULE else ""
@@ -513,6 +520,8 @@ class Card:
 
     @property
     def can_rerun(self) -> bool:
+        if policy.unread_torrent(self.item.reasons):
+            return False
         if self.item.status in (_S.PENDING_REVIEW, _S.AWAITING_DATA):
             return True
         # The policy's rejection of a request declined (or deleted) it there, for good.
