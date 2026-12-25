@@ -67,12 +67,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from vettarr.checker import folding
 from vettarr.checker.content_rules import IDENTITY_UNCONFIRMED
 from vettarr.config.schema import Condition, Policy, Rule, Scope, TypePolicy
 from vettarr.config.signals import MEDIA_TYPES, RESOLUTIONS, SEVERITIES, SIGNALS, certification_rank
@@ -209,11 +209,8 @@ def missing(why: str) -> dict[str, str]:
 
 
 def fold(text: Any) -> str:
-    """Lowercase, accent-free, punctuation as spaces, single-spaced."""
-    t = unicodedata.normalize("NFD", str(text))
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn").lower()
-    t = re.sub(r"[^a-z0-9+:.\s-]", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    """A term as ``any_of`` and ``none_of`` compare it: "" when nothing in it can be read."""
+    return folding.fold(text, keep="+:.-")
 
 
 def _words(value: Any, lists: Mapping[str, list[str]]) -> list[str]:
@@ -223,8 +220,12 @@ def _words(value: Any, lists: Mapping[str, list[str]]) -> list[str]:
 
 
 def _loose(text: Any) -> str:
-    """``fold`` with every punctuation mark a space: "sea-monster" reads "sea monster"."""
-    return re.sub(r"\s+", " ", re.sub(r"[+:.\-]", " ", fold(text))).strip()
+    """``fold`` with every punctuation mark a space: "sea-monster" reads "sea monster".
+
+    A run of Latin letters and digits is a word of its own, also right beside
+    another script: "SF映画" reads "sf 映画".
+    """
+    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+)", r" \1 ", folding.fold(text)).split())
 
 
 def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
@@ -232,7 +233,7 @@ def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
     ordered = sorted({_loose(w) for w in words if _loose(w)}, key=len, reverse=True)
     if not ordered:
         return None
-    return re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in ordered) + r")(?![a-z0-9])")
+    return re.compile(r"(?<!\S)(?:" + "|".join(re.escape(w) for w in ordered) + r")(?!\S)")
 
 
 def _share(breakdown: Mapping[str, Any] | None, threshold: str, above: bool) -> float | None:
@@ -307,6 +308,8 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
     items = value["partial"] if partial else value
     if not isinstance(items, list):
         return None, f"{rule.check}: no data"
+    # A value with nothing to read is no value: it neither hits nor clears.
+    items = [i for i in items if fold(i)]
     words = _words(rule.value, lists)
     op = rule.operator
     if not any(fold(w) for w in words):

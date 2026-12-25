@@ -1,0 +1,60 @@
+"""One way to compare words, whatever script they are written in.
+
+``fold`` is for the terms a rule lists, ``normalise`` for titles.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+# Latin letters past a-z that no accent makes (ø, ß, ı, ...), for a regex class.
+LATIN = "\u00df-\u02af\u1e00-\u1eff\u2c60-\u2c7f\ua720-\ua7ff\ufb00-\ufb06"
+_LATIN_LETTER = re.compile(f"[a-z{LATIN}]")
+_GREEK_LETTER = re.compile("[\u0370-\u03ff\u1f00-\u1fff]")
+_WIDTH_FORMS = re.compile("[\uff00-\uffef]+")
+# They pick a glyph, never another letter.
+_VARIATION_SELECTORS = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
+
+def fold(text: object, keep: str = "") -> str:
+    """Lowercase, punctuation as spaces, single-spaced; letters and numbers of every script stay.
+
+    An accent on a Latin or Greek letter is dropped. In any other script a
+    mark makes another letter or carries a vowel (й, が, की), so it stays.
+    ``keep`` names punctuation to leave in.
+    """
+    t = _VARIATION_SELECTORS.sub("", str(text))
+    t = _WIDTH_FORMS.sub(lambda m: unicodedata.normalize("NFKC", m[0]), t)
+    out: list[str] = []
+    marks_stay = False
+    for c in unicodedata.normalize("NFD", t.lower()):
+        kind = unicodedata.category(c)
+        if kind[0] == "M":
+            if marks_stay:
+                out.append(c)
+            elif kind != "Mn":
+                out.append(" ")
+            continue
+        # U+02B0 to U+02FF are apostrophe-like signs, letters only by category.
+        stays = c in keep or (kind[0] in "LN" and not "\u02b0" <= c <= "\u02ff")
+        out.append(c if stays else " ")
+        marks_stay = stays and kind[0] == "L" and not (_LATIN_LETTER.match(c) or _GREEK_LETTER.match(c))
+    return " ".join(unicodedata.normalize("NFC", "".join(out)).split())
+
+
+def normalise(text: str | None) -> str:
+    """A title as it is compared: ``fold``, down to a-z and 0-9 when no other script is in it.
+
+    The similarity threshold is calibrated on Latin titles read that way, so
+    they keep it. "" means there is nothing to compare, never a match.
+    """
+    t = fold(text or "")
+    if any(c.isalpha() and c >= "\u0370" and not _LATIN_LETTER.match(c) for c in t):
+        return t
+    return " ".join(re.sub(r"[^a-z0-9]", " ", t).split())
+
+
+def beyond_latin(folded: str) -> str:
+    """The part of a folded title that is not Latin letters or digits."""
+    return " ".join(re.sub(f"[a-z0-9{LATIN}]", " ", folded).split())

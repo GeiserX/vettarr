@@ -10,11 +10,8 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 
-from vettarr.checker.tmdb_client import (
-    MATCH_YEAR_DROPPED,
-    TMDBResult,
-    normalise,
-)
+from vettarr.checker.folding import beyond_latin, normalise
+from vettarr.checker.tmdb_client import MATCH_YEAR_DROPPED, TMDBResult
 
 IDENTITY_UNCONFIRMED = "could not confirm this is the same title"
 
@@ -49,11 +46,17 @@ SAME_TITLE_NO_YEAR = "same title, post has no year, single exact match"
 
 
 def title_similarity(a: str | None, b: str | None) -> float:
-    """How alike two titles are, ignoring case, accents and punctuation."""
+    """How alike two titles are, ignoring case, accents and punctuation.
+
+    When both have a part in another script, that part has to be alike too: a
+    long Latin name in front does not make two titles one.
+    """
     na, nb = normalise(a), normalise(b)
     if not na or not nb:
         return 0.0
-    return SequenceMatcher(None, na, nb).ratio()
+    alike = SequenceMatcher(None, na, nb).ratio()
+    pa, pb = beyond_latin(na), beyond_latin(nb)
+    return min(alike, SequenceMatcher(None, pa, pb).ratio()) if pa and pb else alike
 
 
 def _yearless_problem(tmdb: TMDBResult, post_title: str) -> str | None:

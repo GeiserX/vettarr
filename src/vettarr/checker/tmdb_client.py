@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from functools import cached_property
 
 import httpx
 
+from vettarr.checker.folding import normalise
 from vettarr.config import settings
 from vettarr.config.signals import certification_rank
 from vettarr.models import MediaType
@@ -32,21 +32,10 @@ MATCH_WITH_YEAR = "with_year"
 MATCH_NO_YEAR = "no_year"
 MATCH_YEAR_DROPPED = "year_dropped"
 
-_NON_ALNUM = re.compile(r"[^a-z0-9\s]")
-_MULTI_SPACE = re.compile(r"\s{2,}")
-
 # What a search result calls its titles. TMDB names them differently for films
 # and for television.
 _MOVIE_TITLE_FIELDS = ("title", "original_title")
 _TV_TITLE_FIELDS = ("name", "original_name")
-
-
-def normalise(text: str | None) -> str:
-    """Lowercase, accent-free, punctuation-free, single-spaced."""
-    t = unicodedata.normalize("NFD", text or "")
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    t = _NON_ALNUM.sub(" ", t.lower())
-    return _MULTI_SPACE.sub(" ", t).strip()
 
 
 @dataclass

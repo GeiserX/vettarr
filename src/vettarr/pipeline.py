@@ -12,6 +12,7 @@ from sqlalchemy import select, update
 
 from vettarr import delivery, dryrun, events, language
 from vettarr.checker.book_client import BookVerdict, check_book
+from vettarr.checker.folding import normalise
 from vettarr.checker.gather import context_signals, gather_signals, title_rule_hits
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
@@ -75,8 +76,6 @@ _QUALITY = re.compile(
     re.IGNORECASE,
 )
 _AUTHOR_SEP = re.compile(r"\s+[-–—]\s+")
-_NON_ALNUM = re.compile(r"[^a-z0-9\s]")
-_MULTI_SPACE = re.compile(r"\s{2,}")
 _FILE_EXT = re.compile(r"\.\w{2,4}$")
 
 _MIN_NORM_LEN = 6
@@ -156,11 +155,7 @@ def normalize_title(title: str, media_type: MediaType | None = None) -> str:
         parts = _AUTHOR_SEP.split(t, maxsplit=1)
         t = parts[0]
     t = _YEAR.sub("", t)
-    t = _QUALITY.sub("", t)
-    t = unicodedata.normalize("NFD", t)
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    t = _NON_ALNUM.sub(" ", t.lower())
-    return _MULTI_SPACE.sub(" ", t).strip()
+    return normalise(_QUALITY.sub("", t))
 
 
 def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:

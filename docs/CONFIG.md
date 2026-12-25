@@ -483,7 +483,7 @@ A **rule** checks one signal with one operator against one value, or combines se
 | `min_votes` | int | none | Voted signals only. |
 | `all`, `any`, `not` | conditions | none | In place of `check` and its operator: the rule combines conditions. See below. |
 
-Operators: `at_least`, `at_most`, `between` (`[low, high]`), `is` (true/false), `any_of`, `none_of`, `matches_any`. The last three take a list, or the name of a list under `policy.lists`. `any_of` and `none_of` compare whole values, without case or accents. `matches_any` finds a listed word or phrase inside a value as whole words, and reads punctuation as a space, so `sea monster` matches `sea-monster`.
+Operators: `at_least`, `at_most`, `between` (`[low, high]`), `is` (true/false), `any_of`, `none_of`, `matches_any`. The last three take a list, or the name of a list under `policy.lists`. `any_of` and `none_of` compare whole values, without case or accents. `matches_any` finds a listed word or phrase inside a value as whole words, and reads punctuation as a space, so `sea monster` matches `sea-monster`. Words may be in any script. Accents are ignored on Latin and Greek letters only: elsewhere a mark makes another letter, so `й` is not `и`. A script written without spaces is one word up to the next space, punctuation, digit or Latin letter, so list the whole word. An entry with no letter or number in it is ignored.
 
 #### Combining conditions
 

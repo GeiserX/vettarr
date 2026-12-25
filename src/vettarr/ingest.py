@@ -51,6 +51,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from vettarr import dryrun, events
+from vettarr.checker.folding import normalise
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
@@ -390,9 +391,8 @@ def _type_from_name(name: str, season: str | None, files: list[str]) -> MediaTyp
 
 
 def _fold(text: str) -> str:
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+    """``normalise``, and what a person may type for a letter of the title: "ss" for ß, "No" for Nº."""
+    return normalise(unicodedata.normalize("NFKC", text).casefold())
 
 
 # ---------------------------------------------------------------------------
@@ -461,8 +461,10 @@ async def resolve_title(text: str) -> Resolved | None:
     title, year, _season = split_release_name(text)
     if not title:
         return None
-    data = await _tmdb_get("/search/multi", query=title)
     wanted = _fold(title)
+    if not wanted:
+        return None
+    data = await _tmdb_get("/search/multi", query=title)
     for result in (data or {}).get("results", []):
         kind = result.get("media_type")
         if kind not in ("movie", "tv"):
