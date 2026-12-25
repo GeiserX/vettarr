@@ -113,6 +113,7 @@ def _post_graphql(imdb_id: str) -> tuple[object | None, str | None]:
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
+        exc.close()  # it is the answer, with its connection
         # 403 and 429 mean IMDb wants us to back off: no retry inside the call.
         return None, f"http {exc.code}"
     except TimeoutError:

@@ -9,25 +9,30 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 
-from vettarr import delivery, dryrun, events, language
+from vettarr import delivery, dryrun, events, ingest, language
 from vettarr.checker.book_client import BookVerdict, check_book
-from vettarr.checker.folding import fold, normalise
+from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
+from vettarr.checker.folding import fold, normalise, written_names
 from vettarr.checker.gather import context_signals, gather_signals, identity, title_rule_hits
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
     APPROVE,
+    META_DUPLICATE,
     META_IDENTITY,
     REJECT,
     REVIEW,
     RULE,
+    UNAVAILABLE,
     WAIT,
     Applied,
     Decision,
+    Reason,
     act,
     evaluate,
     needed_signals,
+    policy_version,
     worth_rerunning,
 )
 from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
@@ -36,10 +41,13 @@ from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
 from vettarr.ingest import LINK_NOT_READ, held_for_review, read_link_again, source_for, tmdb_link
 from vettarr.models import (
+    OP_APPROVAL,
+    OP_MANUAL_DOWNLOAD,
     OP_RECHECK,
     OP_REPARSE,
     AutoDecision,
     ContentCheck,
+    Download,
     ItemStatus,
     MediaItem,
     MediaType,
@@ -58,11 +66,15 @@ _BOOK_TYPES = {MediaType.EBOOK, MediaType.AUDIOBOOK, MediaType.MAGAZINE, MediaTy
 _BOOK_LOOKUP_TYPES = {MediaType.EBOOK, MediaType.AUDIOBOOK, MediaType.MAGAZINE, MediaType.COMIC}
 _CATALOGUE_SIGNALS = frozenset({"subject", "language", "publisher", "pages"})
 
-# How many waiting items a single scheduled re-check may touch.
+# How many items one batch of a backlog re-run holds.
 RECHECK_BATCH = 20
 # How many re-check batches one backlog re-run may drive before it stops and
 # leaves the rest to the hourly re-check.
 RERUN_MAX_LOOPS = 50
+
+# Seconds before each new try of an item whose processing raised. After the
+# last one it goes to a person.
+_RETRY_DELAYS = (10.0, 60.0, 180.0)
 
 tmdb_client = TMDBClient()
 _qbt = QBittorrentClient()
@@ -252,7 +264,11 @@ class Work:
     @functools.cached_property
     def telling_words(self) -> list[list[str]]:
         """For each name it has, the words no spelling changes: every release of it has them all."""
-        names = [releases._title_and_author(self)[0]] if self.media_type in _BOOK_TYPES else releases._names(self)
+        if self.media_type in _BOOK_TYPES:
+            names = [releases._title_and_author(self)[0]]
+        else:
+            known = written_names(self.tmdb_title, self.tmdb_original_title)
+            names = [releases._ARTICLE.sub("", releases._prepared(n)) for n in [*releases._own_names(self), *known]]
         return [
             [w for w in fold(releases._JOINERS.sub(" ", name).replace("'", " ")).split()
              if len(w) > 1 and releases._token(w) == w and w not in releases._AND | _NUMBER_MARKERS]
@@ -437,12 +453,20 @@ _SETTLED_STATUSES = (
     ItemStatus.APPROVED, ItemStatus.DOWNLOADING, ItemStatus.COMPLETED,
 )
 
+# An approved title being fetched is as settled as one still queued for it. A
+# search a person only looks through (OP_MANUAL_SEARCH) approved nothing.
+_FETCHING = and_(
+    MediaItem.status == ItemStatus.SEARCHING,
+    MediaItem.error_message.in_([OP_APPROVAL, OP_MANUAL_DOWNLOAD]),
+)
+
 # Statuses that mean another post of the same title is still being worked out.
 # Nothing has been decided about it yet, so it is not a duplicate in the sense
 # the UI means -- but approving a second copy of it by itself would download
-# the same thing twice.
+# the same thing twice. One still in PENDING_PARSE is not here: nobody has read
+# it yet, and it will find this one settled when its turn comes.
 _IN_FLIGHT_STATUSES = (
-    ItemStatus.CHECKING, ItemStatus.SEARCHING, ItemStatus.AWAITING_DATA,
+    ItemStatus.PARSED, ItemStatus.CHECKING, ItemStatus.SEARCHING, ItemStatus.AWAITING_DATA,
 )
 
 
@@ -464,16 +488,17 @@ def _dup_title(item: MediaItem) -> str:
 
 
 async def _matching_title(
-    session, item: MediaItem, statuses, earlier_only=False, *, tmdb: TMDBResult | None = None,
+    session, item: MediaItem, statuses, earlier_only=False, also=None, *, tmdb: TMDBResult | None = None,
 ):
-    """The title of another item in one of `statuses` that is this one, or None."""
+    """The title of another item in one of `statuses` (or matching `also`) that is this one, or None."""
     ours = _item_work(item, tmdb)
+    in_status = MediaItem.status.in_(list(statuses))
     conditions = [
         MediaItem.id != item.id,
         # A film and the book it adapts share a title, never a download.
         MediaItem.media_type == item.media_type,
         MediaItem.title.isnot(None),
-        MediaItem.status.in_(list(statuses)),
+        in_status if also is None else or_(in_status, also),
     ]
     if earlier_only:
         # Of two posts racing each other, only the later one gives way, so
@@ -491,6 +516,12 @@ async def _matching_title(
     return await _first_copy(ours, [(row[0], _stored_work, (item.media_type, *row)) for row in existing if row[0]])
 
 
+async def _check_settled_copy(session, item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
+    """Another item of this title that is approved, on its way in or here, or None. Asks only the database."""
+    db_title = await _matching_title(session, item, _SETTLED_STATUSES, also=_FETCHING, tmdb=tmdb)
+    return f"Already approved in vettarr: {db_title}" if db_title else None
+
+
 async def _check_duplicate(session, item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
     """Return the matching title if this item is a duplicate, else None.
 
@@ -499,9 +530,9 @@ async def _check_duplicate(session, item: MediaItem, *, tmdb: TMDBResult | None 
     if not _comparable(item):
         return None
 
-    db_title = await _matching_title(session, item, _SETTLED_STATUSES, tmdb=tmdb)
-    if db_title:
-        return f"Already approved in vettarr: {db_title}"
+    settled = await _check_settled_copy(session, item, tmdb=tmdb)
+    if settled:
+        return settled
 
     name = await _matching_torrent(item, tmdb=tmdb)
     if name:
@@ -649,17 +680,23 @@ def outcome_values(
     return values
 
 
-async def _write_checked_result(session, item_id: int, values: dict) -> bool:
-    """End the item's CHECKING phase, but only if it is still CHECKING.
+async def _write_if_still(session, item: MediaItem, status: ItemStatus, values: dict) -> bool:
+    """Move the item on from `status`, but only if it is still there and in no other operation's hands.
 
-    Everything between entering CHECKING and getting here is network time, and
-    CHECKING is a status the operator can reject from. If they did, this UPDATE matches
-    nothing and the result this run reached is thrown away: the item is not
-    touched again, and nothing queues a search for it.
+    Every write of the first pass goes through here, so of two consumers of
+    one item only one takes each step, and none touches an item that is
+    decided. That holds for a person too: the lookups take network time, and
+    CHECKING is a status the operator can reject from. If they did, this UPDATE
+    matches nothing and what this run reached is thrown away. After a False
+    the session is rolled back, and `item` must not be read again.
     """
     written = await session.execute(
         update(MediaItem)
-        .where(MediaItem.id == item_id, MediaItem.status == ItemStatus.CHECKING)
+        .where(
+            MediaItem.id == item.id,
+            MediaItem.status == status,
+            MediaItem.error_message == item.error_message,
+        )
         .values(**values)
         .returning(MediaItem.id)
     )
@@ -668,6 +705,40 @@ async def _write_checked_result(session, item_id: int, values: dict) -> bool:
         return False
     await session.commit()
     return True
+
+
+# Marks the advisory locks below as this app's; the second key is the media type.
+_APPROVAL_LOCK_ID = 0x5654
+
+
+async def _approve_alone(session, media_type: MediaType) -> None:
+    """Wait until no other automatic approval of this type is being written, until this transaction ends."""
+    await session.execute(
+        select(func.pg_advisory_xact_lock(_APPROVAL_LOCK_ID, list(MediaType).index(media_type)))
+    )
+
+
+async def _last_look(
+    session, item: MediaItem, result: Verdict, now: datetime, *, tmdb: TMDBResult | None = None,
+) -> tuple[Verdict, str | None]:
+    """An approval, held against every copy of the title as it stands now. The settled copy found, if any.
+
+    The first check for copies ran before the lookups, which take seconds: two
+    copies decided at the same moment each saw the other undecided at most.
+    From here to the commit one approval of a type is written at a time, with
+    no request in between, so the second sees the first. Of two still undecided
+    the lower id goes on, and only the other is held. The undecided are read
+    first: one that is settled between the two reads is then in the second.
+    """
+    if result.applied.outcome != APPROVE or not _comparable(item):
+        return result, None
+    await _approve_alone(session, item.media_type)
+    twin = await _check_in_flight_twin(session, item, tmdb=tmdb)
+    settled = await _check_settled_copy(session, item, tmdb=tmdb)
+    if not settled and not twin:
+        return result, None
+    signals = {**(result.signals or {}), META_DUPLICATE: settled or CONCURRENT_DUPLICATE}
+    return _judge(item, signals, now), settled
 
 
 def _needed(item: MediaItem) -> set[str]:
@@ -692,14 +763,20 @@ async def _decide(
     decision is still made and recorded, from what was looked up already.
     """
     cfg = settings.config
-    policy = cfg.policy
     snapshot = await gather_signals(
         session, item, cfg,
         tmdb=tmdb_result, guide=parents_guide, book=book,
         book_looked_up=book is not None,
         duplicate_of=duplicate_of, twin_of=twin_of, now=now,
-        lookups=policy.auto_approve != "off",
+        lookups=cfg.policy.auto_approve != "off",
     )
+    return _judge(item, snapshot, now)
+
+
+def _judge(item: MediaItem, snapshot: dict, now: datetime) -> Verdict:
+    """Evaluate the policy on signals already gathered. No I/O."""
+    cfg = settings.config
+    policy = cfg.policy
     decision = evaluate(
         item, snapshot, policy,
         now=now, default_min_votes=cfg.integrations.imdb_guide.min_votes,
@@ -762,34 +839,37 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
             parsed.title, parsed.media_type = item.title, item.media_type
             parsed.year = item.year or parsed.year
             parsed.season = item.season or parsed.season
-        item.media_type = parsed.media_type
-        item.title = parsed.title
-        item.year = parsed.year
-        item.quality = parsed.quality
-        item.source = parsed.source
-        item.season = parsed.season
-        item.size_text = parsed.size_text
-        item.release_group = parsed.release_group
-        item.external_links = parsed.external_links
+        read = {
+            "media_type": parsed.media_type,
+            "title": parsed.title,
+            "year": parsed.year,
+            "quality": parsed.quality,
+            "source": parsed.source,
+            "season": parsed.season,
+            "size_text": parsed.size_text,
+            "release_group": parsed.release_group,
+            "external_links": parsed.external_links,
+        }
 
         if not parsed.is_valid:
             non_media = classify_non_media(item.raw_text, source=source)
             if non_media:
                 # The operator's own notes and the links they drop in the same group.
                 # Terminal: never reviewed, never re-parsed, never deleted.
-                item.status = ItemStatus.IGNORED
-                item.error_message = non_media
-                await session.commit()
-                log.info("Ignoring non-media message (id=%d): %s", item.id, non_media)
+                read.update(status=ItemStatus.IGNORED, error_message=non_media)
+                if await _write_if_still(session, item, ItemStatus.PENDING_PARSE, read):
+                    log.info("Ignoring non-media message (id=%d): %s", item_id, non_media)
                 return
-            item.status = ItemStatus.PARSE_FAILED
+            read["status"] = ItemStatus.PARSE_FAILED
             if item.error_message == OP_REPARSE:
-                item.error_message = "Reparse failed"
-            await session.commit()
+                read["error_message"] = "Reparse failed"
+            await _write_if_still(session, item, ItemStatus.PENDING_PARSE, read)
             return
 
-        item.status = ItemStatus.PARSED
-        await session.commit()
+        read["status"] = ItemStatus.PARSED
+        if not await _write_if_still(session, item, ItemStatus.PENDING_PARSE, read):
+            log.info("Item %d is another run's already; leaving it alone", item_id)
+            return
 
         tmdb_result: TMDBResult | None = None
         parents_guide: ParentsGuide | None = None
@@ -799,7 +879,11 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
         # this run passes through that a human can act on meanwhile.
         checking = item.media_type in _VIDEO_TYPES and bool(item.title)
         if checking:
-            tmdb_result, parents_guide = await _check_content(session, item)
+            checked = await _check_content(session, item)
+            if checked is None:
+                log.info("Item %d is another run's already; leaving it alone", item_id)
+                return
+            tmdb_result, parents_guide = checked
 
         dup_match = await _check_duplicate(session, item, tmdb=tmdb_result)
         twin_of = None if dup_match else await _check_in_flight_twin(session, item, tmdb=tmdb_result)
@@ -817,6 +901,8 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
         result = await _decide(
             session, item, tmdb_result, parents_guide, book, dup_match, now, twin_of=twin_of,
         )
+        result, settled = await _last_look(session, item, result, now, tmdb=tmdb_result)
+        dup_match = dup_match or settled
         if checking:
             recommendation, flags = flags_of(result.decision)
         values = outcome_values(
@@ -827,18 +913,14 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
             reparsing=item.error_message == OP_REPARSE,
         )
 
-        if checking:
-            if not await _write_checked_result(session, item.id, values):
-                log.info(
-                    "Item %d ('%s') was decided by hand while it was being "
-                    "checked; dropping the %s this run reached",
-                    item.id, item.title, result.decision.outcome,
-                )
-                return
-        else:
-            for column, value in values.items():
-                setattr(item, column, value)
-            await session.commit()
+        still = ItemStatus.CHECKING if checking else ItemStatus.PARSED
+        if not await _write_if_still(session, item, still, values):
+            log.info(
+                "Item %d ('%s') was decided elsewhere while it was being "
+                "checked; dropping the %s this run reached",
+                item_id, parsed.title, result.decision.outcome,
+            )
+            return
 
         emit_decision(item, result)
         log.info(
@@ -869,16 +951,16 @@ async def _decline_request(item: MediaItem) -> None:
 
 async def _check_content(
     session, item: MediaItem
-) -> tuple[TMDBResult, ParentsGuide]:
+) -> tuple[TMDBResult, ParentsGuide] | None:
     """The pipeline's content check: park the item in CHECKING, then look it up.
 
     Nothing about the verdict is written to the item here. What this returns is
     written once, at the end, through a conditional UPDATE -- which is the only
-    way a rejection taken mid-lookup survives. Moving from PARSED into CHECKING
-    needs no condition: PARSED is not a status anybody can act on.
+    way a rejection taken mid-lookup survives. None when the item is no longer
+    PARSED: another run took it.
     """
-    item.status = ItemStatus.CHECKING
-    await session.commit()
+    if not await _write_if_still(session, item, ItemStatus.PARSED, {"status": ItemStatus.CHECKING}):
+        return None
     return await _run_content_check(session, item)
 
 
@@ -1009,6 +1091,21 @@ async def _release_waiting_item(item_id: int) -> None:
         await session.commit()
 
 
+# Claims that could not be put back because the database did not answer.
+_unreleased: set[int] = set()
+
+
+async def _give_back(*item_ids: int) -> None:
+    """Put claims back. Never raises: one that cannot be is put back before the next pass."""
+    for item_id in item_ids:
+        try:
+            await _release_waiting_item(item_id)
+            _unreleased.discard(item_id)
+        except Exception:
+            log.exception("Could not put item %d back to waiting; the next re-check does", item_id)
+            _unreleased.add(item_id)
+
+
 async def recover_stranded_rechecks() -> int:
     """Put back items a restart left mid-re-check. Run once at start-up.
 
@@ -1067,7 +1164,7 @@ async def _write_recheck_result(
 
 
 async def recheck_waiting_items(
-    limit: int = RECHECK_BATCH,
+    limit: int | None = None,
     *,
     only_ids: Collection[int] | None = None,
     decisions: list[str] | None = None,
@@ -1077,9 +1174,11 @@ async def recheck_waiting_items(
 ) -> int:
     """Re-decide items parked waiting for parental-guide data.
 
-    Bounded per run. Each item is claimed with one atomic statement and its
-    result written back conditionally on that claim, so neither a second worker
-    nor a human decision taken mid-lookup can be overwritten.
+    The items are picked once, at the start, and each is looked at once: one
+    that goes on waiting cannot keep a later one from its turn. Each is claimed
+    with one atomic statement and its result written back conditionally on that
+    claim, so neither a second worker nor a human decision taken mid-lookup can
+    be overwritten.
 
     `only_ids` narrows the pick to those items, and `decisions` collects what
     was done with every item this run wrote (approve, review, reject, wait).
@@ -1092,6 +1191,7 @@ async def recheck_waiting_items(
     the check, not a decision), the item stays waiting and its id is added to
     `missed`.
     """
+    await _give_back(*_unreleased)
     pick = select(MediaItem.id).where(MediaItem.status == ItemStatus.AWAITING_DATA)
     if only_ids is not None:
         pick = pick.where(MediaItem.id.in_(list(only_ids)))
@@ -1102,11 +1202,11 @@ async def recheck_waiting_items(
 
     count = 0
     for item_id in ids:
-        async with async_session() as session:
-            item = await _claim_waiting_item(session, item_id)
-            if item is None:
-                continue
-            try:
+        try:
+            async with async_session() as session:
+                item = await _claim_waiting_item(session, item_id)
+                if item is None:
+                    continue
                 tmdb_result: TMDBResult | None = None
                 parents_guide: ParentsGuide | None = None
                 flags: list[str] = []
@@ -1118,9 +1218,12 @@ async def recheck_waiting_items(
                 # meantime must not be downloaded a second time.
                 duplicate_of = await _check_duplicate(session, item, tmdb=tmdb_result)
                 book = None if duplicate_of else await _lookup_book(item)
+                now = _now()
                 result = await _decide(
-                    session, item, tmdb_result, parents_guide, book, duplicate_of, _now()
+                    session, item, tmdb_result, parents_guide, book, duplicate_of, now
                 )
+                result, settled = await _last_look(session, item, result, now, tmdb=tmdb_result)
+                duplicate_of = duplicate_of or settled
                 if item.media_type in _VIDEO_TYPES:
                     _rec, flags = flags_of(result.decision)
                 if await _write_recheck_result(
@@ -1144,19 +1247,17 @@ async def recheck_waiting_items(
                         "Waiting item %d was decided elsewhere; leaving it alone",
                         item_id,
                     )
-            except LookupMissed:
-                log.warning(
-                    "Re-check of item %d found no title where one is stored; nothing written",
-                    item_id,
-                )
-                await session.rollback()
-                await _release_waiting_item(item_id)
-                if missed is not None:
-                    missed.append(item_id)
-            except Exception:
-                log.exception("Re-check failed for waiting item %d", item_id)
-                await session.rollback()
-                await _release_waiting_item(item_id)
+        except LookupMissed:
+            log.warning(
+                "Re-check of item %d found no title where one is stored; nothing written",
+                item_id,
+            )
+            await _give_back(item_id)
+            if missed is not None:
+                missed.append(item_id)
+        except Exception:
+            log.exception("Re-check failed for waiting item %d", item_id)
+            await _give_back(item_id)
     return count
 
 
@@ -1280,15 +1381,119 @@ async def rerun_pending_reviews(max_loops: int = RERUN_MAX_LOOPS) -> RerunSummar
     return summary
 
 
+async def requeue_unfinished() -> int:
+    """Queue again every item the last process read and never decided. Run once at start-up.
+
+    The queue is in memory, and reading the message again finds the item
+    already there, so nothing else comes back for these. A Seerr or an
+    AudioBookRequest request is among them: its source's poll queues only one
+    that still waits there. An operation's own row (a re-check, a reparse) is
+    recovered by that operation (`search_jobs`).
+    """
+    async with async_session() as session:
+        found = await session.execute(
+            update(MediaItem)
+            .where(
+                MediaItem.status.in_(ingest.UNFINISHED),
+                MediaItem.error_message.is_(None),
+                MediaItem.auto_decided_at.is_(None),
+                MediaItem.reviewed_at.is_(None),
+                MediaItem.id.notin_(select(Download.media_item_id)),
+            )
+            .values(status=ItemStatus.PENDING_PARSE)
+            .returning(MediaItem.id)
+        )
+        ids = sorted(found.scalars().all())
+        await session.commit()
+    for item_id in ids:
+        ingest.enqueue(item_id)
+    if ids:
+        log.warning("Queued %d items again that were read and never decided", len(ids))
+    return len(ids)
+
+
+# Item id -> how many times in a row its processing raised.
+_failures: dict[int, int] = {}
+
+
+async def _start_again(item_id: int) -> bool:
+    """Send an item back to the start of the pipeline. False when it is decided, or an operation's."""
+    async with async_session() as session:
+        moved = await session.execute(
+            update(MediaItem)
+            .where(
+                MediaItem.id == item_id,
+                MediaItem.status.in_(ingest.UNFINISHED),
+                MediaItem.error_message.is_(None),
+            )
+            .values(status=ItemStatus.PENDING_PARSE)
+            .returning(MediaItem.id)
+        )
+        found = moved.scalar_one_or_none() is not None
+        await session.commit()
+    return found
+
+
+async def _hold_unfinished(item_id: int, tries: int, exc: Exception) -> None:
+    """Hand an item that cannot be processed to a person, unless it is decided after all."""
+    async with async_session() as session:
+        item = await session.get(MediaItem, item_id)
+        if item is None or item.status not in ingest.UNFINISHED or item.error_message is not None:
+            return
+        reasons = (Reason(
+            UNAVAILABLE, None,
+            f"It could not be checked: {tries} tries failed ({type(exc).__name__}). "
+            "The service log has the details.",
+        ),)
+        held = Verdict(
+            Decision(REVIEW, reasons, policy_version(settings.config.policy)), Applied(REVIEW, reasons),
+        )
+        if not await _write_if_still(session, item, item.status, decision_values(held, _now())):
+            return
+        emit_decision(item, held)
+    await held_for_review(item_id)
+
+
+async def _work(item_id: int) -> float | None:
+    """Process one queued item. The seconds until its next try, or None when it is out of the pipeline's hands.
+
+    An exception says nothing about whether the decision was written, so the
+    row is asked: a decided one is done, and only an undecided one is tried
+    again. While the database cannot even take the hold, the item is kept.
+    """
+    try:
+        if item_id in _failures and not await _start_again(item_id):
+            return None
+        await process_item(item_id)
+        return None
+    except Exception as exc:
+        log.exception("Pipeline failed for item %d", item_id)
+        tries = _failures[item_id] = _failures.get(item_id, 0) + 1
+        try:
+            if tries > len(_RETRY_DELAYS):
+                await _hold_unfinished(item_id, tries, exc)
+                return None
+            if not await _start_again(item_id):
+                return None
+        except Exception:
+            log.exception("Could not write what is next for item %d; it is tried again", item_id)
+        return _RETRY_DELAYS[min(tries, len(_RETRY_DELAYS)) - 1]
+
+
 async def process_queue(queue) -> None:
     """Worker that processes items from the ingestion queue."""
     while True:
         item_id = await queue.get()
+        wait = None
         try:
-            await process_item(item_id)
-        except Exception:
-            log.exception("Pipeline failed for item %d", item_id)
+            wait = await _work(item_id)
         finally:
+            if wait is None:
+                _failures.pop(item_id, None)
+                ingest.release(item_id)
+            else:
+                # Not slept out here: the other items need the worker.
+                asyncio.get_running_loop().call_later(wait, queue.put_nowait, item_id)
             queue.task_done()
 
 
@@ -1328,6 +1533,8 @@ async def reprocess_failed() -> int:
                     .where(
                         MediaItem.id == item_id,
                         MediaItem.error_message == OP_REPARSE,
+                        # A rejection leaves the marker, and it stands.
+                        MediaItem.status.in_(ingest.UNFINISHED),
                     )
                     .values(
                         status=ItemStatus.ERROR,

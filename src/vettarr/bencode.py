@@ -190,6 +190,32 @@ def torrent_name(info: dict) -> str | None:
     return _text(names[0]) if names else None
 
 
+def names_and_size(data: bytes) -> tuple[list[str], int]:
+    """Every name a torrent carries, and the bytes of all its files (0 when it does not say)."""
+    try:
+        meta = decode(data)
+    except ValueError:
+        return [], 0
+    info = meta.get(b"info") if isinstance(meta, dict) else None
+    if not isinstance(info, dict):
+        return [], 0
+
+    def length(entry: Any) -> int:
+        size = entry.get(b"length") if isinstance(entry, dict) else None
+        return size if isinstance(size, int) and size > 0 else 0
+
+    entries, tree = info.get(b"files"), info.get(b"file tree")
+    listed = length(info) + sum(map(length, entries if isinstance(entries, list) else ()))
+    in_tree, waiting = 0, [tree]
+    while waiting:
+        node = waiting.pop()
+        if isinstance(node, dict):
+            in_tree += length(node.get(b""))
+            waiting += [child for name, child in node.items() if name]
+    # A torrent with both lists the same files twice.
+    return [_text(name) for name in _names(info)], max(listed, in_tree)
+
+
 def file_names(info: dict, *, strict: bool = False) -> list[str] | None:
     """The name of every file any client could see in this torrent, without folders.
 

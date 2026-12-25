@@ -138,6 +138,9 @@ class _Result:
         self._rows = list(rows)
         self.rowcount = len(self._rows) if rowcount is None else rowcount
 
+    def __iter__(self):
+        return iter(self._rows)
+
     def all(self):
         return list(self._rows)
 
@@ -234,7 +237,9 @@ class FakeSession:
 
     def _select(self, statement):
         described = statement.column_descriptions
-        entity = described[0]["entity"]
+        entity = described[0].get("entity")
+        if entity is None:
+            return _Result([])  # A function, not a table: an advisory lock.
         if entity is Download and statement._setup_joins:
             # Recovery checks both status columns, even though they have the same name.
             [(target, on, _, _)] = statement._setup_joins
@@ -253,6 +258,17 @@ class FakeSession:
             row for row in self.store.rows[entity].values()
             if statement.whereclause is None or _matches(statement.whereclause, row)
         ]
+        if entity is MediaItem and statement._setup_joins:
+            # The duplicate check: each item beside its content check, if it has one.
+            [(target, _, _, how)] = statement._setup_joins
+            assert target.name == ContentCheck.__tablename__ and how["isouter"]
+            checks = {c.media_item_id: c for c in self.store.all(ContentCheck)}
+            return _Result([
+                (*(getattr(checks.get(r.id), d["name"], None) if d["entity"] is ContentCheck else getattr(r, d["name"])
+                   for d in described[:-1]),
+                 ((r.signals or {}).get("_identity") or {}).get("ok"))
+                for r in rows
+            ])
         for clause in reversed(statement._order_by_clauses):
             descending = False
             if isinstance(clause, UnaryExpression):

@@ -35,6 +35,7 @@ from test_wiring import _throwaway_postgres
 from vettarr import pipeline
 from vettarr.checker import gather
 from vettarr.checker.imdb_client import ParentsGuide
+from vettarr.checker.policy import APPROVE, Applied, Decision, Reason
 from vettarr.checker.tmdb_client import MATCH_WITH_YEAR, TMDBResult
 from vettarr.config import runtime
 from vettarr.models import AutoDecision, ContentCheck, ItemStatus, MediaItem, MediaType
@@ -226,6 +227,7 @@ class SameWorkTests(unittest.TestCase):
     def test_a_release_of_the_title_in_the_client_is_held(self) -> None:
         self.held([
             (media_item("Ox", M, 2021), "Ox.2021.1080p.WEB-DL.x264-KITE"),
+            (media_item("The Ox", M, 2021), "Ox.2021.1080p.WEB-DL.x264-KITE"),
             (media_item("Ox", S, season="S02"), "Ox.S02E05.1080p.WEB-DL.x264-KITE"),
             (media_item("Ox", S, season="S02"), "Ox.S01-S03.1080p.WEB-DL.x264-KITE"),
             (media_item("Über Ox", M, 2019), "Ueber.Ox.2019.1080p.WEB-DL-KITE"),
@@ -544,6 +546,30 @@ class DuplicatesAgainstPostgresTests(unittest.TestCase):
         ):
             with self.subTest(beside=status.value, run=run.value):
                 self.assertIn("duplicate", asyncio.run(go(status, run)))
+
+    def test_an_approval_is_not_held_beside_another_film_of_the_same_name(self) -> None:
+        """The last look knows the fresh match too. Only the ids say that these are two films."""
+        self.search.return_value = record(500, "Harbor Light", 2024)
+        reasons = (Reason("clear", None, "clean"),)
+        approved = pipeline.Verdict(Decision(APPROVE, reasons, "v1"), Applied(APPROVE, reasons), {})
+
+        async def go(status, run):
+            other = await self.add("Harbor Light", M, status, named_tmdb_id=600)
+            item = await self.add("Harbor Light", M, run, year=2024)
+            with mock.patch.object(pipeline, "_decide", mock.AsyncMock(return_value=approved)):
+                await (pipeline.process_item(item) if run == ItemStatus.PENDING_PARSE
+                       else pipeline.recheck_waiting_items(only_ids=[item]))
+            decided = await self.row(item)
+            async with self.session() as session:
+                for i in (item, other):
+                    await session.delete(await session.get(MediaItem, i))
+                await session.commit()
+            return decided.status
+
+        for status in (ItemStatus.COMPLETED, ItemStatus.AWAITING_DATA):
+            for run in (ItemStatus.PENDING_PARSE, ItemStatus.AWAITING_DATA):
+                with self.subTest(beside=status.value, run=run.value):
+                    self.assertEqual(asyncio.run(go(status, run)), ItemStatus.APPROVED)
 
 
 if __name__ == "__main__":

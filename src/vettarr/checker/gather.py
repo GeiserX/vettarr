@@ -755,7 +755,9 @@ async def costly_signals(
     if "issue_newer_than_owned" in needed and media_type == "magazine" and getattr(item, "title", None):
         lookups.append(({"issue_newer_than_owned"}, issue_newer_than_owned))
     if needed & _SEARCH_SIGNALS or ("size_gb" in needed and not size_known):
-        lookups.append((needed & _SEARCH_SIGNALS, lambda: _search_signals(session, item, tmdb, needed, cfg)))
+        # The size the post states is the one that counts.
+        wanted = needed - {"size_gb"} if size_known else needed
+        lookups.append((needed & _SEARCH_SIGNALS, lambda: _search_signals(session, item, tmdb, wanted, cfg)))
     if needed & _TORRENT_SIGNALS:
         lookups.append((set(_TORRENT_SIGNALS), lambda: _torrent_signals(item, cfg)))
 
@@ -774,18 +776,28 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
     links its own torrent downloads that torrent, which no search describes:
     its seeders are missing, not another release's.
     """
+    from vettarr import ingest
+    from vettarr.searcher import providers
+    from vettarr.searcher.fits import episode_asked, fits
+    from vettarr.searcher.search_service import NO_SEARCH, SearchItem, first_that_fits, search_for
+
     def gap(value: dict[str, str]) -> dict[str, Any]:
         return {"seeders": value} if "seeders" in needed else {}
 
+    none_fits = dict.fromkeys(needed & {"seeders", "size_gb"}, missing("no release the search found is this title"))
+    asked = SearchItem(
+        title=item.title, year=item.year, season=item.season, media_type=item.media_type,
+        tmdb_title=tmdb.title if tmdb else None,
+        tmdb_id=tmdb.tmdb_id if tmdb else None, imdb_id=tmdb.imdb_id if tmdb else None,
+        tmdb_original_title=tmdb.original_title if tmdb else None,
+        episode=episode_asked(item.season, getattr(item, "raw_text", None)),
+    )
     stored = await _latest_search(session, item.id)
-    if stored is not None and stored.best_match_title:
+    if stored is not None and (stored.best_match_title or stored.prowlarr_results):
+        if not fits(stored.best_match_title, asked)[0]:
+            return none_fits
         seeders, size = stored.best_match_seeders, stored.best_match_size
     else:
-        from vettarr import ingest
-        from vettarr.searcher import providers
-        from vettarr.searcher.fits import episode_asked
-        from vettarr.searcher.search_service import NO_SEARCH, SearchItem, search_for
-
         links = list(getattr(item, "external_links", None) or [])
         if ingest.direct_add_of(item, cfg) or providers.linked_torrent(cfg.providers, links) is not None:
             return gap(missing("the post's own torrent is what downloads, and no search describes it"))
@@ -793,26 +805,19 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
             return gap(missing("no title to search for"))
         found = _recall(("search", item.id))
         if found is None:
-            result = await search_for(
-                SearchItem(
-                    title=item.title, year=item.year, season=item.season, media_type=item.media_type,
-                    tmdb_title=tmdb.title if tmdb else None,
-                    tmdb_id=tmdb.tmdb_id if tmdb else None, imdb_id=tmdb.imdb_id if tmdb else None,
-                    tmdb_original_title=tmdb.original_title if tmdb else None,
-                    episode=episode_asked(item.season, getattr(item, "raw_text", None)),
-                ),
-                cfg,
-            )
+            result = await search_for(asked, cfg)
             if result.error == NO_SEARCH:
                 return gap(unavailable("prowlarr"))
             if result.error is not None:
                 return gap(missing("the search failed"))
-            best = result.results[0] if result.results else None
-            found = (bool(best), getattr(best, "seeders", None), getattr(best, "size", None))
+            best = first_that_fits(result, asked)
+            found = (len(result.results), best is not None, getattr(best, "seeders", None), getattr(best, "size", None))
             _keep(("search", item.id), found, SEARCH_SECONDS)
         if not found[0]:
             return gap(missing("the search found nothing"))
-        _any, seeders, size = found
+        _count, any_fits, seeders, size = found
+        if not any_fits:
+            return none_fits
     out: dict[str, Any] = {}
     if "seeders" in needed:
         out["seeders"] = seeders if isinstance(seeders, int) else missing("no seeders stated")

@@ -132,6 +132,8 @@ class ScriptedSession:
     async def execute(self, statement):
         self.statements.append(statement)
         if isinstance(statement, Select):
+            if statement.selected_columns.keys()[0] == "title":
+                return ()  # The titles of other items: there are none.
             return ScriptedResult(None, rows=self.ids)
         values = set_of(statement)
         if values.get("status") is ItemStatus.CHECKING:
