@@ -59,14 +59,40 @@ jobs:
 
   # The image is built only on a tag, so a Dockerfile change could reach a
   # release untested: the python:3.14 bump (PR 1) kept a 3.12 path and the
-  # v1.0.1 build failed. This builds it on every PR, for amd64, and pushes nothing.
+  # v1.0.1 build failed. This builds it on every PR and pushes nothing, then
+  # starts it as the README's quick start does: an image can build and still
+  # not start, or start without its stylesheet or its migrations.
   image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
+
+      - name: Start it as the quick start does
+        run: |
+          mkdir -p data && cp config.example.yaml data/config.yaml
+          printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
+          docker compose up -d --build
+
+      # Up to 60 seconds, then / and the stylesheet must both answer 200.
+      - name: It answers, with its stylesheet
+        run: |
+          status() { curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:4850$1" || true; }
+          until [ "$(status /)" = 200 ] || [ "$SECONDS" -ge 60 ]; do sleep 1; done
+          for path in / /static/app.css; do
+            code=$(status "$path")
+            echo "$path $code"
+            [ "$code" = 200 ]
+          done
+
+      # An image without alembic/ logs a warning and starts all the same.
+      - name: Its migrations ran to the head
+        run: |
+          revision=$(docker compose exec -T app alembic current) || true
+          echo "$revision"
+          grep -q '(head)' <<< "$revision"
+
+      # The containers wrote data/ and postgres/ into the checkout as other
+      # users. Keep the steps after the start to ones that do not read them.
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color
