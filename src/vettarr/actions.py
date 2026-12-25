@@ -375,12 +375,13 @@ async def search(
         tmdb_title, tmdb_id, imdb_id, tmdb_original_title = check
         await session.commit()
 
+    asked = search_service.SearchItem(
+        claimed.title, claimed.year, claimed.season, claimed.media_type,
+        tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id, tmdb_original_title=tmdb_original_title,
+        episode=episode_asked(claimed.season, claimed.raw_text),
+    )
     try:
-        result = await search_service.search_for(search_service.SearchItem(
-            claimed.title, claimed.year, claimed.season, claimed.media_type,
-            tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id, tmdb_original_title=tmdb_original_title,
-            episode=episode_asked(claimed.season, claimed.raw_text),
-        ))
+        result = await search_service.search_for(asked)
     except Exception as exc:
         # A search that failed, or the item would stay claimed until the next start.
         log.exception("The search for item %d raised", item_id)
@@ -390,7 +391,9 @@ async def search(
     async with async_session() as session:
         # A search that did not complete stores nothing: the last one that did
         # stays the item's latest, with its releases still on offer.
-        ts = None if failure else search_service.store_search(session, item_id, result)
+        ts = None if failure else search_service.store_search(
+            session, item_id, result, search_service.first_that_fits(result, asked),
+        )
         await session.flush()
         final_status = (
             ItemStatus.PENDING_REVIEW

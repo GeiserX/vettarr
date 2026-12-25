@@ -284,7 +284,7 @@ class Card:
     item: MediaItem
     check: ContentCheck | None = None
     #: The latest stored search: ``search_id``, ``found``, and its best release's
-    #: ``title``, ``size`` and ``seeders`` when it found one.
+    #: ``title``, ``size`` and ``seeders`` when one of them is the item's title.
     search: dict[str, Any] | None = None
     download: Download | None = None
     #: "torrent file" or "magnet" when approving adds what the post carried.
