@@ -1421,7 +1421,8 @@ def check_title(
     """What the rules about the title itself say of one already in the library.
 
     ``REFUSED``, ``ASKED``, ``UNCHECKED``, ``CLEAR_WITHOUT_GUIDE`` or
-    ``CLEAR``, with the reasons. The hits are the ones ``evaluate`` finds.
+    ``CLEAR``, with the reasons. The hits are the ones ``evaluate`` finds,
+    but for one that only an empty list makes: that is missing data here.
     Missing data is read more strictly: here nothing waits and no
     ``when_missing`` lets a title through, so ``CLEAR`` means every one of
     these rules had its data and none hit. ``CLEAR_WITHOUT_GUIDE`` is that,
@@ -1444,11 +1445,18 @@ def check_title(
     gaps: list[Reason] = []
     only_the_guide = True
     for step in _walk_rules(rules, signals, policy.lists, min_votes, check_silence=True):
-        if step.hit:
-            found[step.rule.on_hit].append(Reason(RULE, step.rule.id, step.text))
+        hit, text = step.hit, step.text
+        if hit and step.rule.is_group:
+            # `not` turns "nothing was found" into a hit, also when there was nothing to find it in.
+            strict, said, _ = _condition(
+                step.rule, signals, policy.lists, min_votes, step.rule.on_hit != APPROVE, silence_clears=False)
+            if strict is None:
+                hit, text = None, said
+        if hit:
+            found[step.rule.on_hit].append(Reason(RULE, step.rule.id, text))
             continue
-        if step.hit is None or step.silent:
-            gaps.append(Reason(MISSING, step.rule.id, step.text))
+        if hit is None or step.silent:
+            gaps.append(Reason(MISSING, step.rule.id, text))
             only_the_guide = only_the_guide and all(
                 signals.get(leaf.check) == missing(GUIDE_NOT_ASKED)
                 for leaf in _open_leaves(step.rule, signals, policy.lists, min_votes)

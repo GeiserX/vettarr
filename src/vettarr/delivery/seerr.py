@@ -13,12 +13,12 @@ manage-requests permission, which the key's own user (the admin) has.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal
 
 import httpx
 
-from vettarr.delivery.http import Api, DeliveryError
+from vettarr.delivery.http import Api, DeliveryError, dated
 
 Kind = Literal["movie", "tv"]
 
@@ -79,11 +79,7 @@ def request_of(origin_key: str | None) -> tuple[str, int] | None:
 
 def created_at(request: dict[str, Any]) -> datetime | None:
     """When a request was made, as Seerr dates it (``createdAt``)."""
-    try:
-        made = datetime.fromisoformat(str(request.get("createdAt") or "").replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return made if made.tzinfo is not None else made.replace(tzinfo=timezone.utc)
+    return dated(request.get("createdAt"))
 
 
 class SeerrClient:

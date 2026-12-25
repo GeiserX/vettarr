@@ -569,7 +569,7 @@ class LostClaimTests(OneDeliveryCase):
         self.radarr.set_monitored.assert_not_awaited()
         self.assertEqual(said(), [])
         # A rejection from here still finds the entry.
-        with mock.patch.object(delivery, "_entry_of", mock.AsyncMock(return_value=11)):
+        with mock.patch.object(delivery, "_entry_of", mock.AsyncMock(return_value=(11, True))):
             await self.reject(item_id)
         self.radarr.cancel_downloads.assert_awaited_once_with(11)
 

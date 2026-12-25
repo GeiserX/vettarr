@@ -117,7 +117,7 @@ class MatchSetTests(BotCase):
         text, keys = self.card(self.held(7, **self.SET))
         self.assertIn("A person set the TMDB match to \u201cCopper Moon\u201d (2019), TMDB 22", text)
         self.assertIn("The post was read as \u201cThe &lt;Lantern&gt; Keeper\u201d (2024).", text)
-        self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], [f"approve:7:{actions.seen(self.store.rows[MediaItem][7])}"])
+        self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], [f"approve:7:{actions.seen(self.store.rows[MediaItem][7], self.store.rows[ContentCheck].get(7))}"])
 
     def test_the_card_says_when_one_episode_orders_its_whole_series(self) -> None:
         text, _ = self.card(self.held(7, signals={"_episode": "it is one episode, and approving it orders the whole series"}))
@@ -148,7 +148,7 @@ class MatchSetTests(BotCase):
             asyncio.run(handlers._handle_details(self.query, 7))
         said = respond.await_args.kwargs
         self.assertIn("A person set the TMDB match", said["text"])
-        self.assertIn(f"approve:7:{actions.seen(self.store.rows[MediaItem][7])}", [b.callback_data for b in buttons(said["reply_markup"])])
+        self.assertIn(f"approve:7:{actions.seen(self.store.rows[MediaItem][7], self.store.rows[ContentCheck].get(7))}", [b.callback_data for b in buttons(said["reply_markup"])])
 
     def test_an_old_card_is_answered_with_the_new_one(self) -> None:
         item = self.held(7, **self.SET)

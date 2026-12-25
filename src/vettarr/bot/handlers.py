@@ -262,7 +262,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         parts.append(f'\n<a href="{_h(url)}">Open in vettarr</a>')
 
     text = "\n".join(parts)
-    keyboard = review_keyboard(item.id, is_flagged, button_url(url), actions.seen(item))
+    keyboard = review_keyboard(item.id, is_flagged, button_url(url), actions.seen(item, check))
 
     poster = check.poster_url if check else None
     if poster:
@@ -302,7 +302,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         log.warning("Telegram refused a review card with a link button to web.base_url; sent without the button")
         await _bot_app.bot.send_message(
             chat_id=chat_id, text=text, parse_mode="HTML",
-            reply_markup=review_keyboard(item.id, is_flagged, seen=actions.seen(item)),
+            reply_markup=review_keyboard(item.id, is_flagged, seen=actions.seen(item, check)),
         )
 
 
@@ -716,7 +716,7 @@ async def _handle_details(query, item_id: int) -> None:
         item_id,
         item.auto_recommendation == Recommendation.REJECT,
         button_url(item_url(item_id)),
-        actions.seen(item),
+        actions.seen(item, check),
     )
     await _respond(query, text="\n".join(lines), reply_markup=keyboard)
 

@@ -313,6 +313,22 @@ class SeerrLostAnswerTests(kt.KeepTryingCase):
                 run(actions.reject(item.id, self.posts))
                 self.assertEqual(len(self.seerr.requests), 1)
 
+    def test_one_the_same_user_made_since_is_not(self) -> None:
+        """Seerr was given this app its own user, or a person's: then only the date tells the two apart."""
+        for rejected_first in (False, True):
+            with self.subTest(rejected_first=rejected_first):
+                self.setUp()
+                item = self.approved()
+                self.seerr.instead[self.REQUEST] = [httpx.ReadTimeout]
+                self.turn()
+                self.seerr.add_request("movie", TMDB_ID, user=2, created_at="2099-01-01T00:00:00.000Z")
+                if not rejected_first:
+                    kt.due(item)
+                    self.turn()
+                    self.assertIs(self.download().created_torrent, False)
+                run(actions.reject(item.id, self.posts))
+                self.assertEqual(len(self.seerr.requests), 1)
+
     def test_a_request_that_was_there_before_the_lost_answer_is_not(self) -> None:
         self.seerr.add_request("movie", TMDB_ID, user=2)
         item = self.approved()
@@ -488,6 +504,7 @@ class PickedAfterTheTriesTests(kt.DownloadClientCase):
         item = self.left_there()
         self.assertTrue(self.pick(item, kt.OTHER_HASH).ok)
         self.assertEqual(list(self.client.torrents), [kt.OTHER_HASH])
+        self.assertFalse([r for r in self.reasons(item) if "earlier torrent" in r])
 
     def test_a_pick_that_fails_does_not_lose_sight_of_that_torrent(self) -> None:
         item = self.left_there()
@@ -503,6 +520,7 @@ class PickedAfterTheTriesTests(kt.DownloadClientCase):
         item = self.left_there()
         with mock.patch.object(QBittorrentClient, "remove_torrent", mock.AsyncMock(return_value=False)):
             self.assertIn("Look in qBittorrent", self.pick(item, kt.OTHER_HASH).message)
+        self.assertIn(f"an earlier torrent of it (hash {kt.HASH[:16]}) may still be in qBittorrent", self.reasons(item)[-1])
 
     def test_the_same_release_is_kept_and_stays_this_item_s(self) -> None:
         item = self.left_there()
@@ -520,6 +538,20 @@ class PickedAfterTheTriesTests(kt.DownloadClientCase):
         self.assertEqual((item.status, self.download().created_torrent), (ItemStatus.DOWNLOADING, False))
         run(actions.reject(item.id, self.posts))
         self.assertEqual(list(self.client.torrents), [kt.HASH])
+
+
+class BrokenAfterASilenceTests(kt.DownloadClientCase):
+    def test_a_broken_torrent_ends_the_count_of_the_silence_before_it(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.client.down = httpx.ConnectError
+        self.poll()
+        self.assertEqual(list(scheduler._unanswered.values()), [1])
+        self.client.down = None
+        with mock.patch.object(scheduler.qbt, "get_torrent_progress", mock.AsyncMock(side_effect=scheduler.BrokenTorrent("it stopped"))):
+            self.poll()
+        self.assert_settled(item, ItemStatus.ERROR)
+        self.assertEqual(scheduler._unanswered, {})
 
 
 class FinishedAndRemovedTests(kt.DownloadClientCase):

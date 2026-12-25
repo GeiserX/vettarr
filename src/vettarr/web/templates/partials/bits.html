@@ -67,7 +67,7 @@
     <span class="release-title"{% if row %} title="{{ card.best.title }}"{% endif %}>{{ card.best.title }}</span>
     <span class="text-muted">{{ card.best.size|size_fmt }} · {{ card.best.seeders or 0 }} seeders{% if card.best.found > 1 %} · {{ card.best.found }} found{% endif %}</span></p>
 {% elif card.search %}
-<p class="release"><span class="release-label">Best release</span> <span class="text-muted">{% if card.search.found %}{{ card.search.found }} found, and none is surely this title. Open the item to pick one.{% else %}The last search found nothing.{% endif %}</span></p>
+<p class="release"><span class="release-label">Best release</span> <span class="text-muted">{% if card.search.found %}{{ card.search.found }} found, and none is surely this title.{% if card.can_grab %} Open the item to pick one.{% else %} The service it goes to picks the release.{% endif %}{% else %}The last search found nothing.{% endif %}</span></p>
 {% elif card.item.title %}
 <p class="release"><span class="release-label">Best release</span> <span class="text-muted">Not searched yet.</span></p>
 {% endif %}

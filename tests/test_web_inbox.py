@@ -313,6 +313,10 @@ class CardTests(unittest.TestCase):
         shown = str(web_app.templates.env.get_template("partials/bits.html").module.best(card))
         self.assertIn("4 found, and none is surely this title. Open the item to pick one.", shown)
         self.assertNotIn("found nothing", shown)
+        card.to_client = False
+        shown = str(web_app.templates.env.get_template("partials/bits.html").module.best(card))
+        self.assertIn("The service it goes to picks the release.", shown)
+        self.assertNotIn("to pick one", shown)
 
     def test_a_type_delivered_elsewhere_has_no_release_to_grab(self) -> None:
         card = self.rows.card(self.rows.searched, to_client=False)
@@ -776,7 +780,7 @@ class InboxActionTests(PageCase):
     def test_an_action_answers_with_the_row_and_the_new_counts(self) -> None:
         resp, ran = self.post_row("approve", ok("Queued The Lantern Keeper for download."))
         self.assertEqual(resp.status_code, 200)
-        ran.assert_awaited_once_with(self.item.id, card=None)
+        ran.assert_awaited_once_with(self.item.id, card="")
         self.assertTrue(resp.text.lstrip().startswith(f'<article id="row-{self.item.id}" class="row'))
         self.assertNotIn("<html", resp.text)
         self.assertNotRegex(resp.text, r"<article[^>]*hx-swap-oob")
@@ -845,7 +849,7 @@ class InboxActionTests(PageCase):
         # The largest id there is still goes through.
         with acting("approve", ok()) as ran:
             self.assertEqual(self.post("/inbox/2147483647/approve", headers=FROM_INBOX).status_code, 200)
-        ran.assert_awaited_once_with(2147483647, card=None)
+        ran.assert_awaited_once_with(2147483647, card="")
 
     def test_the_row_fragment_alone(self) -> None:
         resp = self.get(f"/inbox/row/{self.item.id}", headers=FROM_INBOX)
@@ -887,7 +891,7 @@ class BulkTests(PageCase):
     def test_what_was_left_out_is_said(self) -> None:
         for data, said in (
             ({}, "1 left out: this page is out of date. Reload it and try again."),
-            ({"shown": [f"{item.id}:{actions.seen(item)}" for item in self.items]},
+            ({"shown": [f"{item.id}:{actions.seen(item, item.content_check)}" for item in self.items]},
              "1 was left as it is: already decided or being processed."),
         ):
             with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids[:1])):
@@ -1431,7 +1435,7 @@ class ItemActionTests(PageCase):
         ):
             with self.subTest(url=url), acting(name, actions.SearchOutcome(i, actions.Status.OK, f"{name} ran.", search_id=1)) as ran:
                 resp = self.post(url, headers=HTMX)
-                ran.assert_awaited_once_with(*args, **({"card": None} if name == "approve" else {}))
+                ran.assert_awaited_once_with(*args, **({"card": ""} if name == "approve" else {}))
                 self.assertEqual(resp.status_code, 200)
                 self.assertTrue(resp.text.lstrip().startswith('<article id="item-panel"'))
                 self.assertEqual(json.loads(resp.headers["HX-Trigger"]), {

@@ -7,6 +7,7 @@ what it answered and the service's own short message; never a header.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -166,6 +167,15 @@ async def arr_cancel(api: Api, rows: list[dict[str, Any]]) -> None:
         await api.request("DELETE", f"/api/v3/queue/{row['id']}", missing_ok=True, params={
             "removeFromClient": "true", "blocklist": "false", "skipRedownload": "true",
         })
+
+
+def dated(value: Any) -> datetime | None:
+    """A moment as a target writes it, or None when it wrote none."""
+    try:
+        moment = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
 async def arr_version(api: Api) -> str:

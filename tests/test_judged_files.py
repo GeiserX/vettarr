@@ -344,6 +344,22 @@ class PersonTests(JudgedCase):
         self.approve(item)
         self.assertEqual(self.file_added(), OTHER_CLEAN)
 
+    def overruled(self, *rules):
+        """Approved by a person who saw clean files and another rule's objection."""
+        self.use(policy(*rules, {"id": "hd", "check": "resolution", "any_of": ["1080p"], "on_hit": "review"}))
+        self.linked = CLEAN
+        item = self.film(external_links=[LINK])
+        self.assertEqual(self.decide(item), "review")
+        return item
+
+    def test_files_nobody_could_read_are_not_lost_behind_what_the_person_overruled(self) -> None:
+        item = self.overruled(NO_EXE)
+        self.linked = LOADED
+        unread = mock.AsyncMock(return_value=gather.files_unread("it lists too many files"))
+        with mock.patch.object(gather, "_listed", unread):
+            self.approve(item)
+        self.assert_held(item, "it lists too many files")
+
     def test_a_copy_a_person_wanted_is_still_judged_by_its_files(self) -> None:
         """A duplicate ends the decision before any rule, so the rules are read without it."""
         item = self.held_by_rule()

@@ -211,6 +211,30 @@ class RadarrOutageTests(KeepTryingCase):
         self.assertIs(self.radarr.movies[11]["monitored"], False)
         self.assert_settled(item, ItemStatus.REJECTED)
 
+    def somebody_adds_it_after_the_lost_try(self) -> MediaItem:
+        """The add never got there, and a person added the movie in Radarr an hour later."""
+        item = self.approved()
+        self.radarr.instead[("POST", self.MOVIES)] = [httpx.ReadTimeout]
+        self.turn()
+        self.assert_waits(item, 30)
+        self.radarr.hold(has_file=False)["added"] = (
+            datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return item
+
+    def test_a_movie_somebody_added_since_is_not_this_item_s(self) -> None:
+        item = self.somebody_adds_it_after_the_lost_try()
+        due(item)
+        self.turn()
+        self.assert_settled(item, ItemStatus.DOWNLOADING)
+        self.assertIs(self.download().created_torrent, False)
+        self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
+        self.assertIs(self.radarr.movies[11]["monitored"], True)
+
+    def test_rejecting_while_it_waits_leaves_somebody_else_s_movie_and_says_so(self) -> None:
+        item = self.somebody_adds_it_after_the_lost_try()
+        self.assertIn("may be somebody else's", run(actions.reject(item.id, self.posts)).message)
+        self.assertIs(self.radarr.movies[11]["monitored"], True)
+
     def test_a_movie_turned_on_whose_search_was_not_answered_is_searched_at_the_next_try(self) -> None:
         self.radarr.hold(has_file=False, monitored=False)
         self.radarr.instead[("POST", "/api/v3/command")] = [httpx.ReadTimeout]
@@ -249,6 +273,22 @@ class SonarrOutageTests(KeepTryingCase):
         dl = self.download()
         self.assertEqual((dl.created_torrent, dl.remote_changes), (True, {"series": True, "seasons": [2]}))
         self.assertEqual(len(self.sonarr.sent("POST", self.SERIES)), 1)
+
+    def test_only_a_series_from_the_lost_try_is_this_item_s(self) -> None:
+        for hours, ours in (0, True), (1, False):
+            with self.subTest(hours=hours):
+                self.setUp()
+                item = self.approved_series()
+                self.sonarr.instead[("POST", self.SERIES)] = [httpx.ReadTimeout]
+                self.turn()
+                self.assert_waits(item, 30)
+                self.sonarr.hold(monitored_seasons=(2,))["added"] = (
+                    datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                due(item)
+                self.turn()
+                dl = self.download()
+                self.assertEqual((dl.created_torrent, dl.remote_changes),
+                                 (ours, {"series": True, "seasons": [2]} if ours else None))
 
     def test_seasons_turned_on_before_the_silence_stay_this_item_s(self) -> None:
         self.sonarr.hold(monitored_seasons=(1,))

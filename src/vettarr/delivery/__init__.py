@@ -51,7 +51,7 @@ from vettarr.database import async_session
 from vettarr.delivery import abreq as abreq_api
 from vettarr.delivery import seerr as seerr_api
 from vettarr.delivery.abreq import AbreqClient
-from vettarr.delivery.http import DeliveryError
+from vettarr.delivery.http import DeliveryError, dated
 from vettarr.delivery.radarr import RadarrClient
 from vettarr.delivery.seerr import SeerrClient
 from vettarr.delivery.sonarr import SonarrClient, season_numbers, seasons_complete
@@ -279,6 +279,22 @@ class _Marked:
 _MARK = ("delivery_target", "remote_id", "qbittorrent_hash", "created_torrent", "remote_changes", "status", "started_at")
 
 
+#: Under which key of ``remote_changes`` a mark keeps when the target was asked.
+_ASKED = "asked"
+#: How far from that moment the target may date what the lost request made: its answer time, and two clocks.
+_ASKED_WITHIN = timedelta(minutes=2)
+
+
+def _made_then(changes: dict[str, Any] | None, made: datetime | None) -> bool:
+    """Whether something at the target dates from the request whose answer was lost.
+
+    A person can add the same title between two tries. Theirs is not this
+    item's to take back, and only the date tells the two apart.
+    """
+    asked = (changes or {}).get(_ASKED)
+    return bool(asked) and made is not None and abs(made - datetime.fromisoformat(asked)) <= _ASKED_WITHIN
+
+
 async def _marked(item: Any, target: str) -> _Marked | None:
     async with async_session() as session:
         dl = (
@@ -297,7 +313,8 @@ async def _mark(
     An add whose answer is lost, or a stop right after it, would leave there
     an entry that reads as somebody else's: the next try would call it "had
     it before", and a rejection would leave it fetching. ``remote_id`` is
-    None for an entry that is not there yet. ``started_at`` is None until the
+    None for an entry that is not there yet, and the row then keeps when it
+    was asked for (``_made_then``). ``started_at`` is None until the
     target said that it did it. A mark an earlier try left like that is over:
     this try has just seen that nothing came of it.
     """
@@ -316,6 +333,8 @@ async def _mark(
             dl.delivery_target = None  # so `record_delivery` adds to nothing it said
         else:
             before = {name: getattr(dl, name) for name in _MARK}
+        if remote_id is None:
+            changes = {**(changes or {}), _ASKED: retry.now().isoformat()}
         record_delivery(dl, target, remote_id, True, changes)
         dl.status, dl.started_at = DownloadStatus.PENDING, None
         await session.commit()
@@ -437,8 +456,8 @@ async def _to_radarr(item: Any, config: Config) -> Handed:
         return Handed(in_library=True, remote_id=movie["id"])
     turned_on = marked is not None and marked.remote_id == str(movie["id"])
     if movie.get("monitored") and not turned_on:
-        # An earlier try's add made it when that try was the one to find none.
-        return Handed(remote_id=movie["id"], created=marked is not None and marked.remote_id is None)
+        # An earlier try's add made it when it is from then.
+        return Handed(remote_id=movie["id"], created=marked is not None and _made_then(marked.changes, dated(movie.get("added"))))
     # There, with no file, and nobody is looking for one, or an earlier try
     # turned it on and its search was not answered.
     if not movie.get("monitored"):
@@ -499,9 +518,10 @@ async def _to_sonarr(item: Any, config: Config) -> Handed:
     off = _to_turn_on(series, wanted)
     turned_on = marked is not None and marked.remote_id == str(series["id"])
     if not off["series"] and not off["seasons"] and not turned_on:
-        # An earlier try's add made it when that try was the one to find none.
-        ours = marked is not None and marked.remote_id is None
-        return Handed(remote_id=series["id"], created=ours, changes=marked.changes if ours else None)
+        # An earlier try's add made it when it is from then.
+        ours = marked is not None and _made_then(marked.changes, dated(series.get("added")))
+        kept = {k: v for k, v in marked.changes.items() if k != _ASKED} if ours else None
+        return Handed(remote_id=series["id"], created=ours, changes=kept)
     if off["series"] or off["seasons"]:
         await _turn_on(item, SONARR, series["id"], client.monitor(series, wanted), off)
     await client.search(series["id"])
@@ -546,12 +566,13 @@ def _open_requests(
 def _asked_by(
     user_id: int | None, info: dict[str, Any], wanted: list[int] | None, changes: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """The request a lost answer left in Seerr: made as this app's user, and not there before (``changes``)."""
+    """The request a lost answer left in Seerr: made as this app's user, then, and not there before (``changes``)."""
     before = (changes or {}).get("before") or []
     statuses = (seerr_api.REQUEST_PENDING, seerr_api.REQUEST_APPROVED, seerr_api.REQUEST_FAILED)
     return next((
         r for r in _open_requests(info, wanted, statuses)
         if (r.get("requestedBy") or {}).get("id") == user_id and r.get("id") not in before
+        and _made_then(changes, seerr_api.created_at(r))
     ), None)
 
 
@@ -573,7 +594,10 @@ async def _to_seerr(item: Any, config: Config) -> Handed:
             await client.retry(ours["id"])
         return Handed(remote_id=ours["id"], created=True, asked_again=failed)
     tvdb_id = await _tvdb_id(item.tmdb_id, required=False) if series else None
-    changes = {"before": [r["id"] for r in info.get("requests") or [] if isinstance(r, dict) and r.get("id")]}
+    changes = {
+        "before": [r["id"] for r in info.get("requests") or [] if isinstance(r, dict) and r.get("id")],
+        _ASKED: retry.now().isoformat(),
+    }
     before = await _mark(item, SEERR, changes=changes)
     try:
         made = await client.request(kind, item.tmdb_id, tvdb_id=tvdb_id, seasons=wanted)
@@ -2101,8 +2125,8 @@ async def _cancelled(note: str, label: str, cancel: Awaitable[int]) -> TakenBack
     return TakenBack(_said(f"{note} Its running download was cancelled." if count else note, label))
 
 
-async def _entry_of(item_id: int, target: str, changes: dict[str, Any] | None) -> Any:
-    """The id at the target of what a hand-over may have made without hearing back (`_mark`), or None."""
+async def _entry_of(item_id: int, target: str, changes: dict[str, Any] | None) -> tuple[Any, bool]:
+    """(the id at the target of what a hand-over may have made without hearing back (`_mark`), whether it made it)."""
     async with async_session() as session:
         item = await session.get(MediaItem, item_id)
         tmdb_id = (
@@ -2110,16 +2134,17 @@ async def _entry_of(item_id: int, target: str, changes: dict[str, Any] | None) -
         ).scalar_one_or_none()
     client = client_for(target)
     if not tmdb_id or client is None:
-        return None
+        return None, False
     if target == SEERR:
         series = _type_name(item.media_type) == "series"
-        found = _asked_by(
-            settings.config.integrations.seerr.user_id, await client.media("tv" if series else "movie", tmdb_id),
-            seasons_of(item.season) if series else None, changes,
-        )
-    else:
-        found = await client.find(tmdb_id if target == RADARR else await _tvdb_id(tmdb_id))
-    return found["id"] if found else None
+        info = await client.media("tv" if series else "movie", tmdb_id)
+        wanted = seasons_of(item.season) if series else None
+        if found := _asked_by(settings.config.integrations.seerr.user_id, info, wanted, changes):
+            return found["id"], True
+        before = (changes or {}).get("before") or []
+        return next((r.get("id") for r in _open_requests(info, wanted) if r.get("id") not in before), None), False
+    found = await client.find(tmdb_id if target == RADARR else await _tvdb_id(tmdb_id))
+    return (found["id"], _made_then(changes, dated(found.get("added")))) if found else (None, False)
 
 
 async def withdraw(
@@ -2205,23 +2230,24 @@ async def take_back(
     told still holds the title: that is a ``delivery_failed`` event, which
     notifies.
     """
-    if target in REMOTE and not remote_id and not created:
-        # Only a mark nobody could settle is left like this (`forget_marks`).
-        label = LABELS[target]
-        taken = TakenBack(
-            f"{label} was asked for it and never answered. What is there may be somebody else's, so it is "
-            f"left as it is. Look in {label}."
-        )
-        await _note_taken_back(item_id, taken, target, None)
-        return taken
     if target in REMOTE and not remote_id:
-        try:
-            remote_id = await _entry_of(item_id, target, changes)
-        except DeliveryError as exc:
-            taken = TakenBack(f"{LABELS[target]} could not be told, and may still have it: {exc}.", failed=True)
+        label, there = LABELS[target], True
+        if created:
+            try:
+                there, created = await _entry_of(item_id, target, changes)
+            except DeliveryError as exc:
+                taken = TakenBack(f"{label} could not be told, and may still have it: {exc}.", failed=True)
+                await _note_taken_back(item_id, taken, target, None)
+                return taken
+            remote_id = str(there) if there is not None else None
+        if there is not None and not created:
+            # Not from when it was asked for, or a mark nobody could settle (`forget_marks`).
+            taken = TakenBack(
+                f"{label} was asked for it and never answered. What is there may be somebody else's, so it is "
+                f"left as it is. Look in {label}."
+            )
             await _note_taken_back(item_id, taken, target, None)
             return taken
-        remote_id = str(remote_id) if remote_id is not None else None
     taken = await withdraw(target, remote_id, created, changes)
     if taken is None:
         return None

@@ -243,7 +243,7 @@ class EveryConditionKindTests(unittest.TestCase):
             {"id": "night", "check": "time_window", "between": ["22:00", "06:00"], "on_hit": "review"},
             {"id": "kw", "check": "keyword", "matches_any": "unwanted", "on_hit": "reject"},
             {"id": "lang", "check": "original_language", "none_of": ["en", "es"], "on_hit": "review"},
-            lists={"unwanted": ["spiders", "snakes", "clowns", "zombies", "sharks", "wasps"]},
+            lists={"unwanted": [f"list-a-word-{n}" for n in range(1, 7)]},
         )
         signals = {
             "resolution": "1080p",
@@ -309,7 +309,7 @@ class EveryConditionKindTests(unittest.TestCase):
              "any_of": ["epub", "pdf"], "on_hit": "notify"},
             {"id": "pages", "name": "Long book", "check": "pages",
              "at_least": 600, "on_hit": "review"},
-            lists={"blocked-subjects": ["alchemy", "astrology"]},
+            lists={"blocked-subjects": ["list-b-word-1", "list-b-word-2"]},
         )
         book = make_item(media_type=MediaType.EBOOK)
         signals = {
@@ -364,7 +364,7 @@ class EveryConditionKindTests(unittest.TestCase):
         policy = make_policy({
             "id": "combo",
             "all": [
-                {"check": "keyword", "any_of": ["spiders"]},
+                {"check": "keyword", "any_of": ["list-a-word"]},
                 {"check": "year", "at_least": 2000},
             ],
             "on_hit": "review",
@@ -980,8 +980,8 @@ class GuardCoverageTests(unittest.TestCase):
             {"id": "n-bad", "check": "year", "at_least": 2000, "on_hit": "review"},
             {"id": "b-bad", "check": "adult", "is": True, "on_hit": "review"},
             {"id": "t-bad", "check": "time_window", "between": ["22:00", "06:00"], "on_hit": "review"},
-            {"id": "w-bad", "check": "keyword", "any_of": ["spiders"], "on_hit": "review"},
-            {"id": "w-none", "check": "genre", "any_of": ["Horror"], "on_hit": "review"},
+            {"id": "w-bad", "check": "keyword", "any_of": ["list-a-word"], "on_hit": "review"},
+            {"id": "w-none", "check": "genre", "any_of": ["Genre A"], "on_hit": "review"},
             {"id": "w-miss", "check": "studio", "any_of": ["Northwind"], "on_hit": "review"},
             {"id": "w-unav", "check": "cast", "any_of": ["Ana"], "on_hit": "review"},
         )
@@ -1028,7 +1028,7 @@ class GuardCoverageTests(unittest.TestCase):
             {"id": "split", "check": "imdb.violence", "at_least": "severe", "split_vote": 0.4, "on_hit": "review"},
             {"id": "unrated", "check": "certification", "any_of": ["US:NC-17"], "on_hit": "review"},
             {"id": "blank", "check": "keyword", "any_of": ["!!!"], "on_hit": "review"},
-            {"id": "word", "check": "genre", "any_of": ["Horror"], "on_hit": "review"},
+            {"id": "word", "check": "genre", "any_of": ["Genre A"], "on_hit": "review"},
         )
         said = {r.rule_id: r.found for r in pol.explain(make_item(), {
             "imdb.violence": {"severity": "mild", "votes": 90},

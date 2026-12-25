@@ -230,6 +230,8 @@ async def _check_torrent(dl: Download) -> None:
     try:
         progress = await _progress(dl)
     except BrokenTorrent as exc:
+        # An answer too: the hour of silence starts again.
+        _unanswered.pop(dl.id, None)
         await delivery.stalled(dl, delivery.RemoteState(problem=str(exc)))
         return
     _unanswered.pop(dl.id, None)

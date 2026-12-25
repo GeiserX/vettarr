@@ -133,6 +133,12 @@ class SetMatchCase(lost.DatabaseCase):
     def use(self, cfg: Config) -> None:
         self.patch(runtime, "_config", cfg)
 
+    async def stamp(self, item_id: int) -> str:
+        async with self.session() as session:
+            check = (await session.execute(
+                select(ContentCheck).where(ContentCheck.media_item_id == item_id))).scalar_one_or_none()
+        return actions.seen(await self.row(item_id), check)
+
     async def mismatched(self, status=S.PENDING_REVIEW, **values) -> int:
         """An item as the policy leaves it beside a wrong match, with all that came with that match."""
         values = {
@@ -554,9 +560,9 @@ class ChosenTests(SetMatchCase):
     async def test_a_card_approves_only_the_title_it_showed(self) -> None:
         self.use(config(auto="shadow"))
         item_id = await self.mismatched()
-        before = actions.seen(await self.row(item_id))
+        before = await self.stamp(item_id)
         await actions.set_match(item_id, str(RIGHT))
-        now = actions.seen(await self.row(item_id))
+        now = await self.stamp(item_id)
         for shown in ("", before):
             result = await actions.approve(item_id, card=shown)
             self.assertEqual((result.status, result.message), (actions.Status.BUSY, actions.CARD_CHANGED))
@@ -564,6 +570,17 @@ class ChosenTests(SetMatchCase):
         self.assertTrue((await actions.approve(item_id, card=now)).ok)
         # Approved since: that is what the old card is told, not to open it again.
         self.assertEqual((await actions.approve(item_id, card=before)).message, "This item is already approved.")
+
+    async def test_a_card_approves_only_the_match_it_showed(self) -> None:
+        """A new check found another record for the same post, and had the same to say of it."""
+        item_id = await self.mismatched()
+        card = await self.stamp(item_id)
+        async with self.session() as session:
+            await session.execute(update(ContentCheck).where(ContentCheck.media_item_id == item_id).values(tmdb_id=RIGHT))
+            await session.commit()
+        self.assertEqual((await actions.approve(item_id, card=card)).message, actions.CARD_CHANGED)
+        self.assertEqual(await actions.approve_many([item_id], shown={item_id: card}), [])
+        self.assertTrue((await actions.approve(item_id, card=await self.stamp(item_id))).ok)
 
     async def test_a_card_approves_only_the_state_and_the_reasons_it_showed(self) -> None:
         """The post's torrent turned out to be another film, or the policy came to reject it."""
@@ -573,14 +590,14 @@ class ChosenTests(SetMatchCase):
         ):
             with self.subTest(now=now):
                 item_id = await self.mismatched(reasons=[{"kind": "type", "rule": None, "text": "movie is held"}])
-                card = actions.seen(await self.row(item_id))
+                card = await self.stamp(item_id)
                 async with self.session() as session:
                     await session.execute(update(MediaItem).where(MediaItem.id == item_id).values(**now))
                     await session.commit()
                 self.assertEqual((await actions.approve(item_id, card=card)).message, actions.CARD_CHANGED)
                 self.assertEqual(await actions.approve_many([item_id], shown={item_id: card}), [])
                 self.assertEqual((await self.row(item_id)).status, now.get("status", S.PENDING_REVIEW))
-                self.assertTrue((await actions.approve(item_id, card=actions.seen(await self.row(item_id)))).ok)
+                self.assertTrue((await actions.approve(item_id, card=await self.stamp(item_id))).ok)
 
     async def test_an_approval_of_before_does_not_make_a_later_rejection_a_person_s(self) -> None:
         self.use(config(outcome="reject"))
@@ -628,10 +645,10 @@ class ChosenTests(SetMatchCase):
     async def test_several_at_once_leave_the_one_that_changed(self) -> None:
         self.use(config(auto="shadow"))
         changed, looked, plain, unsaid = [await self.mismatched() for _ in range(4)]
-        shown = {i: actions.seen(await self.row(i)) for i in (changed, plain)}
+        shown = {i: await self.stamp(i) for i in (changed, plain)}
         for item_id in (changed, looked, unsaid):
             await actions.set_match(item_id, str(RIGHT))
-        shown[looked] = actions.seen(await self.row(looked))
+        shown[looked] = await self.stamp(looked)
         done = await actions.approve_many([changed, looked, plain, unsaid], shown=shown)
         self.assertEqual(sorted(done), sorted([looked, plain]))
         # A page from before an update sends no stamp: nobody knows what its row said.
@@ -968,7 +985,7 @@ class PageTests(web.WebCase):
         chosen = {"id": RIGHT, "title": "Copper Moon", "year": 2019, "was": WRONG, "post_title": "Harbour Light", "post_year": 2024}
         for signals in {}, {"_match_set": chosen}:
             card = self.detail(signals=signals).card
-            stamp = actions.seen(card.item)
+            stamp = actions.seen(card.item, card.check)
             for name, given in (
                 ("item_panel", {"d": self.detail(signals=signals)}), ("inbox_row", {"card": card}),
                 ("review_card", {"review": cards.Review(card=card, position=1, total=1)}),
@@ -999,7 +1016,7 @@ class PageTests(web.WebCase):
         self.sign_in()
         changed = actions.ActionResult(1, actions.Status.BUSY, actions.CARD_CHANGED)
         for url in ("/item/1/approve", "/inbox/1/approve", "/review/1/approve"):
-            for sent, given in ({}, None), ({"card": "0e2513baa3fb"}, "0e2513baa3fb"), ({"card": "x"}, "x"):
+            for sent, given in ({}, ""), ({"card": "0e2513baa3fb"}, "0e2513baa3fb"), ({"card": "x"}, "x"):
                 with self.subTest(url, sent=sent), mock.patch.object(actions, "approve", mock.AsyncMock(return_value=changed)) as approve:
                     answer = self.post(url, data=sent, headers={"HX-Request": "true"})
                     approve.assert_awaited_once_with(1, card=given)

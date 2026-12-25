@@ -444,6 +444,21 @@ class NeverClearTests(LibraryCase):
         self.assertIn("not checked: violence, gore. Add --with-guide.", out)
         self.assertEqual(out.count("--with-guide"), 1)
 
+    def test_a_hit_that_only_an_empty_list_makes_is_a_gap(self) -> None:
+        family = {"check": "genre", "any_of": ["Family"]}
+        for rule in ({"id": "f", "on_hit": "reject", "not": family},
+                     {"id": "f", "on_hit": "review", "all": [{"not": family}, {"check": "year", "at_least": 1950}]}):
+            with self.subTest(rule=rule):
+                _, report = self.only(film("Little Boats", genres=[]), rule)
+                self.assertEqual(self.why(report, "unchecked"), ["genre: TMDB lists none"])
+                _, report = self.only(film("Little Boats"), rule)
+                self.assertEqual(report["unchecked"], [])
+                self.assertEqual(len(report["refused"] + report["asked"]), 1)
+        # What hits on data that is there is a hit, whatever else is empty.
+        _, report = self.only(film("Little Boats", genres=[]), {
+            "id": "f", "on_hit": "reject", "any": [{"not": family}, {"check": "year", "at_least": 1950}]})
+        self.assertEqual(self.titles(report)["refused"], ["Little Boats"])
+
     def test_another_gap_beside_the_guide_is_not_clear_so_far(self) -> None:
         guide = {"check": "imdb.violence", "at_least": "severe"}
         silent = {"check": "cast", "any_of": ["Ana Ejemplo"]}
@@ -675,7 +690,8 @@ class AgreementTests(unittest.TestCase):
                     suite.addTests(loader.loadTestsFromModule(module))
                 for cls in classes or ():
                     suite.addTests(loader.loadTestsFromTestCase(getattr(module, cls)))
-            unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+            ran = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+        self.assertTrue(ran.wasSuccessful(), [str(case) for case, _ in (*ran.failures, *ran.errors)])
         self.assertEqual(differing, [])
         self.assertGreater(compared, 100)
         self.assertGreater(hits, 30)

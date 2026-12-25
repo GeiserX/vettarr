@@ -257,15 +257,17 @@ async def _without_title(item_ids: list[int]) -> dict[int, str]:
 CARD_CHANGED = "This item has changed. Look at it again before you approve it."
 
 
-def seen(item: MediaItem) -> str:
+def seen(item: MediaItem, check: ContentCheck | None) -> str:
     """A short stamp of what a card says of the item, which its Approve button carries.
 
-    It changes with the title, the state and the reasons: an approval is for
+    It changes with the title, its match, the state and the reasons: an approval is for
     what the person had before them, and no other.
     """
     said = [r.text for r in legacy_reasons(item.reasons, item.auto_reasons)]
     match = ((item.signals or {}).get(META_MATCH_SET) or {}).get("id")
     about = [item.title, item.year, item.season, match, item.status.value, item.error_message, said]
+    if check is not None and check.tmdb_id:
+        about += [check.tmdb_id, check.tmdb_title]
     return hashlib.sha256(json.dumps(about).encode()).hexdigest()[:12]
 
 
@@ -280,7 +282,8 @@ async def approve(item_id: int, *, card: str | None = None) -> ActionResult:
     async with async_session() as session:
         if card is not None:
             item = await session.get(MediaItem, item_id, with_for_update=True)
-            if item is not None and (item.status in REVIEWABLE_STATUSES or _may_match(item)) and seen(item) != card:
+            check = await _check_of(session, item_id)
+            if item is not None and (item.status in REVIEWABLE_STATUSES or _may_match(item)) and seen(item, check) != card:
                 return ActionResult(item_id=item_id, status=Status.BUSY, message=CARD_CHANGED)
         row = (await session.execute(_approve_statement([item_id]))).one_or_none()
         if row is None:
@@ -323,7 +326,10 @@ async def approve_many(
             now = (await session.execute(
                 select(MediaItem).where(MediaItem.id.in_(ids)).order_by(MediaItem.id).with_for_update()
             )).scalars().all()
-            ids = [item.id for item in now if shown.get(item.id) == seen(item)]
+            checks = {c.media_item_id: c for c in (await session.execute(
+                select(ContentCheck).where(ContentCheck.media_item_id.in_(ids))
+            )).scalars().all()}
+            ids = [item.id for item in now if shown.get(item.id) == seen(item, checks.get(item.id))]
         rows = (await session.execute(_approve_statement(ids, overrule=False).where(MediaItem.signals[META_EPISODE].as_string().is_(None), or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
         )))).all()
@@ -614,7 +620,12 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
     also = ""
     if add_result and add_result.hash and left and left != add_result.hash:
         # The picked release takes its place: the title does not download twice.
-        if not await search_service.qbittorrent.remove_torrent(left):
+        # Said on the item first: its row names the new one now, and nothing else knows of this one.
+        note = f"an earlier torrent of it (hash {left[:16]}) may still be in qBittorrent. Look there, and remove it"
+        await _say(item_id, note)
+        if await search_service.qbittorrent.remove_torrent(left):
+            await _say(item_id, note, over=True)
+        else:
             also = " An earlier torrent of it could not be removed. Look in qBittorrent."
     title = selected.get("title") or claimed.title
     if add_result:
@@ -626,6 +637,17 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
         item_id=item_id, status=Status.FAILED, title=title,
         message=search_service.refusal_of(add_result),
     )
+
+
+async def _say(item_id: int, note: str, *, over: bool = False) -> None:
+    """Write a delivery reason on the item, or take it off once it is over."""
+    async with async_session() as session:
+        item = await session.get(MediaItem, item_id, with_for_update=True)
+        if item is None:
+            return
+        said = delivery._with_reasons(item, [note])
+        item.reasons = [r for r in said if r["text"] != note] if over else said
+        await session.commit()
 
 
 async def next_for_review(after: MediaItem | None = None) -> MediaItem | None:

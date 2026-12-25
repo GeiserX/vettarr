@@ -46,6 +46,7 @@ from vettarr.checker.policy import (
     META_MIN_VOTES,
     META_NO_TITLE,
     META_UNREAD,
+    UNREAD,
     META_RELEASED_ON,
     META_TORRENT_HASH,
     NOTIFY,
@@ -1003,16 +1004,23 @@ async def judge_files(
     signals = {k: v for k, v in before.items() if k not in replaced} | await _listed(data, "the torrent")
     # These end a decision before its rules, and were settled when the item was approved.
     settled = {META_DUPLICATE, META_IDENTITY, META_NO_TITLE}
+    asked = cfg.policy
+    if seen is not None:
+        # Alone: another rule that hits, or approves, would end the decision before a gap of theirs is said.
+        rules = file_rules(item, cfg)
+        asked = asked.model_copy(update={
+            "rules": [r for r in asked.rules if r.id in rules],
+            "scopes": [s.model_copy(update={"rules": [r for r in s.rules if r.id in rules]}) for s in asked.scopes],
+        })
     decision = evaluate(
-        item, {k: v for k, v in signals.items() if k not in settled}, cfg.policy,
+        item, {k: v for k, v in signals.items() if k not in settled}, asked,
         now=getattr(item, "auto_decided_at", None), default_min_votes=cfg.integrations.imdb_guide.min_votes,
     )
     if decision.outcome == APPROVE:
         return [], signals
     found = [r for r in decision.reasons if r.kind not in (NOTIFY, SCOPE)]
     if seen is not None:
-        rules = file_rules(item, cfg)
-        found = [r for r in found if r.rule in rules and (known or r.text not in seen)]
+        found = [r for r in found if (r.rule in rules or r.kind == UNREAD) and (known or r.text not in seen)]
     return [_against(r) for r in found], signals
 
 

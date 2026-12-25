@@ -369,7 +369,7 @@ class Card:
     @property
     def seen(self) -> str:
         """The stamp Approve carries, so it approves what the page says of the item (``actions.seen``)."""
-        return actions.seen(self.item)
+        return actions.seen(self.item, self.check)
 
     @property
     def match_set(self) -> str | None:
@@ -1076,7 +1076,8 @@ async def act(action: str, item_id: int, posts: Any, card: str | None = None) ->
     if action == "reject":
         return await actions.reject(item_id, posts)
     if action == "approve":
-        return await actions.approve(item_id, card=card)
+        # A page from before the stamps, or a bare request, says nothing of what was looked at.
+        return await actions.approve(item_id, card=card or "")
     return await actions.search(item_id)
 
 

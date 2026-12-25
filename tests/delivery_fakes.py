@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -22,6 +23,13 @@ import httpx
 from vettarr.searcher.qbittorrent_client import torrent_info_hash
 
 API_KEY = "fake-key-0123456789abcdef"
+
+#: When what a target held before the app came was added there.
+LONG_AGO = "2025-02-03T04:05:06Z"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass
@@ -155,7 +163,7 @@ class FakeRadarr(ArrQueue):
         """A movie already in Radarr before the app delivered anything."""
         movie = {
             **self.catalog[tmdb_id], "id": self._next_id, "hasFile": has_file, "monitored": monitored,
-            "qualityProfileId": 1, "rootFolderPath": "/movies", "path": "/movies/Some Film (1999)",
+            "qualityProfileId": 1, "rootFolderPath": "/movies", "path": "/movies/Some Film (1999)", "added": LONG_AGO,
         }
         self.movies[movie["id"]] = movie
         self._next_id += 1
@@ -185,7 +193,7 @@ class FakeRadarr(ArrQueue):
                     "attemptedValue": body["tmdbId"], "severity": "error",
                     "errorCode": "MovieExistsValidator",
                 }])
-            movie = {**body, "id": self._next_id, "hasFile": False}
+            movie = {**body, "id": self._next_id, "hasFile": False, "added": _now()}
             movie.pop("addOptions", None)
             self.movies[movie["id"]] = movie
             self._next_id += 1
@@ -257,7 +265,7 @@ class FakeSonarr(ArrQueue):
         """A series already in Sonarr before the app delivered anything."""
         series = {
             **self.catalog[TVDB_ID], "id": self._next_id, "monitored": monitored,
-            "qualityProfileId": 1, "rootFolderPath": "/tv", "path": "/tv/Some Show",
+            "qualityProfileId": 1, "rootFolderPath": "/tv", "path": "/tv/Some Show", "added": LONG_AGO,
         }
         series["seasons"] = [
             {"seasonNumber": s["seasonNumber"], "monitored": s["seasonNumber"] in monitored_seasons}
@@ -300,7 +308,7 @@ class FakeSonarr(ArrQueue):
                     "attemptedValue": body["tvdbId"], "severity": "error",
                     "errorCode": "SeriesExistsValidator",
                 }])
-            series = {**body, "id": self._next_id}
+            series = {**body, "id": self._next_id, "added": _now()}
             series.pop("addOptions", None)
             series["seasons"] = [dict(s) for s in series["seasons"]]
             self._refresh(series)
@@ -507,7 +515,7 @@ class FakeSeerr(FakeServer):
             user = int(request.headers.get("X-API-User") or ADMIN_ID)
             made = self.add_request(
                 kind, tmdb_id, user=user, seasons=seasons,
-                status=REQUEST_APPROVED if user == ADMIN_ID else REQUEST_PENDING,
+                status=REQUEST_APPROVED if user == ADMIN_ID else REQUEST_PENDING, created_at=_now(),
             )
             return _json(201, made)
         if len(parts) == 4 and parts[2] == "request":
