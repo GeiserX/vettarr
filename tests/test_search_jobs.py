@@ -40,15 +40,16 @@ _no_direct_add = patch.object(search_jobs, "add_direct", AsyncMock(return_value=
 # read from the database: both have their own tests (test_keep_trying.py).
 _no_earlier_add = patch.object(search_jobs, "_attach", AsyncMock(return_value=False))
 _no_error_text = patch.object(delivery, "_error_of", AsyncMock(return_value=None))
+_no_earlier_target = patch.object(delivery, "_leave_target", AsyncMock())
 
 
 def setUpModule() -> None:
-    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text):
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target):
         patcher.start()
 
 
 def tearDownModule() -> None:
-    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text):
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target):
         patcher.stop()
 
 
