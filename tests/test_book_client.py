@@ -4,9 +4,14 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from unittest import mock
 
 logging.disable(logging.CRITICAL)
@@ -25,7 +30,7 @@ for name, value in {
 }.items():
     os.environ.setdefault(name, value)
 
-from vettarr.checker import book_client
+from vettarr.checker import book_client, gather
 from vettarr.checker.book_client import (
     DEFAULT_FORMAT_TAGS,
     BookQuery,
@@ -173,6 +178,7 @@ class GoogleBooksKeyTests(unittest.TestCase):
         patches = [
             mock.patch.object(book_client, "_sleep", lambda _s: None),
             mock.patch.dict(book_client._last_request_at, {}, clear=True),
+            mock.patch.dict(book_client._cooling_until, {}, clear=True),
         ]
         for patch in patches:
             patch.start()
@@ -217,6 +223,7 @@ class GoogleBooksKeyTests(unittest.TestCase):
         self.addCleanup(logging.disable, logging.CRITICAL)
         for failure, expected in ((http_error, "http 429"), (odd_error, "network error")):
             with self.subTest(failure=failure.__name__):
+                book_client._cooling_until.clear()
                 with (
                     mock.patch.object(
                         book_client.urllib.request, "urlopen", side_effect=failure
@@ -728,6 +735,7 @@ class _LookupCase(unittest.TestCase):
             mock.patch.object(book_client, "_clock", lambda: 1000.0),
             mock.patch.object(book_client, "_sleep", self.slept.append),
             mock.patch.dict(book_client._last_request_at, {}, clear=True),
+            mock.patch.dict(book_client._cooling_until, {}, clear=True),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -736,6 +744,7 @@ class _LookupCase(unittest.TestCase):
         """Looks the title up; an answer is a body, or the HTTP code of a refusal."""
         effects = [urllib.error.HTTPError("u", a, "No", {}, None) if isinstance(a, int)
                    else a if isinstance(a, Exception) else _FakeResponse(a) for a in answers]
+        book_client._cooling_until.clear()  # each lookup here stands alone
         with mock.patch.object(book_client.urllib.request, "urlopen", side_effect=effects) as opener:
             verdict = check_book_sync(f"{asked} - {AUTHOR}", key, **words)
         self.urls = [call.args[0].full_url for call in opener.call_args_list]
@@ -802,12 +811,18 @@ class EditionSearchTests(_LookupCase):
                 answers = [self.NONE, self._doc(listed, "A")] + ([] if matched else [_google([])])
                 self.assertEqual(self._check(asked, *answers).matched, matched)
 
-    def test_a_refusal_stops_the_lookup_at_either_search(self) -> None:
-        for code in (403, 429):
-            for before in ([], [self.NONE]):
-                with self.subTest(code=code, before=len(before)):
-                    verdict = self._check("Crónica (Spanish Edition)", *before, code)
-                    self.assertEqual(verdict.error, f"http {code} from Open Library")
+    def test_a_403_stops_the_lookup_at_either_search(self) -> None:
+        for before in ([], [self.NONE]):
+            with self.subTest(before=len(before)):
+                verdict = self._check("Crónica (Spanish Edition)", *before, 403)
+                self.assertEqual(verdict.error, "http 403 from Open Library")
+
+    def test_a_throttle_at_either_search_goes_to_google_books(self) -> None:
+        body = _google([{"volumeInfo": {"title": "Crónica", "authors": [AUTHOR], "categories": ["A", "B", "C"]}}])
+        for before in ([], [self.NONE]):
+            with self.subTest(before=len(before)):
+                verdict = self._check("Crónica (Spanish Edition)", *before, 429, body)
+                self.assertEqual((verdict.source, verdict.subjects), ("googlebooks", ["A", "B", "C"]))
 
 
 class CatalogueErrorTests(_LookupCase):
@@ -829,6 +844,9 @@ class CatalogueErrorTests(_LookupCase):
 
     def test_an_open_library_failure_is_named(self) -> None:
         self.assertEqual(self._check("Crónica", 500, _google([])).error, "http 500 from Open Library")
+        self.assertEqual(self._check("Crónica", 500, 403).error, "http 403 from Google Books")
+        both = self._check("Crónica", 500, 429, key=self.KEY).error
+        self.assertEqual(both, "http 500 from Open Library; http 429 from Google Books")
 
 
 class SubtitleFieldTests(_LookupCase):
@@ -875,6 +893,7 @@ class LookupTests(unittest.TestCase):
         patches = [
             mock.patch.object(book_client, "_sleep", lambda _s: None),
             mock.patch.dict(book_client._last_request_at, {}, clear=True),
+            mock.patch.dict(book_client._cooling_until, {}, clear=True),
         ]
         for patch in patches:
             patch.start()
@@ -967,13 +986,14 @@ class LookupTests(unittest.TestCase):
         self.assertFalse(verdict.matched)
         self.assertEqual(opener.call_count, 1, "no second source after a 403")
 
-    def test_a_429_stops_the_lookup_there(self) -> None:
+    def test_a_429_from_both_stops_the_lookup_there(self) -> None:
         error = urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None)
         with mock.patch.object(book_client.urllib.request, "urlopen",
                                side_effect=error) as opener:
             verdict = check_book_sync("Dune")
-        self.assertEqual(verdict.error, "http 429 from Open Library")
-        self.assertEqual(opener.call_count, 1)
+        self.assertIn("Open Library and Google Books are both limiting requests (http 429)", verdict.error)
+        self.assertFalse(verdict.matched)
+        self.assertEqual(opener.call_count, 2, "each catalogue once, and no wait for a long cooldown")
 
     def test_a_404_still_tries_google_books(self) -> None:
         error = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
@@ -1010,6 +1030,311 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(verdict.error, "network error")
 
 
+class ThrottleTests(unittest.TestCase):
+    """A 429 rests one catalogue, and the other is asked at once."""
+
+    OL, GOOGLE = "openlibrary.org", "www.googleapis.com"
+    BOOK = f"Crónica - {AUTHOR}"
+    KEY = "test-key-9f3a1c"
+    NONE = {OL: _openlibrary([]), GOOGLE: _google([])}
+
+    def setUp(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+        self.locked_sleeps = 0
+        self.sent: list[tuple[str, float]] = []
+        self.urls: list[str] = []
+        self.answers: dict[str, list] = defaultdict(list)
+        for patch in (
+            mock.patch.object(book_client, "_clock", lambda: self.now),
+            mock.patch.object(book_client, "_sleep", self._sleep),
+            mock.patch.object(book_client.urllib.request, "urlopen", self._urlopen),
+            mock.patch.dict(book_client._last_request_at, {}, clear=True),
+            mock.patch.dict(book_client._cooling_until, {}, clear=True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _sleep(self, seconds: float) -> None:
+        if book_client._pace_lock.acquire(blocking=False):
+            book_client._pace_lock.release()
+        else:
+            self.locked_sleeps += 1
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def _urlopen(self, req, **_kwargs):
+        host = urllib.parse.urlsplit(req.full_url).hostname
+        self.sent.append((host, self.now))
+        self.urls.append(req.full_url)
+        self.assertTrue(self.answers[host], f"an unexpected request to {host}")
+        answer = self.answers[host].pop(0)
+        if isinstance(answer, str):
+            return _FakeResponse(answer)
+        code, retry_after = answer
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        raise urllib.error.HTTPError(req.full_url, code, "No", headers, None)
+
+    @staticmethod
+    def _google_book(*subjects):
+        return _google([{"volumeInfo": {"title": "Crónica", "authors": [AUTHOR], "categories": list(subjects)}}])
+
+    @staticmethod
+    def _open_book(*subjects):
+        return _openlibrary([{"title": "Crónica", "author_name": [AUTHOR], "subject": list(subjects)}])
+
+    def _hosts(self):
+        return [host for host, _ in self.sent]
+
+    def _assert_unread(self, verdict) -> None:
+        """Every book signal is missing, which is what hands the book to a person."""
+        self.assertFalse(verdict.matched)
+        signals = gather.book_signals(verdict, looked_up=True)
+        blank = gather.book_signals(None, looked_up=True)
+        self.assertEqual({k: type(v) for k, v in signals.items()}, {k: type(v) for k, v in blank.items()})
+        for word in ("https://", ".org", ".com", self.KEY, "Crónica"):
+            self.assertNotIn(word, verdict.error)
+
+    # -- the other catalogue answers --
+
+    def test_the_other_catalogue_answers_at_once(self) -> None:
+        self.answers[self.OL] = [(429, None)]
+        self.answers[self.GOOGLE] = [self._google_book("A", "B", "C")]
+        verdict = check_book_sync(self.BOOK, self.KEY)
+        self.assertEqual((verdict.source, verdict.subjects, verdict.error), ("googlebooks", ["A", "B", "C"], None))
+        self.assertEqual(self.sent, [(self.OL, 1000.0), (self.GOOGLE, 1000.0)])
+        self.assertIn(f"key={self.KEY}", self.urls[1])
+
+    def test_a_resting_catalogue_gets_no_request_until_it_is_over(self) -> None:
+        self.answers[self.OL] = [(429, "45")]
+        self.answers[self.GOOGLE] = [self._google_book("A", "B", "C")] * 3
+        for self.now in (1000.0, 1010.0, 1044.0):
+            self.assertEqual(check_book_sync(self.BOOK).source, "googlebooks")
+        self.assertEqual(self._hosts(), [self.OL, self.GOOGLE, self.GOOGLE, self.GOOGLE])
+        self.now = 1045.0
+        self.answers[self.OL] = [self._open_book("A", "B", "C")]
+        self.assertEqual(check_book_sync(self.BOOK).source, "openlibrary")
+
+    def test_the_other_catalogue_keeps_the_title_and_author_rules(self) -> None:
+        for title, author in (("Crónica: A Study Guide", AUTHOR), ("Crónica", "Otra Persona")):
+            with self.subTest(title=title, author=author):
+                book_client._cooling_until.clear()
+                self.answers[self.OL] = [(429, None)]
+                self.answers[self.GOOGLE] = [_google([
+                    {"volumeInfo": {"title": title, "authors": [author], "categories": ["A", "B", "C"]}}])]
+                verdict = check_book_sync(self.BOOK)
+                self._assert_unread(verdict)
+                self.assertIn("http 429 from Open Library, which is limiting requests", verdict.error)
+                self.assertIn("Google Books", verdict.error)
+
+    def test_an_earlier_match_is_kept_when_google_books_is_throttled(self) -> None:
+        for retry_after in ("5", None):
+            with self.subTest(retry_after=retry_after):
+                book_client._cooling_until.clear()
+                self.answers[self.OL] = [self._open_book()]
+                self.answers[self.GOOGLE] = [(429, retry_after)]
+                verdict = check_book_sync(self.BOOK)
+                self.assertEqual((verdict.matched, verdict.source, verdict.error), (True, "openlibrary", None))
+                self.assertLessEqual(max(self.slept, default=0), book_client._MIN_INTERVAL)
+
+    def test_two_thin_lists_are_never_pooled(self) -> None:
+        self.answers[self.OL] = [(429, "5"), self._open_book()]
+        self.answers[self.GOOGLE] = [(429, "20")]
+        self.assertEqual(check_book_sync(self.BOOK).subjects, [])
+        self.now += 100
+        self.answers[self.OL] = [(429, "5")]
+        self.answers[self.GOOGLE] = [self._google_book("A")]
+        self.assertEqual(check_book_sync(self.BOOK).subjects, ["A"])
+
+    # -- a 403 stays final --
+
+    def test_a_403_is_still_the_end(self) -> None:
+        self.answers[self.OL] = [(403, "5")]
+        self.assertEqual(check_book_sync(self.BOOK).error, "http 403 from Open Library")
+        self.assertEqual((self._hosts(), book_client._cooling_until), ([self.OL], {}))
+
+    def test_a_403_from_the_other_catalogue_means_no_wait(self) -> None:
+        self.answers[self.OL] = [(429, "5")]
+        self.answers[self.GOOGLE] = [(403, None)]
+        verdict = check_book_sync(self.BOOK)
+        self._assert_unread(verdict)
+        self.assertEqual(verdict.error, "http 429 from Open Library; http 403 from Google Books")
+        self.assertEqual((self.slept, self._hosts()), ([], [self.OL, self.GOOGLE]))
+
+    # -- both are throttled --
+
+    def test_a_short_cooldown_is_waited_out_once(self) -> None:
+        for ours, theirs, again in (("10", "20", self.OL), ("20", "10", self.GOOGLE), ("30", "31", self.OL),
+                                    ("10", "10", self.OL)):
+            with self.subTest(ours=ours, theirs=theirs):
+                for state in (book_client._cooling_until, book_client._last_request_at, self.sent, self.slept):
+                    state.clear()
+                start, wait = self.now, float(min(ours, theirs))
+                full = {self.OL: self._open_book("A", "B", "C"), self.GOOGLE: self._google_book("A", "B", "C")}
+                self.answers.update({self.OL: [(429, ours)], self.GOOGLE: [(429, theirs)]})
+                self.answers[again].append(full[again])
+                self.assertEqual(check_book_sync(self.BOOK).subjects, ["A", "B", "C"])
+                self.assertEqual(self.sent, [(self.OL, start), (self.GOOGLE, start), (again, start + wait)])
+                self.assertEqual(self.slept, [wait])
+
+    def test_a_long_cooldown_is_not_waited_out(self) -> None:
+        for retry_after in ("31", None, "86400"):
+            with self.subTest(retry_after=retry_after):
+                book_client._cooling_until.clear()
+                self.now += 1000
+                self.sent.clear()
+                self.answers.update({self.OL: [(429, retry_after)], self.GOOGLE: [(429, retry_after)]})
+                verdict = check_book_sync(self.BOOK, self.KEY)
+                self._assert_unread(verdict)
+                self.assertIn("Open Library and Google Books are both limiting requests", verdict.error)
+                self.assertNotIn("api_key", verdict.error)
+                self.assertEqual((self.slept, self._hosts()), ([], [self.OL, self.GOOGLE]))
+
+    def test_the_second_attempt_is_the_last(self) -> None:
+        self.answers[self.OL] = [(429, "5"), (429, "5")]
+        self.answers[self.GOOGLE] = [(429, "20")]
+        verdict = check_book_sync(self.BOOK)
+        self._assert_unread(verdict)
+        self.assertIn("both limiting requests", verdict.error)
+        self.assertIn("integrations.google_books.api_key", verdict.error)
+        self.assertEqual(self.slept, [5.0])
+
+    def test_a_second_attempt_that_finds_nothing_is_still_unread(self) -> None:
+        for again, other in ((self.OL, self.GOOGLE), (self.GOOGLE, self.OL)):
+            with self.subTest(again=again):
+                book_client._cooling_until.clear()
+                self.now += 1000
+                self.answers.update({again: [(429, "5"), self.NONE[again]], other: [(429, "20")]})
+                verdict = check_book_sync(self.BOOK)
+                self._assert_unread(verdict)
+                self.assertIn("http 429", verdict.error)
+
+    def test_the_wait_asks_again_only_for_the_title_that_was_refused(self) -> None:
+        self.answers[self.OL] = [self.NONE[self.OL], (429, "5"), self._open_book("A", "B", "C")]
+        self.answers[self.GOOGLE] = [(429, "20")]
+        self.assertTrue(check_book_sync(f"Crónica (2nd Edition) - {AUTHOR}").matched)
+        asked = [urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("title") for url in self.urls]
+        self.assertEqual(asked, [["Crónica (2nd Edition)"], ["Crónica"], None, ["Crónica"]])
+
+    # -- how long a catalogue rests --
+
+    def _rest(self, *values) -> float:
+        book_client._cooling_until.clear()
+        for value in values:
+            book_client._cool_down(self.OL, value)
+        return book_client._cooldown_left(self.OL)
+
+    def test_retry_after_is_read_as_seconds_or_a_date(self) -> None:
+        for value, seconds in (("45", 45), (" 45 ", 45), ("0", 2), ("1", 2), ("86400", 86400),
+                               (None, 60), ("", 60), ("soon", 60), ("-5", 60), ("nan", 60), ("inf", 60),
+                               ("9" * 400, 60), ("9" * 5000, 60), ("²", 60), ("12:30", 60),
+                               ("Mon, 01 Jan 99999999999999 00:00:00 GMT", 60)):
+            with self.subTest(value=(value or "")[:40]):
+                self.assertEqual(self._rest(value), seconds)
+        at = datetime.now(timezone.utc) + timedelta(seconds=500)
+        for value in (format_datetime(at, usegmt=True), format_datetime(at.astimezone(timezone(timedelta(hours=5))))):
+            with self.subTest(value=value):
+                self.assertAlmostEqual(self._rest(value), 500, delta=30)
+        self.assertEqual(self._rest("Wed, 21 Oct 2015 07:28:00 GMT"), 2, "a date in the past")
+
+    def test_a_cooldown_is_never_shortened(self) -> None:
+        self.assertEqual(self._rest("100", "5"), 100)
+        self.assertEqual(self._rest("100", None), 100)
+        self.assertEqual(self._rest("5", "100"), 100)
+
+    # -- threads --
+
+    def _start(self, step) -> threading.Thread:
+        thread = threading.Thread(target=step, daemon=True)
+        thread.start()
+        return thread
+
+    def test_a_thread_that_waits_for_one_host_does_not_hold_the_other(self) -> None:
+        asleep, wake = threading.Event(), threading.Event()
+
+        def sleep(_seconds):
+            asleep.set()
+            wake.wait(10)
+
+        self.addCleanup(wake.set)
+        book_client._last_request_at[self.OL] = self.now
+        self.answers[self.GOOGLE] = [self._google_book("A")]
+        self.answers[self.OL] = [self._open_book("A", "B", "C")]
+        with mock.patch.object(book_client, "_sleep", sleep):
+            waiting = self._start(lambda: check_book_sync(self.BOOK))
+            self.assertTrue(asleep.wait(10))
+            other = self._start(lambda: book_client.search_google_books(build_query(self.BOOK)))
+            other.join(5)
+            self.assertEqual((other.is_alive(), self._hosts()), (False, [self.GOOGLE]))
+            wake.set()
+            waiting.join(10)
+        self.assertEqual(self._hosts(), [self.GOOGLE, self.OL])
+
+    def test_a_lookup_in_the_queue_sees_the_throttle_of_the_one_before(self) -> None:
+        """One request is on its way and a second waits its turn when the 429 comes."""
+        flying, land, queued, wake = (threading.Event() for _ in range(4))
+        self.addCleanup(land.set)
+        self.addCleanup(wake.set)
+        verdicts, plain_urlopen = [], self._urlopen
+
+        def urlopen(req, **kwargs):
+            if self.OL in req.full_url:
+                flying.set()
+                land.wait(10)
+            return plain_urlopen(req, **kwargs)
+
+        def sleep(seconds):
+            if not queued.is_set():
+                queued.set()
+                wake.wait(10)
+            self.now += seconds
+
+        self.answers[self.OL] = [(429, "60")]
+        self.answers[self.GOOGLE] = [self._google_book("A", "B", "C")] * 2
+        with (mock.patch.object(book_client.urllib.request, "urlopen", urlopen),
+              mock.patch.object(book_client, "_sleep", sleep)):
+            first = self._start(lambda: verdicts.append(check_book_sync(self.BOOK)))
+            self.assertTrue(flying.wait(10))
+            second = self._start(lambda: verdicts.append(check_book_sync(self.BOOK)))
+            self.assertTrue(queued.wait(10))
+            land.set()
+            first.join(10)
+            wake.set()
+            second.join(10)
+        self.assertEqual([v.source for v in verdicts], ["googlebooks"] * 2)
+        self.assertEqual(sorted(self._hosts()), [self.OL, self.GOOGLE, self.GOOGLE])
+
+    def test_threads_on_one_host_stay_two_seconds_apart(self) -> None:
+        tick, ready, sent = threading.Lock(), threading.Barrier(3), []
+        first_sleep = threading.local()
+
+        def sleep(seconds):
+            wake = self.now + seconds
+            if not getattr(first_sleep, "done", False):
+                first_sleep.done = True
+                ready.wait(10)  # three threads wake at the same moment
+            with tick:
+                self.now = max(self.now, wake)
+
+        def ask():
+            if book_client._pace(self.OL):
+                sent.append(book_client._last_request_at[self.OL])
+
+        self.assertTrue(book_client._pace(self.OL))
+        with mock.patch.object(book_client, "_sleep", sleep):
+            threads = [self._start(ask) for _ in range(3)]
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(book_client._last_request_at[self.OL], 1006.0)
+        self.assertEqual(len(sent), 3)
+
+    def test_nothing_sleeps_with_the_lock_held(self) -> None:
+        self.answers[self.OL] = [self.NONE[self.OL], (429, "5"), self.NONE[self.OL]]
+        self.answers[self.GOOGLE] = [(429, "20")]
+        check_book_sync(f"Crónica (2nd Edition) - {AUTHOR}")
+        self.assertEqual((self.slept, self.locked_sleeps), ([2.0, 5.0], 0))
+
+
 class PacingTests(unittest.TestCase):
     def test_two_hits_on_one_host_are_two_seconds_apart(self) -> None:
         slept: list[float] = []
@@ -1023,6 +1348,7 @@ class PacingTests(unittest.TestCase):
             mock.patch.object(book_client, "_clock", lambda: now[0]),
             mock.patch.object(book_client, "_sleep", fake_sleep),
             mock.patch.dict(book_client._last_request_at, {}, clear=True),
+            mock.patch.dict(book_client._cooling_until, {}, clear=True),
         ):
             book_client._pace("openlibrary.org")
             book_client._pace("openlibrary.org")
@@ -1038,6 +1364,7 @@ class PacingTests(unittest.TestCase):
             mock.patch.object(book_client, "_clock", lambda: now[0]),
             mock.patch.object(book_client, "_sleep", slept.append),
             mock.patch.dict(book_client._last_request_at, {}, clear=True),
+            mock.patch.dict(book_client._cooling_until, {}, clear=True),
         ):
             book_client._pace("openlibrary.org")
             book_client._pace("www.googleapis.com")

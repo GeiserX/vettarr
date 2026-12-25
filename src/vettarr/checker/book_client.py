@@ -3,7 +3,8 @@
 There is no parental guide for books, so the signals a policy reads about a
 book come from the record a catalogue already carries: its subjects, language,
 publisher and page count. Open Library first, Google Books as a second
-opinion. Open Library is keyless. Google Books takes an optional key, because
+opinion, or as the first one while Open Library limits requests. Open Library
+is keyless. Google Books takes an optional key, because
 keyless requests share one daily quota that stays exhausted.
 
 No confident match, or a catalogue that will not answer, ends in an
@@ -18,6 +19,7 @@ import asyncio
 import functools
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -31,11 +33,15 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 
 from vettarr.config.schema import ReleaseWords
+from vettarr.searcher.tracker_guard import parse_retry_after
 
 log = logging.getLogger(__name__)
 
 _OPENLIBRARY_URL = "https://openlibrary.org/search.json"
 _GOOGLE_BOOKS_URL = "https://www.googleapis.com/books/v1/volumes"
+
+_OPENLIBRARY_HOST = urllib.parse.urlsplit(_OPENLIBRARY_URL).hostname or ""
+_GOOGLE_BOOKS_HOST = urllib.parse.urlsplit(_GOOGLE_BOOKS_URL).hostname or ""
 
 _USER_AGENT = "vettarr/1.0 (+https://github.com/GeiserX/vettarr)"
 _HEADERS = {"Accept": "application/json", "User-Agent": _USER_AGENT}
@@ -57,6 +63,15 @@ _LONGEST_COMPARED = 300
 _MIN_INTERVAL = 2.0
 _pace_lock = threading.Lock()
 _last_request_at: dict[str, float] = {}
+
+# A host that answered 429 gets no request until its cooldown is over: its
+# Retry-After, or this long when it sends none that can be read.
+_COOLDOWN = 60.0
+_SHORTEST_COOLDOWN = 2.0
+# When both catalogues are cooling, a lookup waits this long at most.
+_LONGEST_WAIT = 30.0
+_cooling_until: dict[str, float] = {}
+_THROTTLED = "http 429"
 
 # Indirection so the pacing test can drive a fake clock.
 _clock = time.monotonic
@@ -407,28 +422,74 @@ def best_match(records: list[BookRecord], query: BookQuery) -> BookRecord | None
 # ---------------------------------------------------------------------------
 
 
-def _pace(host: str) -> None:
-    """Block until at least _MIN_INTERVAL has passed since this host's last hit."""
+def _pace(host: str) -> bool:
+    """Wait for this host's turn. False means it is cooling down and must not be asked.
+
+    The sleep is outside the lock, so nobody waits for another host. After it
+    everything is read again: another thread may have taken the turn, or been
+    told 429.
+    """
+    slept_to = float("-inf")
+    while True:
+        with _pace_lock:
+            now = max(_clock(), slept_to)
+            if _cooling_until.get(host, now) > now:
+                return False
+            turn = _last_request_at.get(host, float("-inf")) + _MIN_INTERVAL
+            if now >= turn:
+                _last_request_at[host] = now
+                return True
+        _sleep(turn - now)
+        slept_to = turn
+
+
+def _cooldown_seconds(retry_after: str | None) -> float:
+    """How long a 429 asks for: digits or an HTTP date, and the default for anything else."""
+    value, seconds = (retry_after or "").strip(), None
+    if value.isascii() and value.isdigit():
+        seconds = float(value)
+    elif ":" in value:  # only a date has one
+        try:
+            seconds = parse_retry_after(value)
+        except (ValueError, OverflowError):
+            pass
+    if seconds is None or not math.isfinite(seconds):
+        seconds = _COOLDOWN
+    return max(seconds, _SHORTEST_COOLDOWN)
+
+
+def _cool_down(host: str, retry_after: str | None) -> None:
+    """Rest this host. A longer rest that already runs is kept."""
+    seconds = _cooldown_seconds(retry_after)
     with _pace_lock:
-        last = _last_request_at.get(host, float("-inf"))
-        wait = _MIN_INTERVAL - (_clock() - last)
-        if wait > 0:
-            _sleep(wait)
-        _last_request_at[host] = _clock()
+        until = _clock() + seconds
+        _cooling_until[host] = max(until, _cooling_until.get(host, until))
+    log.warning("Book lookup on %s: HTTP 429, no request for %.0f seconds", host, seconds)
+
+
+def _cooldown_left(host: str) -> float:
+    with _pace_lock:
+        now = _clock()
+        return max(0.0, _cooling_until.get(host, now) - now)
 
 
 def _get_json(url: str) -> tuple[object | None, str | None]:
     host = urllib.parse.urlsplit(url).hostname or url
     req = urllib.request.Request(url, headers=_HEADERS, method="GET")
 
-    _pace(host)
+    if not _pace(host):
+        log.info("Book lookup on %s skipped: it is limiting requests", host)
+        return None, _THROTTLED
     try:
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         exc.close()  # it is the answer, with its connection
-        # 403 and 429 mean back off: no retry, and no second source either.
-        log.warning("Book lookup on %s: HTTP %s", host, exc.code)
+        # 403 is final: no retry, and no second source. 429 rests this host only.
+        if exc.code == 429:
+            _cool_down(host, exc.headers.get("Retry-After") if exc.headers else None)
+        else:
+            log.warning("Book lookup on %s: HTTP %s", host, exc.code)
         return None, f"http {exc.code}"
     except TimeoutError:
         log.warning("Book lookup on %s timed out", host)
@@ -450,10 +511,6 @@ def _get_json(url: str) -> tuple[object | None, str | None]:
     except json.JSONDecodeError:
         log.warning("Book lookup on %s: response was not JSON", host)
         return None, "malformed response"
-
-
-def _backs_off(error: str | None) -> bool:
-    return error in {"http 403", "http 429"}
 
 
 def _strings(value: object) -> list[str]:
@@ -561,6 +618,19 @@ def _google_failure(error: str | None, api_key: str | None) -> str | None:
     return reason
 
 
+def _unread(error: str | None, google_error: str | None, api_key: str | None) -> str | None:
+    """Why no catalogue classified the book. A throttle is told apart from a book nobody lists."""
+    if error == google_error == _THROTTLED:
+        reason = "Open Library and Google Books are both limiting requests (http 429), so the book was not looked up"
+        return reason if api_key else f"{reason}; a free key in integrations.google_books.api_key raises that limit"
+    ours, theirs = _failure(error, "Open Library"), _google_failure(google_error, api_key)
+    if error == _THROTTLED and not theirs:
+        return f"{ours}, which is limiting requests; Google Books has no confident match"
+    if ours and theirs and _THROTTLED in (error, google_error):
+        return f"{ours}; {theirs}"
+    return theirs if google_error == "http 403" else ours or theirs
+
+
 def _verdict_from(record: BookRecord) -> BookVerdict:
     return BookVerdict(
         matched=True,
@@ -573,6 +643,16 @@ def _verdict_from(record: BookRecord) -> BookVerdict:
     )
 
 
+def _ask_openlibrary(query: BookQuery, titles: list[str]) -> tuple[list[BookRecord], str | None]:
+    """The first of these titles with a record. A title that was refused stays in the list."""
+    while titles:
+        records, error = search_openlibrary(replace(query, title=titles[0]))
+        if records or error is not None:
+            return records, error
+        titles.pop(0)
+    return [], None
+
+
 def check_book_sync(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
     edition_tags: Iterable[str] | None = None, companion_words: Iterable[str] | None = None,
@@ -581,32 +661,39 @@ def check_book_sync(
     if not query.raw:
         return BookVerdict()
 
-    records, error = search_openlibrary(query)
-    if query.bare not in ("", query.title) and not records and error is None:
-        records, error = search_openlibrary(replace(query, title=query.bare))
-    if _backs_off(error):
+    titles = [query.title]
+    if query.bare not in ("", query.title):
+        titles.append(query.bare)
+    records, error = _ask_openlibrary(query, titles)
+    if error == "http 403":
         return BookVerdict(error=_failure(error, "Open Library"))
 
     match = best_match(records, query)
     if match is not None and match.subjects:
         return _verdict_from(match)
 
-    # Open Library had nothing useful. Google Books is the second opinion.
+    # Open Library had nothing useful, or takes no requests now. Google Books is the second opinion.
     google_records, google_error = search_google_books(query, google_api_key)
-    if _backs_off(google_error):
-        # A match we already hold beats an empty back-off report.
-        return _verdict_from(match) if match is not None else BookVerdict(
-            error=_google_failure(google_error, google_api_key))
+    if error == google_error == _THROTTLED:
+        # Nobody was asked. Wait for the first one to be back, if that is soon, and ask it once more.
+        ours, theirs = (_cooldown_left(host) for host in (_OPENLIBRARY_HOST, _GOOGLE_BOOKS_HOST))
+        if min(ours, theirs) <= _LONGEST_WAIT:
+            _sleep(min(ours, theirs))
+            if ours <= theirs:
+                records, error = _ask_openlibrary(query, titles)
+                match = best_match(records, query)
+            else:
+                google_records, google_error = search_google_books(query, google_api_key)
 
     google_match = best_match(google_records, query)
-    if google_match is not None and google_match.subjects:
-        return _verdict_from(google_match)
-
-    if match is not None:
-        return _verdict_from(match)
-    if google_match is not None:
-        return _verdict_from(google_match)
-    return BookVerdict(error=_failure(error, "Open Library") or _google_failure(google_error, google_api_key))
+    # One record, never two thin ones pooled: the first with subjects, else Open Library's.
+    found = [record for record in (match, google_match) if record is not None]
+    for record in found:
+        if record.subjects:
+            return _verdict_from(record)
+    if found:
+        return _verdict_from(found[0])
+    return BookVerdict(error=_unread(error, google_error, google_api_key))
 
 
 async def check_book(

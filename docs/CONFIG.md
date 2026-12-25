@@ -406,7 +406,7 @@ Services the operator runs. Each block is optional; a block that exists is on un
 | `abreq` | `url`, `api_key` (an admin's, sent as `Authorization: Bearer`) | `url`, `api_key` | [`abreq` sources](#audiobookrequest-requests). Never a `deliver` target. |
 | `tmdb` | `api_key`, `language` (`en-US`) | `api_key` | Title metadata: the `title` signals. TMDB answers in `language`: the title the post is compared with, and the genre names a `genre` rule can name. |
 | `imdb_guide` | `min_votes` (`20`) | none | The parents guide: the `imdb.*` signals. On without a block, because it needs no key; it runs only while a rule reads an `imdb.*` signal. A severity voted by fewer than `min_votes` people counts as missing. |
-| `google_books` | `api_key` | none | Book catalogue lookups. Without a key the shared anonymous quota is usually spent, and the lookup fails with `http 429`. A free key fixes it. `config check` warns when the block is on without one. |
+| `google_books` | `api_key` | none | Book catalogue lookups. Without a key the shared anonymous quota is usually spent, and Google Books answers `http 429`. A free key fixes it. See [when a catalogue limits requests](#release_words). `config check` warns when the block is on without one. |
 | `jellyfin` | `url`, `api_key` | `url`, `api_key` | Library lookups (`in_library`). |
 
 The IMDb parents guide comes from IMDb's undocumented website API. IMDb's terms forbid automated use without its consent: it is for a private, single-user instance at the operator's own risk, and it can stop working without notice. The app never proxies or redistributes it. It sends no browser User-Agent, Origin or Referer, only the client-name header the API needs, and asks at most once every two seconds.
@@ -735,6 +735,14 @@ A book's signals come from a catalogue record, so the record must be the same bo
 - A bracket that only one title has makes it another book: `(Study Guide)`, `(Graphic Novel)`. The exceptions are a number, which the rule above reads, and an edition.
 - The exact title comes first. Next comes the exact title without its edition, or one side of `Título = Title`, which states one title in two languages. `X / Another book` is two books, so it is not `X`. Last comes a similar title, and only when no other similar title is left.
 - An exact record without subjects never takes those of a record with a subtitle, which can be a study guide. Google Books is asked instead, and without subjects there the book cannot be cleared.
+
+Each catalogue has its own request limit. A burst of books can reach it, and the catalogue then answers `http 429`:
+
+- That catalogue gets no request for as long as its `Retry-After` asks. Without a valid one, the pause is 60 seconds. The shortest pause is 2 seconds.
+- The other catalogue is asked at once, with the same rules for the title and the author.
+- When both are paused, the lookup waits for the first one to be back, if that takes 30 seconds or less, and asks it once more.
+- When neither can be read, the signals are missing. The reason names both catalogues and says that they are limiting requests, so it is not about the book.
+- An `http 403` from Open Library still ends the lookup. Google Books is not asked.
 
 ### `notify`
 
