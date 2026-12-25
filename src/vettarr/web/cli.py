@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None, load_config: Callable[[], Config] = get_
     )
     commands.add_parser(
         "serve",
-        help="run the web UI alone: no source is read and nothing is searched or downloaded. For UI work",
+        help="run the web UI alone: no source is read and no approved item is worked on. A search or a release you pick is real",
     )
     args = parser.parse_args(argv)
     return _hash_password() if args.command == "hash-password" else _serve(load_config)

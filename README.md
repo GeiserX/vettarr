@@ -144,13 +144,13 @@ The IMDb signals (`imdb.violence`, `imdb.nudity`, `imdb.profanity`, `imdb.fright
 ```text
 vettarr                          run everything the config switches on
 vettarr config check [path]      validate a config and list what would start
-vettarr config import-env [-o]   write a config from the environment variables of an older setup
+vettarr config import-env        write a config from the environment variables of an older setup
 vettarr config example           print config.example.yaml
 vettarr web hash-password        print the line for web.auth.password_hash
 vettarr web serve                run the web UI alone
 vettarr rerun                    re-decide what the policy held only for a setting
 vettarr library-check            print which titles already in Jellyfin your rules would stop
-vettarr demo-seed [--serve]      fill an empty database with fake items, and show them
+vettarr demo-seed [--serve]      fill an empty database with fake items; --serve shows them
 ```
 
 `media-triage`, the command's old name, still runs the same program and says it has been renamed.

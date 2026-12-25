@@ -1,9 +1,9 @@
 """``vettarr demo-seed``: fake items for screenshots and UI work.
 
-Sixty invented items across every status and media type, with their content
+Sixty invented items across every media type and every status an item rests in, with their content
 checks, stored releases, downloads and events, from two sources and two
-providers. Every decision is the real policy engine's: each item gets the
-lookups a real one would (a TMDB record, a parents guide), the engine decides
+providers. Every decision is the real policy engine's: a film or a series gets
+the lookups a real one would (a TMDB record, a parents guide), the engine decides
 it under ``POLICY``, and the row holds what the engine wrote (reasons,
 signals, policy version). Only what happens after a decision is staged by
 hand (searching, downloading, done, rejected by a person). The oldest third
@@ -12,7 +12,7 @@ events for what a person then approved.
 
 ``demo-seed --config`` prints the config.yaml the data belongs to: the same
 sources, providers and policy. Run the web UI on it with
-``vettarr web serve``, which reads no source and downloads nothing.
+``vettarr web serve``, which reads no source and works on no approved item.
 ``demo-seed --serve`` does both steps (``docker-compose.demo.yml``).
 
 Demo rows are told apart by their chat ids (``CHATS``) and, for events, by

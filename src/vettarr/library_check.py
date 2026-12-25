@@ -351,7 +351,7 @@ def main(argv: list[str] | None = None, load_config: Callable[[], Config] = get_
     parser.add_argument("--type", choices=VIDEO, help="only films (movie) or only series; default: both")
     parser.add_argument(
         "--with-guide", action="store_true",
-        help="also read the IMDb parents guide, at least two seconds a title",
+        help="also read the IMDb parents guide where a rule needs it, one title every two seconds",
     )
     parser.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args(argv)

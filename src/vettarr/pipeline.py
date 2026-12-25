@@ -507,6 +507,7 @@ async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) 
 
 _qbt_name_cache: list[tuple[str, str]] = []
 _qbt_cache_ts: float = float("-inf")  # Never read. An empty client is an answer too.
+_qbt_unread = False  # The last refresh failed, so a name that is not in the cache may be in the client.
 _qbt_cache_lock = asyncio.Lock()
 
 
@@ -516,7 +517,7 @@ async def _get_qbt_names(category: str | None = None) -> list[str]:
     With `category`, only the torrents filed under it: a series is not a
     duplicate of the novel it was made from.
     """
-    global _qbt_name_cache, _qbt_cache_ts
+    global _qbt_name_cache, _qbt_cache_ts, _qbt_unread
     import time
     # One refresh at a time. A batch of posts checks several items at once, and
     # without the lock each of them fetched the whole list when the cache aged.
@@ -526,8 +527,10 @@ async def _get_qbt_names(category: str | None = None) -> list[str]:
             try:
                 _qbt_name_cache = await _qbt.list_all_names()
                 _qbt_cache_ts = now
+                _qbt_unread = False
                 log.info("Refreshed qBt name cache: %d torrents", len(_qbt_name_cache))
             except Exception:
+                _qbt_unread = True
                 log.warning("qBittorrent name cache refresh failed", exc_info=True)
     return [name for name, cat in _qbt_name_cache if category is None or cat == category]
 

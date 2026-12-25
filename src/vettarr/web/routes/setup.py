@@ -154,7 +154,7 @@ BLOCKS: dict[str, Block] = {
         ),
         Block(
             "integrations.seerr", "Seerr", "Requests in Seerr, as a source and as a delivery target.",
-            (_ON, _ADDRESS, _API_KEY, F("user_id", "User id", "int", hint="The Seerr user requests are made as. Without it a request is approved as the admin.")),
+            (_ON, _ADDRESS, _API_KEY, F("user_id", "User id", "int", hint="The Seerr user requests are made as. Needed to deliver to Seerr.")),
             "integrations", test=True,
         ),
         Block(
@@ -177,8 +177,7 @@ BLOCKS: dict[str, Block] = {
             (
                 F("bind", "Bind address", default="0.0.0.0"),
                 F("port", "Port", "int", default=4850),
-                # docs/CONFIG.md, "Not enforced yet": no bot message links to the web UI yet.
-                F("base_url", "Public address", "url", hint="When it is https the session cookie is Secure. No bot message links to it yet."),
+                F("base_url", "Public address", "url", hint="The bot's cards link to it. When it is https the session cookie is Secure."),
             ),
             "web",
         ),

@@ -11,7 +11,7 @@ place of its own, and there sends nothing and calls ``would_have`` instead:
 
 - the download client (``QBittorrentClient._request`` and its ``.torrent``
   fetch from an indexer link);
-- Radarr, Sonarr and Seerr (``delivery.http.Api.request``);
+- Radarr, Sonarr, Seerr and AudioBookRequest (``delivery.http.Api.request``);
 - the trackers (``Unit3dClient``: thank, keep-alive, the ``.torrent`` fetch,
   the cookie file it saves, and ``_ProviderSession.send`` for anything with
   a body);
@@ -19,8 +19,8 @@ place of its own, and there sends nothing and calls ``would_have`` instead:
   (``telegram_writes.GuardedBotRequest``);
 - the notifier (``notify.send``) and the Setup page's cookie upload.
 
-Reads stay real: searches, TMDB, the IMDb guide, the book catalogue,
-Jellyfin, the GET routes of the arrs and of Seerr. A ``.torrent`` fetched
+Reads stay real: Telegram, searches, TMDB, the IMDb guide, the book catalogue,
+Jellyfin, the GET routes of the arrs, of Seerr and of AudioBookRequest. A ``.torrent`` fetched
 from a tracker is read-only HTTP, but a private tracker counts it as a
 download, so it is a write here.
 
@@ -29,7 +29,7 @@ if it had happened. The download client answers an add with a torrent whose
 hash is marked (``mark``), and reads that torrent back as complete; a
 delivery to Radarr, Sonarr or Seerr is recorded with a marked id, and the
 download poll finds it done. So an approved item is delivered, by would-have,
-and completed at the next check.
+and completed at the next check, unless its torrent had to come from a tracker.
 
 ``DRY_RUN=1`` (or true, yes, on) in the environment turns it on whatever
 the file says. It cannot turn it off.
