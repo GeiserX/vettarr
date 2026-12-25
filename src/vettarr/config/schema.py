@@ -23,6 +23,7 @@ from pydantic import (
 )
 
 from vettarr.config.signals import (
+    CERTIFICATION_SCALES,
     GROUP_NEEDS,
     MEDIA_TYPES,
     OPERATORS,
@@ -31,6 +32,7 @@ from vettarr.config.signals import (
     SEVERITIES,
     SIGNALS,
     canonical,
+    certification_rank,
 )
 
 Key = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$", max_length=64)]
@@ -955,6 +957,52 @@ def cross_check(cfg: Config) -> list[tuple[Loc, str]]:
     return errors
 
 
+def _empty_list(loc: Loc, never: str) -> str:
+    """What a check on an empty list does: it is never true, and what is around it reads it so."""
+    around = next((part for part in reversed(loc) if not isinstance(part, int)), None)
+    if around == "not":
+        return "that check is never true, so the `not` around it holds for every item whose data is in"
+    if around == "all":
+        return "that check is never true, so the `all` around it never holds"
+    if around == "any":
+        return "that check is never true, so the `any` around it reads only its other conditions"
+    return never
+
+
+def _never_matches(who: str, loc: Loc, leaf: Condition, lists: dict[str, list[str]]) -> list[tuple[Loc, str]]:
+    """The ratings and resolutions of one check that no item can ever match.
+
+    A value may come from the environment, so none is repeated here: the
+    location says which one it is.
+    """
+    kind = SIGNALS[leaf.check].kind
+    if kind == "certification" and leaf.operator == "at_least":
+        country, _, rating = leaf.value.partition(":")
+        if certification_rank(country, rating.strip()) is not None:
+            return []
+        scale = CERTIFICATION_SCALES.get(country)
+        why = (
+            f"the scale of {country} is {', '.join(scale)}" if scale
+            else f"the countries with a scale are {', '.join(CERTIFICATION_SCALES)}"
+        )
+        return [((*loc, "at_least"), f"{who} needs a rating the app can order, and this one is on no scale, so the "
+                 f"check always sees missing data; {why}. any_of takes any rating")]
+    # A list written in the rule itself is an error already when it holds such a value.
+    if kind not in ("certification", "resolution") or leaf.operator not in ("any_of", "none_of") \
+            or not isinstance(leaf.value, str):
+        return []
+    out: list[tuple[Loc, str]] = []
+    for n, value in enumerate(lists.get(leaf.value, [])):
+        at = ("policy", "lists", leaf.value, n)
+        if kind == "resolution" and value not in RESOLUTIONS:
+            out.append((at, f"{who} reads this as a resolution, and it can never match; "
+                        f"write one of {', '.join(RESOLUTIONS)}"))
+        elif kind == "certification" and not re.match(r"\s*[A-Za-z]{2}\s*:\s*\S", value):
+            out.append((at, f"{who} reads this as a certification, and it can never match without its country; "
+                        "write COUNTRY:rating, e.g. ES:18"))
+    return out
+
+
 def warnings(cfg: Config) -> list[tuple[Loc, str]]:
     """Valid but probably not what the operator meant."""
     out: list[tuple[Loc, str]] = []
@@ -981,8 +1029,11 @@ def warnings(cfg: Config) -> list[tuple[Loc, str]]:
                 ):
                     out.append(
                         ((*loc, leaf.operator),
-                         f"rule {rule.id} points at the empty list {leaf.value!r}; it never hits")
+                         f"rule {rule.id} points at the empty list {leaf.value!r}; "
+                         + _empty_list(loc[len(at) + 1:], "it never hits"))
                     )
+                out += [found for found in _never_matches(f"rule {rule.id}", loc, leaf, policy.lists)
+                        if found[0] not in {where for where, _ in out}]
             types = set(rule.media_types)
             if rule.on_hit == "approve":
                 for media_type in types:
@@ -995,7 +1046,7 @@ def warnings(cfg: Config) -> list[tuple[Loc, str]]:
                          f"rule {rule.id} comes after the approve rule {', '.join(skipped)}; when that one hits "
                          f"first, {rule.id} is never checked. Put rules that review or reject first")
                     )
-    # A scope's when that points at an empty list never applies.
+    # A scope's when that points at an empty list.
     for n, scope in enumerate(policy.scopes):
         for loc, leaf in scope.when.leaves_at(("policy", "scopes", n, "when")):
             if (
@@ -1005,7 +1056,8 @@ def warnings(cfg: Config) -> list[tuple[Loc, str]]:
             ):
                 out.append(
                     ((*loc, leaf.operator),
-                     f"scope {scope.id} points at the empty list {leaf.value!r}; it never applies")
+                     f"scope {scope.id} points at the empty list {leaf.value!r}; "
+                     + _empty_list(loc[4:], "it never applies"))
                 )
     if policy.auto_approve != "off":
         # The base policy, then each scope with its own types, rules and skip.
