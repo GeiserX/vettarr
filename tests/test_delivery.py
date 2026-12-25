@@ -1514,7 +1514,7 @@ class RadarrCompletionTests(CompletionCase):
     def test_a_failure_that_lands_while_the_target_is_asked_is_kept(self) -> None:
         item, _ref, dl = self.unmonitored()
 
-        async def failed_again(_dl):
+        async def failed_again(_dl, about=None):
             item.error_message = "The search failed: no answer"
             return delivery.RemoteState(done=True)
 
@@ -1530,7 +1530,7 @@ class RadarrCompletionTests(CompletionCase):
         for done in (False, True):
             dl.status = DownloadStatus.ERROR
 
-            async def taken(_dl):
+            async def taken(_dl, about=None):
                 dl.status = DownloadStatus.CANCELLED
                 return delivery.RemoteState(done=done)
 
@@ -1549,7 +1549,7 @@ class RadarrCompletionTests(CompletionCase):
                 status=DownloadStatus.ERROR,
             )
 
-            async def moved(_dl):
+            async def moved(_dl, about=None):
                 self.store.put(now)
                 return delivery.RemoteState(done=done)
 
@@ -1747,7 +1747,7 @@ class RadarrCompletionTests(CompletionCase):
         self.radarr.movies[11]["hasFile"] = True
         asked = delivery.poll
 
-        async def rejected_meanwhile(download, config=None):
+        async def rejected_meanwhile(download, config=None, about=None):
             state = await asked(download, config)
             self.radarr.down = httpx.ReadTimeout
             self.assertTrue((await actions.reject(1, None)).ok)
@@ -1854,7 +1854,7 @@ class RecoveryAgainstPostgresTests(unittest.TestCase):
                 session.add(item)
                 await session.commit()
 
-            async def there(dl):
+            async def there(dl, about=None):
                 if taken:
                     async with self.session() as session:
                         (await session.get(Download, dl.id)).status = DownloadStatus.CANCELLED
@@ -1862,7 +1862,7 @@ class RecoveryAgainstPostgresTests(unittest.TestCase):
                 return delivery.RemoteState(done=True)
 
             with mock.patch.object(delivery, "poll", there):
-                await scheduler._recover_remote(None, set(), {})
+                await scheduler._recover(None, set(), {})
             async with self.session() as session:
                 stored = await session.get(MediaItem, item.id)
                 row = await session.get(Download, item.download.id)
@@ -2114,7 +2114,7 @@ class SeerrCompletionTests(CompletionCase):
         for done in (False, True):
             item.status = ItemStatus.ERROR
 
-            async def moved(_dl):
+            async def moved(_dl, about=None):
                 item.status = ItemStatus.REJECTED
                 return delivery.RemoteState(done=done)
 

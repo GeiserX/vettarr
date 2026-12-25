@@ -315,7 +315,7 @@ class LatePollTests(OneDeliveryCase):
                 poll = Slow(delivery.RemoteState(done=True))
                 with mock.patch.object(delivery, "poll", poll):
                     await poll.during(
-                        scheduler._recover_remote(None, set(), {}), lambda: self.set_download(item_id, **replacement),
+                        scheduler._recover(None, set(), {}), lambda: self.set_download(item_id, **replacement),
                     )
                 self.assertEqual(await self.statuses(item_id), (S.ERROR, D.ERROR))
                 self.assertEqual(said(), [])
@@ -700,6 +700,122 @@ class RejectionNoteTests(OneDeliveryCase):
             item.status = S.APPROVED
 
         self.assertEqual(await self.reasons(await self.note(approved)), ["first"])
+
+
+# ---------------------------------------------------------------------------
+# A target that does not answer, and what a sweep costs
+# ---------------------------------------------------------------------------
+
+
+class SilentClientTests(OneDeliveryCase):
+    TIMEOUT = httpx.ReadTimeout("no answer")
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        patcher = mock.patch.object(settings, "_config", config({"movie": "qbittorrent"}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def silent_for(self, checks: int) -> None:
+        for _ in range(checks):
+            await scheduler._check_downloads()
+
+    async def test_an_hour_of_silence_is_said_on_the_item(self) -> None:
+        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
+        await self.silent_for(scheduler.UNANSWERED_LIMIT - 1)
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+        await self.silent_for(1)
+        self.assertEqual(await self.statuses(item_id), (S.ERROR, D.ERROR))
+        error = (await self.item(item_id)).error_message
+        self.assertIn(f"qBittorrent: it could not be asked for {scheduler.UNANSWERED_LIMIT} checks in a row", error)
+        self.assertIn("did not answer in time", error)
+        self.assertEqual(said(), [events.DELIVERY_FAILED, events.NEEDS_YOU])
+
+    async def test_an_answer_starts_the_count_again(self) -> None:
+        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        for _ in range(2):
+            self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
+            await self.silent_for(scheduler.UNANSWERED_LIMIT - 1)
+            self.qbt.get_torrent_progress.side_effect = None
+            await self.silent_for(1)
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+        self.assertEqual(scheduler._unanswered, {})
+
+    async def test_silence_does_not_count_as_a_missing_torrent(self) -> None:
+        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        for answer in ([None], [None], self.TIMEOUT, [None], [None]):
+            self.qbt.get_torrent_progress.side_effect = answer
+            await self.silent_for(1)
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+
+    async def test_a_download_goes_on_when_the_client_is_back(self) -> None:
+        for progress, ends in ((0.6, (S.DOWNLOADING, D.DOWNLOADING)), (1.0, (S.COMPLETED, D.COMPLETED))):
+            with self.subTest(progress=progress):
+                item_id = await self.put(download={"qbittorrent_hash": HASH})
+                self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
+                await self.silent_for(scheduler.UNANSWERED_LIMIT + 1)
+                self.assertEqual((await self.item(item_id)).status, S.ERROR)
+                self.qbt.get_torrent_progress.side_effect = [progress]
+                await self.silent_for(1)
+                self.assertEqual(await self.statuses(item_id), ends)
+                self.assertIsNone((await self.item(item_id)).error_message)
+                await self.set_download(item_id, status=D.COMPLETED)
+
+    async def test_only_silence_is_taken_back_for_a_torrent(self) -> None:
+        item_id = await self.put(
+            S.ERROR, {"qbittorrent_hash": HASH, "status": D.ERROR}, error_message="qBittorrent: it no longer has the torrent",
+        )
+        await self.silent_for(1)
+        self.assertEqual((await self.item(item_id)).status, S.ERROR)
+        self.qbt.get_torrent_progress.assert_not_awaited()
+
+
+class SweepTests(OneDeliveryCase):
+    async def test_a_sweep_costs_the_same_however_many_items_it_has(self) -> None:
+        counts = []
+        event.listen(
+            self.engine.sync_engine, "before_cursor_execute", lambda *_args: counts.__setitem__(-1, counts[-1] + 1),
+        )
+        for more in (2, 20):
+            counts.append(0)
+            for _ in range(more):
+                await self.put(download=self.movie())
+                await self.put(S.ERROR, self.movie(status=D.ERROR), error_message="Radarr: gone")
+            # Only what the sweep itself runs. The failed ones resume at the first.
+            self.radarr.get.side_effect = lambda i: {"id": int(i), "tmdbId": TMDB_ID, "monitored": True}
+            await scheduler._check_downloads()
+            counts.append(0)
+            await scheduler._check_downloads()
+        self.assertEqual(counts[1], counts[3])
+        self.assertLessEqual(counts[3], 5)
+
+    async def test_the_items_are_still_read_right(self) -> None:
+        """The title that was checked is what the target's entry is compared with."""
+        right, wrong = [await self.put(download=self.movie(str(n))) for n in (11, 12)]
+        async with self.session() as session:
+            await session.execute(update(ContentCheck).where(ContentCheck.media_item_id == wrong).values(tmdb_id=9))
+            await session.commit()
+        await scheduler._check_downloads()
+        self.assertEqual((await self.item(right)).status, S.DOWNLOADING)
+        self.assertIn("another movie under the id", (await self.item(wrong)).error_message)
+
+    async def test_a_target_whose_server_is_down_is_asked_once(self) -> None:
+        for status, asks in ((503, 1), (429, 1), (500, 3)):
+            with self.subTest(status=status):
+                for _ in range(3):
+                    await self.put(download=self.movie())
+                down = delivery.DeliveryError(
+                    f"Radarr answered HTTP {status}", status, down="Radarr" if retry.is_down(status) else None,
+                )
+                self.radarr.get = mock.AsyncMock(side_effect=down)
+                await scheduler._check_downloads()
+                self.assertEqual(self.radarr.get.await_count, asks)
+                self.assertEqual(sorted(scheduler._unanswered.values()), [1, 1, 1])
+                scheduler._unanswered.clear()
+                async with self.session() as session:
+                    await session.execute(update(Download).values(status=D.COMPLETED))
+                    await session.commit()
 
 
 # ---------------------------------------------------------------------------

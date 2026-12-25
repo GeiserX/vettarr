@@ -1860,13 +1860,33 @@ async def _abreq_state(client: AbreqClient, download: Any, item: Any, tmdb_id: i
 _STATE = {RADARR: _radarr_state, SONARR: _sonarr_state, SEERR: _seerr_state, ABREQ: _abreq_state}
 
 
-async def poll(download: Any, config: Config | None = None) -> RemoteState:
+async def subjects(downloads: Iterable[Any]) -> dict[int, tuple[Any, int | None]]:
+    """What ``poll`` reads of the items of these downloads, by item id: the item and its TMDB id."""
+    ids = [download.media_item_id for download in downloads]
+    if not ids:
+        return {}
+    async with async_session() as session:
+        items = (await session.execute(select(MediaItem).where(MediaItem.id.in_(ids)))).scalars().all()
+        checked = dict((await session.execute(
+            select(ContentCheck.media_item_id, ContentCheck.tmdb_id).where(ContentCheck.media_item_id.in_(ids))
+        )).all())
+    return {item.id: (item, checked.get(item.id)) for item in items}
+
+
+#: How the problem of a target that left every check unanswered starts.
+SILENT = "it could not be asked"
+
+
+async def poll(
+    download: Any, config: Config | None = None, about: dict[int, tuple[Any, int | None]] | None = None,
+) -> RemoteState:
     """Ask the target of a live delivery whether the files are there.
 
     Radarr answers with the movie's ``hasFile``, Sonarr with the episode file
     statistics of the seasons the item asked for, Seerr with the media
     status. Raises ``DeliveryError`` when the target could not be asked,
     which says nothing about the item: the next poll asks again.
+    ``about`` is what ``subjects`` read for a whole list of downloads.
     """
     config = config or settings.config
     target = download.delivery_target
@@ -1876,13 +1896,9 @@ async def poll(download: Any, config: Config | None = None) -> RemoteState:
     client = client_for(target, config)
     if client is None:
         return RemoteState(problem=f"integrations.{target} is off, so nothing can say whether it arrived")
-    async with async_session() as session:
-        item = await session.get(MediaItem, download.media_item_id)
-        tmdb_id = (
-            await session.execute(
-                select(ContentCheck.tmdb_id).where(ContentCheck.media_item_id == download.media_item_id)
-            )
-        ).scalar_one_or_none()
+    if about is None:
+        about = await subjects([download])
+    item, tmdb_id = about.get(download.media_item_id, (None, None))
     if seerr_api.request_of(getattr(item, "origin_key", None)) is not None:
         # A Seerr request names its title itself; the content check may have found nothing.
         link = ingest.tmdb_link(getattr(item, "raw_text", None))
@@ -1954,9 +1970,11 @@ def still_waits_on(download: Any, error: str | None, origin_key: str | None, med
     older row, and the older target's recovery says nothing about it. Only
     ``stalled`` writes an error that starts with the target's name and a colon.
     """
-    target = download.delivery_target
+    target = download.delivery_target or QBITTORRENT
     current = request_kind(origin_key) or target_for(media_type)
-    return target == current and (error or "").startswith(f"{LABELS[target]}: ")
+    # A torrent that is gone or broken is a person's to look at. Only silence ends by itself.
+    wrote = f"{LABELS[target]}: " + (SILENT if target == QBITTORRENT else "")
+    return target == current and (error or "").startswith(wrote)
 
 
 async def stalled(download: Any, state: RemoteState) -> None:
