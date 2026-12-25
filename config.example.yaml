@@ -120,7 +120,9 @@ formats:
 
 # --- Providers: trackers you have an account on ------------------------------
 # Uncomment the block for your tracker's software and fill in your own host.
-# `links` turns a details link in a post into the exact torrent, no search.
+# `links` turns a details link in a post into the exact torrent. When the link
+# gives none, the app searches for the title instead, unless a person approved
+# that one torrent, a rule read its files, or this is a dry run.
 # Every link pattern carries examples; `config check` proves each one.
 # Credentials are only ever sent to base_url's host and its aliases, compared
 # exactly: a subdomain is another host. `search` names the tracker's software:

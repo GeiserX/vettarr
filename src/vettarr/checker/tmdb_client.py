@@ -222,6 +222,9 @@ class TMDBClient:
 
     async def search(self, title: str, year: int | None, media_type: MediaType) -> TMDBResult:
         result = TMDBResult()
+        if not self._api_key:  # TMDB is off: no title leaves for it.
+            result.lookup_failed = True
+            return result
         lookup = _Lookup()
         try:
             if media_type == MediaType.SERIES:
@@ -256,6 +259,9 @@ class TMDBClient:
         not a match to doubt. Empty when TMDB cannot be asked, like ``search``.
         """
         result = TMDBResult()
+        if not self._api_key:
+            result.lookup_failed = True
+            return result
         try:
             if media_type == MediaType.SERIES:
                 result = await self._get_tv_details(tmdb_id)
@@ -378,12 +384,14 @@ class TMDBClient:
         return result
 
     async def tvdb_id(self, tmdb_id: int) -> int | None:
-        """The TVDB id TMDB lists for a series, or None when it lists none.
+        """The TVDB id TMDB lists for a series, or None when it lists none or TMDB is off.
 
         Sonarr and Seerr know a series by it. Raises when TMDB cannot be
         asked; the caller must not log the error's text, which carries the
         address and with it the API key.
         """
+        if not self._api_key:
+            return None
         resp = await self._client.get(
             f"{_BASE}/tv/{tmdb_id}/external_ids", params={"api_key": self._api_key},
         )

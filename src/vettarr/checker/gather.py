@@ -748,7 +748,10 @@ async def costly_signals(
             return {"in_download_client": unavailable("qbittorrent")}
         if not getattr(item, "title", None):
             return {"in_download_client": missing("no title to compare")}
-        return {"in_download_client": bool(await pipeline._matching_torrent(item, tmdb=tmdb))}
+        found, unread = await pipeline._look_in_client(item, tmdb=tmdb)
+        if not found and unread:
+            return {"in_download_client": missing("qBittorrent did not answer")}
+        return {"in_download_client": bool(found)}
 
     async def disk_free_gb() -> dict[str, Any]:
         if not integrations.enabled("qbittorrent"):

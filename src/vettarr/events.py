@@ -5,7 +5,7 @@ call it, including the tracker guard's worker threads while they hold their
 lock. It only queues the event. ``flush()`` (the scheduler runs it every few
 seconds) writes the queued events to the ``events`` table and then hands
 each written row to ``vettarr.notify``. A batch the database refused is
-kept and written by the next flush. ``flush_all()`` empties the queue before
+kept and written by the next flush, while the queue has room for it. ``flush_all()`` empties the queue before
 the process stops, and for a command that runs without the scheduler.
 
 Kinds:
@@ -14,16 +14,19 @@ Kinds:
   reasons, policy_version)
 - ``would_have``: ``auto_approve: shadow`` decided an item and did nothing;
   or, with ``dry_run: true`` in the payload, a write to the outside world that
-  ``dry_run`` did not send (payload: target, action, method, path)
+  ``dry_run`` did not send (payload: target, action, and the method and path
+  when it was an HTTP call)
 - ``needs_you``: an item went to the review queue
 - ``guard``: a tracker's session guard opened or closed its cooldown
 - ``cookie_expired``: a tracker session could not be established
 - ``bot_added``: an item arrived through a bot source
 - ``delivered``: an approved item was handed to its ``deliver`` target
   (payload: target, and for Radarr, Sonarr, Seerr and AudioBookRequest the id there)
-- ``completed``: the target has the files, already had them, or the type is
-  delivered nowhere (target ``none``)
-- ``delivery_failed``: the target would not take the item, or lost it
+- ``completed``: the target has the files, already had them, is assumed to
+  (no torrent hash), or the type is delivered nowhere (target ``none``)
+- ``delivery_failed``: the target would not take the item or lost it, or no
+  release was found (``retrying``: nobody has to act, because it is asked again
+  or because a copy of the title is downloaded)
 - ``declined``: a Seerr request was declined or removed there, or an
   AudioBookRequest request was removed there
 - ``match_set``: a person set the TMDB title of an item (payload: tmdb_id and

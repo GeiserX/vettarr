@@ -501,12 +501,20 @@ async def _first_copy(ours: Work, others: list[tuple], is_copy: Callable[[Work, 
 
 async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
     """The name of a torrent in qBittorrent that may be this item, or None."""
+    return (await _look_in_client(item, tmdb=tmdb))[0]
+
+
+async def _look_in_client(item: MediaItem, *, tmdb: TMDBResult | None = None) -> tuple[str | None, bool]:
+    """`_matching_torrent`, and whether the names it was looked for in are not the client's current ones."""
     names = await _get_qbt_names(_qbt_category(item))
-    return await _first_copy(_item_work(item, tmdb), [(n, _release_work, (n, item.media_type)) for n in names])
+    unread = _qbt_unread  # Before the next await: another item's refresh may change it.
+    work = _item_work(item, tmdb)
+    return await _first_copy(work, [(n, _release_work, (n, item.media_type)) for n in names]), unread
 
 
 _qbt_name_cache: list[tuple[str, str]] = []
 _qbt_cache_ts: float = float("-inf")  # Never read. An empty client is an answer too.
+_qbt_unread = False  # The last refresh failed, so a name that is not in the cache may be in the client.
 _qbt_cache_lock = asyncio.Lock()
 
 
@@ -516,7 +524,7 @@ async def _get_qbt_names(category: str | None = None) -> list[str]:
     With `category`, only the torrents filed under it: a series is not a
     duplicate of the novel it was made from.
     """
-    global _qbt_name_cache, _qbt_cache_ts
+    global _qbt_name_cache, _qbt_cache_ts, _qbt_unread
     import time
     # One refresh at a time. A batch of posts checks several items at once, and
     # without the lock each of them fetched the whole list when the cache aged.
@@ -526,8 +534,10 @@ async def _get_qbt_names(category: str | None = None) -> list[str]:
             try:
                 _qbt_name_cache = await _qbt.list_all_names()
                 _qbt_cache_ts = now
+                _qbt_unread = False
                 log.info("Refreshed qBt name cache: %d torrents", len(_qbt_name_cache))
             except Exception:
+                _qbt_unread = True
                 log.warning("qBittorrent name cache refresh failed", exc_info=True)
     return [name for name, cat in _qbt_name_cache if category is None or cat == category]
 

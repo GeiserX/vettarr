@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import unittest
+from unittest import mock
 
 logging.disable(logging.CRITICAL)
 
@@ -378,3 +379,17 @@ class DetailFieldTests(unittest.TestCase):
             and all(isinstance(v, str) for v in value)
         ]
         self.assertEqual(word_sets, [])
+
+
+class SwitchedOffTests(unittest.TestCase):
+    def test_nothing_is_sent_to_tmdb_without_a_key(self) -> None:
+        """No key means `tmdb` is off. A title the operator sends nowhere stays here."""
+        for media_type in (MediaType.MOVIE, MediaType.SERIES):
+            with self.subTest(media_type=media_type):
+                client = TMDBClient()
+                client._api_key = ""
+                client._client = mock.Mock(get=mock.AsyncMock(side_effect=AssertionError("TMDB was asked")))
+                self.assertTrue(asyncio.run(client.search("Example", 2024, media_type)).lookup_failed)
+                self.assertTrue(asyncio.run(client.by_id(5, media_type)).lookup_failed)
+                self.assertIsNone(asyncio.run(client.tvdb_id(5)))
+                client._client.get.assert_not_awaited()

@@ -1216,6 +1216,29 @@ class LibrarySignalTests(unittest.TestCase):
         with mock.patch.object(pipeline, "_get_qbt_names", mock.AsyncMock(return_value=["Some.Film.2024.1080p"])):
             self.assertIs(_costly({"in_download_client"})["in_download_client"], True)
 
+    def test_a_silent_qbittorrent_is_missing_data_and_not_a_no(self) -> None:
+        silent, known = mock.AsyncMock(side_effect=ConnectionError), [("Some.Film.2024.1080p", "")]
+        missing = {"missing": "qBittorrent did not answer"}
+        for names, answer, said in (([], silent, missing), (known, silent, True), ([], mock.AsyncMock(return_value=[]), False)):
+            with self.subTest(names=names, said=said), \
+                    mock.patch.object(pipeline, "_qbt_name_cache", names), \
+                    mock.patch.object(pipeline, "_qbt_cache_ts", float("-inf")), \
+                    mock.patch.object(pipeline, "_qbt_unread", True), \
+                    mock.patch.object(pipeline, "_qbt_cache_lock", asyncio.Lock()), \
+                    mock.patch.object(pipeline, "_qbt_category", return_value=None), \
+                    mock.patch.object(pipeline._qbt, "list_all_names", answer):
+                self.assertEqual(_costly({"in_download_client"})["in_download_client"], said)
+
+    def test_another_items_refresh_does_not_change_what_this_one_read(self) -> None:
+        async def _refreshed_meanwhile(*_args):
+            pipeline._qbt_unread = False
+
+        with mock.patch.object(pipeline, "_get_qbt_names", mock.AsyncMock(return_value=[])), \
+                mock.patch.object(pipeline, "_qbt_unread", True), \
+                mock.patch.object(pipeline, "_first_copy", _refreshed_meanwhile):
+            out = _costly({"in_download_client"})
+        self.assertEqual(out["in_download_client"], {"missing": "qBittorrent did not answer"})
+
     def test_disk_free_comes_from_qbittorrent(self) -> None:
         resp = mock.Mock(json=lambda: {"server_state": {"free_space_on_disk": 50 * 1024 ** 3}})
         with mock.patch.object(pipeline._qbt, "_request", mock.AsyncMock(return_value=resp)) as request:
