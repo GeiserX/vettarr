@@ -501,8 +501,15 @@ async def _first_copy(ours: Work, others: list[tuple], is_copy: Callable[[Work, 
 
 async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
     """The name of a torrent in qBittorrent that may be this item, or None."""
+    return (await _look_in_client(item, tmdb=tmdb))[0]
+
+
+async def _look_in_client(item: MediaItem, *, tmdb: TMDBResult | None = None) -> tuple[str | None, bool]:
+    """`_matching_torrent`, and whether the names it was looked for in are not the client's current ones."""
     names = await _get_qbt_names(_qbt_category(item))
-    return await _first_copy(_item_work(item, tmdb), [(n, _release_work, (n, item.media_type)) for n in names])
+    unread = _qbt_unread  # Before the next await: another item's refresh may change it.
+    work = _item_work(item, tmdb)
+    return await _first_copy(work, [(n, _release_work, (n, item.media_type)) for n in names]), unread
 
 
 _qbt_name_cache: list[tuple[str, str]] = []
