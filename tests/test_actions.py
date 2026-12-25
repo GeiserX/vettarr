@@ -113,6 +113,8 @@ def _matches(criterion, row) -> bool:
             return left is right
         if op is operators.is_not:
             return left is not right
+        if op is operators.is_not_distinct_from:
+            return left == right
         if left is None or right is None:
             return False
         return bool(op(left, right))
