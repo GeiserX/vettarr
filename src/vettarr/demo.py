@@ -580,7 +580,7 @@ async def seed(force: bool = False, now: datetime | None = None) -> tuple[int, i
     return len(built.items), len(built.events)
 
 
-def _serve() -> int:
+def _serve(bind: str) -> int:
     """The web UI alone on the demo's own config: no password, and nothing outside the database is written."""
     from vettarr.config.loader import dump
     from vettarr.web.cli import main as web_main
@@ -588,9 +588,10 @@ def _serve() -> int:
     with tempfile.TemporaryDirectory() as folder:
         # A file, because every page reads the config by its path.
         path = Path(folder) / "config.yaml"
-        path.write_text(dump({**document(web=False), "web": {"port": 4850}, "dry_run": True}))
+        path.write_text(dump({**document(web=False), "web": {"bind": bind, "port": 4850}, "dry_run": True}))
         os.environ["CONFIG_PATH"] = str(path)
         runtime.reset()  # `demo-seed` may have read another one
+        event_kinds.mark_all(demo=True)  # or the next start takes what a visitor did for real data, and refuses
         return web_main(["serve"], runtime.get_config)
 
 
@@ -617,7 +618,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", action="store_true", help="print the config.yaml the demo data belongs to, and stop")
     parser.add_argument(
         "--serve", action="store_true",
-        help="then run the web UI alone on port 4850, with no password. For a look at vettarr, on this machine only",
+        help="then run the web UI alone on port 4850, with no password. For a look at vettarr",
+    )
+    parser.add_argument(
+        "--bind", default="127.0.0.1", metavar="ADDRESS",
+        help="where --serve listens. Default 127.0.0.1, this machine only; a container needs 0.0.0.0",
     )
     args = parser.parse_args(argv)
     if args.config:
@@ -630,7 +635,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"demo-seed: {items} items and {events} events written", flush=True)
     if args.serve:
-        return _serve()
+        return _serve(args.bind)
     print(
         "demo-seed: look at them with `vettarr web serve`. The full app would take the approved "
         "and searching ones for real items, and search and download for them.",

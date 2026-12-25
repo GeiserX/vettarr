@@ -2,16 +2,18 @@
 #
 #   docker compose -f docker-compose.demo.yml up
 #
-# Then open http://localhost:4850. It runs the web UI alone: no source is read,
-# nothing is searched or downloaded, and every write to another service is only
-# recorded. Nothing is kept. To stop it and remove it:
+# Then open http://localhost:4850. It runs the web UI alone: nothing starts by
+# itself, nothing is downloaded, and a change in another service is only recorded.
+# A button you press can still ask one: a search, a TMDB lookup, or a connection
+# test in Setup, which signs in at the address you typed. Each start puts the
+# invented data and settings back. To stop it and remove it:
 #
 #   docker compose -f docker-compose.demo.yml down
 name: vettarr-demo
 services:
   app:
     image: drumsergio/vettarr:1.6.0
-    command: ["vettarr", "demo-seed", "--serve"]
+    command: ["vettarr", "demo-seed", "--serve", "--bind", "0.0.0.0"]   # published on this machine only, below
     ports:
       - "127.0.0.1:4850:4850"
     environment:
@@ -35,7 +37,7 @@ services:
     tmpfs:
       - /var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vettarr -d vettarr"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vettarr -d vettarr"]
       interval: 2s
       timeout: 3s
       retries: 15

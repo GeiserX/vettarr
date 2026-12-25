@@ -36,7 +36,7 @@ curl -O https://raw.githubusercontent.com/GeiserX/vettarr/main/docker-compose.de
 docker compose -f docker-compose.demo.yml up
 ```
 
-Open http://localhost:4850. The screenshots above show the same data. The demo runs the web UI alone, so nothing is searched or downloaded, and nothing is kept when you remove it.
+Open http://localhost:4850. The screenshots above show the same data. The demo runs the web UI alone: nothing starts by itself and nothing is downloaded. Each start puts the invented data and settings back.
 
 ## What it does
 
@@ -61,7 +61,7 @@ printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
 docker compose up -d
 ```
 
-Compose downloads the released image. `docker compose up -d --build` builds it from your checkout instead.
+Compose downloads the released image. `docker compose up -d --build` builds it from your checkout instead, under the same name. `docker compose pull` brings the released one back.
 
 Open http://localhost:4850. The example config starts the web UI, the policy in shadow mode, and the IMDb guide (asked only once `tmdb` is on), and nothing else: no source reads anything and nothing downloads until you turn it on. The database starts empty; the app creates its schema on the first start.
 

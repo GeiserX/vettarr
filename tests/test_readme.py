@@ -1,6 +1,7 @@
 """What the README and the compose files tell a new user to run does what they say."""
 
 import json
+import queue
 import re
 import tomllib
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from vettarr import demo
+from vettarr import demo, events
 from vettarr.checker.policy import APPROVE, REJECT, REVIEW, evaluate
 from vettarr.config import runtime
 from vettarr.config.loader import load_text
@@ -69,6 +70,7 @@ class DemoTests(unittest.TestCase):
             served.append((cfg, runtime.get_config()))
 
         self.addCleanup(runtime.reset)
+        self.addCleanup(events.mark_all)
         with (
             mock.patch.dict("os.environ"), mock.patch.object(demo, "_run", mock.AsyncMock(return_value=(60, 109))),
             mock.patch.object(cli, "_serve_web", serve), mock.patch("builtins.print"),
@@ -77,13 +79,18 @@ class DemoTests(unittest.TestCase):
         ((cfg, everywhere),) = served
         self.assertIs(cfg, everywhere)
         self.assertTrue(cfg.dry_run)
-        self.assertEqual((cfg.web.port, cfg.web.auth), (4850, None))
+        # No password, so without --bind only this machine reaches it.
+        self.assertEqual((cfg.web.bind, cfg.web.port, cfg.web.auth), ("127.0.0.1", 4850, None))
+        # What a visitor does is demo data too, or the next start refuses the database.
+        with mock.patch.object(events, "_pending", queue.Queue()) as pending:
+            events.emit(events.WOULD_HAVE, 7, dry_run=True)
+            self.assertEqual(pending.get_nowait()[2:], (7, {"dry_run": True, "demo": True}))
         self.assertEqual({source.key for source in cfg.sources}, {"demo-group", "demo-bot"})
 
     def test_the_demo_is_published_on_this_machine_only(self) -> None:
         compose = (ROOT / "docker-compose.demo.yml").read_text()
         self.assertEqual(re.findall(r'- "([^"]*):4850"', compose), ["127.0.0.1:4850"])
-        self.assertIn('command: ["vettarr", "demo-seed", "--serve"]', compose)
+        self.assertIn('command: ["vettarr", "demo-seed", "--serve", "--bind", "0.0.0.0"]', compose)
 
     def test_the_demo_leaves_no_volume_behind(self) -> None:
         """`down` keeps the anonymous volume of every path the image declares and the file does not cover."""
