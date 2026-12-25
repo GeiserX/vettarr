@@ -295,7 +295,7 @@ class ConfigFileTests(ConfigCase):
         doc = state.candidate()
         configfile.put(doc["policy"], "auto_approve", "on")
         configfile.put(doc["web"], "port", 4851)
-        text, config, errors = configfile.validate(doc)
+        text, config, errors = configfile.validate(state, doc)
         self.assertEqual((config.web.port, errors), (4851, {}))
         configfile.write(state, text)
         written = self.path.read_text()
@@ -315,10 +315,11 @@ class ConfigFileTests(ConfigCase):
         self.assertEqual(loader.dump(doc), loader.dump(state.doc))
 
     def test_an_error_comes_back_under_the_path_of_its_setting(self) -> None:
-        doc = configfile.load().candidate()
+        state = configfile.load()
+        doc = state.candidate()
         doc["web"]["port"] = 0
         doc["policy"]["rules"][1]["at_least"] = "awful"
-        _text, config, errors = configfile.validate(doc)
+        _text, config, errors = configfile.validate(state, doc)
         self.assertIsNone(config)
         self.assertEqual(set(errors), {"web.port", "policy.rules[1]"})
         self.assertIn("severity is one of", errors["policy.rules[1]"])
@@ -357,11 +358,12 @@ class ConfigFileTests(ConfigCase):
         self.assertTrue(configfile.load().pending)
 
     def test_a_field_error_is_a_sentence_not_the_schema_s_pattern(self) -> None:
-        doc = configfile.load().candidate()
+        state = configfile.load()
+        doc = state.candidate()
         doc["integrations"]["prowlarr"]["url"] = "notaurl"
         doc["telegram"]["api_id"] = "abc"
         doc["sources"][0]["key"] = "Not A Key"
-        _text, _config, errors = configfile.validate(doc)
+        _text, _config, errors = configfile.validate(state, doc)
         self.assertEqual(errors["integrations.prowlarr.url"], "An address starts with http:// or https:// and names a host.")
         self.assertEqual(errors["telegram.api_id"], "A whole number goes here.")
         self.assertEqual(errors["sources[0].key"], "Lowercase letters, digits, - and _ only, starting with a letter or a digit.")
@@ -390,7 +392,7 @@ class CommentedFileTests(ConfigCase):
         state = configfile.load()
         doc = state.candidate()
         configfile.put(doc["web"], "port", 4851)
-        text, config, errors = configfile.validate(doc)
+        text, config, errors = configfile.validate(state, doc)
         self.assertEqual((config.web.port, errors), (4851, {}))
         with mock.patch.object(loader, "dump", side_effect=AssertionError("written from the document again")):
             configfile.write(state, text)
@@ -2060,7 +2062,7 @@ class BlockTests(ConfigCase):
 
     def test_the_web_block_says_how_people_sign_in(self) -> None:
         read = text_of(self.get("/setup").text)
-        self.assertIn("Sign-in ✗ none: anyone who reaches the port can approve and reject", read)
+        self.assertIn("Sign-in ✗ none: anyone who reaches the port can approve, reject and change the settings", read)
         self.assertIn("vettarr web hash-password prints the line for web.auth.password_hash", read)
 
     def test_telegram_takes_reviewers_as_numbers_and_a_numeric_api_id(self) -> None:
@@ -2127,6 +2129,7 @@ class MovedAddressTests(ConfigCase):
                 self.assert_refused(resp, name, MOVED)
                 self.assertIn(f'value="{url}"', tag(resp.text, f"integrations-{name}-url"))
                 self.assertIn(f'name="{ADDRESSED[name]}-clear"', resp.text)
+                self.assertNotIn("Leave empty to keep it", tag(resp.text, f"integrations-{name}-{ADDRESSED[name]}"))
                 plain = self.save(f"integrations.{name}", headers={}, url=url)
                 self.assertEqual(plain.status_code, 422)
                 self.assert_refused(plain, name, MOVED)
@@ -2135,7 +2138,7 @@ class MovedAddressTests(ConfigCase):
         for url in ("https://service.example:8080", "http://service.example", "http://service.example:8081",
                     "http://service.example.:8080", "http://service.example:8080@elsewhere.example",
                     "http://elsewhere.example\\@service.example:8080", "http://service.example:99999",
-                    "http://service.example:8080/${TMDB_KEY}"):
+                    "http://service.example:0", "http://service.example:8080/${TMDB_KEY}"):
             with self.subTest(url=url):
                 resp = self.save("integrations.radarr", url=url)
                 self.assertNotIn("HX-Redirect", resp.headers)
@@ -2147,6 +2150,7 @@ class MovedAddressTests(ConfigCase):
             with self.subTest(url=url):
                 # The schema wants the scheme in lower case; the comparison does not mind.
                 self.assertEqual(setup_routes._origin(url), ("http", "service.example", 80))
+        self.assertEqual(setup_routes._origin("http://service.example:0"), ("http", "service.example", 0))
         self.assertIn("HX-Redirect", self.save("integrations.radarr", url="http://Service.Example:80/radarr").headers)
         self.assertEqual(
             self.written("integrations.radarr"),
@@ -2170,8 +2174,6 @@ class MovedAddressTests(ConfigCase):
     def test_no_series_of_saves_gets_round_it(self) -> None:
         # Off, or with the address taken out first, the secret is still the one stored for the old address.
         self.assert_refused(self.save("integrations.radarr", enabled=None, url="http://elsewhere.example"), "radarr", MOVED)
-        self.assert_refused(
-            self.save("integrations.radarr", enabled=None, url="http://elsewhere.example/${TMDB_KEY}"), "radarr", MOVED)
         self.assertIn("HX-Redirect", self.save("integrations.radarr", enabled=None, url="").headers)
         self.before = self.path.read_text()
         self.assert_refused(self.save("integrations.radarr", enabled="1", url="http://elsewhere.example"), "radarr", MOVED)
@@ -2198,6 +2200,57 @@ class MovedAddressTests(ConfigCase):
         with mock.patch.object(connections, "test", mock.AsyncMock(return_value=result)) as test:
             self.post("/setup/block/integrations.radarr/test", data={"url": "http://elsewhere.example"}, headers=HTMX)
         self.assertEqual(test.await_args.args[1].integrations.radarr.url, "http://service.example:8080")
+
+
+class TypedReferenceTests(ConfigCase):
+    """``${VAR}`` is written in the file only: typed in a page, it would hand out any variable of the container."""
+
+    save, block, written = BlockTests.save, BlockTests.block, BlockTests.written
+
+    def assert_refused(self, resp) -> None:
+        self.assertNotIn("HX-Redirect", resp.headers)
+        self.assertIn(configfile.TYPED_REFERENCE, text_of(resp.text))
+        self.assertNotIn(TMDB_VALUE, resp.text)
+        self.unchanged()
+
+    def test_no_integration_takes_one(self) -> None:
+        url = "http://elsewhere.example"
+        self.path.write_text(self.before[:self.before.index("integrations:\n")] + "web:\n  port: 4850\n")
+        self.before = self.path.read_text()
+        for name, field in ADDRESSED.items():
+            for values in ({"url": url, field: "${TMDB_KEY}"}, {"url": url + "/${TMDB_KEY}"},
+                           {"url": url, field: "a-${TMDB_KEY}-z"}, {"enabled": None, "url": url, field: "${TMDB_KEY}"}):
+                with self.subTest(name=name, values=values):
+                    self.assert_refused(self.save(f"integrations.{name}", **values))
+        plain = self.save("integrations.jellyfin", headers={}, url=url, api_key="${TMDB_KEY}")
+        self.assertEqual(plain.status_code, 422)
+        self.assert_refused(plain)
+
+    def test_a_variable_that_is_not_set_is_answered_the_same(self) -> None:
+        """Otherwise the answer says which variables the container has."""
+        for name in ("TMDB_KEY", "NO_SUCH_VARIABLE"):
+            with self.subTest(name=name):
+                resp = self.save("integrations.jellyfin", url="http://elsewhere.example", api_key=f"${{{name}}}")
+                self.assert_refused(resp)
+
+    def test_the_field_that_has_one_keeps_it_and_takes_no_other(self) -> None:
+        self.assertIn("HX-Redirect", self.save("integrations.tmdb", api_key="${TMDB_KEY}", language="es-ES").headers)
+        self.assertEqual(self.written("integrations.tmdb"), {"api_key": "${TMDB_KEY}", "language": "es-ES"})
+        self.before = self.path.read_text()
+        self.assert_refused(self.save("integrations.tmdb", api_key="${TG_TOKEN}"))
+
+    def test_an_escaped_one_is_text(self) -> None:
+        resp = self.save("integrations.jellyfin", url="http://jellyfin:8096", api_key="$${TMDB_KEY}")
+        self.assertIn("HX-Redirect", resp.headers)
+        self.assertEqual(self.file().integrations.jellyfin.api_key.get_secret_value(), "${TMDB_KEY}")
+
+    def test_no_other_form_takes_one(self) -> None:
+        source = self.form("/setup", "/setup/sources", lambda d: d["original"] == ["films"])
+        self.assert_refused(self.post("/setup/sources", data={**source, "chat": ["${TMDB_KEY}"]}, headers=HTMX))
+        words = self.form("/setup", "/setup/formats/card")
+        self.assert_refused(self.post("/setup/formats/card", data={**words, "fields.title": ["${TMDB_KEY}"]}, headers=HTMX))
+        policy = self.form("/policy", "/policy")
+        self.assert_refused(self.post("/policy", data={**policy, "list-0-words": ["list-a-word\n${TMDB_KEY}"]}, headers=HTMX))
 
 
 class ConnectionTests(ConfigCase):

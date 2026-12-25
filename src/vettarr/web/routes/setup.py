@@ -35,7 +35,7 @@ from sqlalchemy import func, select
 from starlette.datastructures import FormData
 
 from vettarr import dryrun, events, private_file
-from vettarr.config.loader import ConfigError
+from vettarr.config.loader import ConfigError, has_reference
 from vettarr.config.schema import REQUEST_KINDS, Config, FormatProfile
 from vettarr.config.signals import MEDIA_TYPES
 from vettarr.config.writer import ConfigReadOnly
@@ -55,7 +55,6 @@ router = APIRouter()
 _WHOLE = re.compile(r"^-?\d+$")
 _SLUG = re.compile(r"[^a-z0-9]+")
 _INDEXED = re.compile(r"\[\d+\]$")
-_VARIABLE = re.compile(r"\$\{\w+\}")
 # Several times the longest message Telegram sends, so no real post meets it.
 POST_LIMIT = 20_000
 _TOO_LONG = f"That is longer than any post: {POST_LIMIT} characters at most."
@@ -248,7 +247,7 @@ def card(
     if block.path == "web":
         auth = state.config.web.auth if state.config.web is not None else None
         if auth is None:
-            facts.append(("Sign-in", "none: anyone who reaches the port can approve and reject", "bad"))
+            facts.append(("Sign-in", "none: anyone who reaches the port can approve, reject and change the settings", "bad"))
         elif auth.password_hash is not None:
             facts.append(("Sign-in", "a password", "ok"))
         else:
@@ -318,7 +317,7 @@ def _origin(url: Any) -> tuple[str, str, int | None] | None:
     try:
         parts = urlsplit(text)
         scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
-        port = parts.port or {"http": 80, "https": 443}.get(scheme)
+        port = {"http": 80, "https": 443}.get(scheme) if parts.port is None else parts.port
     except ValueError:
         return None
     return (scheme, host, port) if host else None
@@ -339,7 +338,7 @@ def _moved_secrets(state: configfile.State, doc: Any, block: Block, data: FormDa
         return {}
     was = _origin(getattr(_model(state.config, block.path), "url", None))
     # An address with a variable in it is not known here, so it counts as another one.
-    if was is not None and was == _origin(url) and not _VARIABLE.search(url):
+    if was is not None and was == _origin(url) and not has_reference(url):
         return {}
     errors = {}
     for f in block.fields:
@@ -347,7 +346,7 @@ def _moved_secrets(state: configfile.State, doc: Any, block: Block, data: FormDa
         if f.kind != "secret" or not configfile.secret_state(state.raw(path)) or node.get(f.name) is None:
             continue
         secret = str(node.get(f.name))
-        if _VARIABLE.search(secret):
+        if has_reference(secret):
             name = configfile.reference(secret)
             source = f"${{{name}}}" if name else "the environment"
             errors[path] = f"Address changed: edit config.yaml to move an integration whose secret comes from {source}."
@@ -711,7 +710,7 @@ def checklist(config: Config) -> list[dict[str, Any]]:
             (bool(config.policy.rules), "A rule",
              "No rule, so every item of a type decided by the rules is held for you.", "/policy"),
             (config.web is not None and config.web.auth is not None, "A sign-in for these pages",
-             "No web.auth, so anyone who reaches the port can approve and reject.", "#web"),
+             "No web.auth, so anyone who reaches the port can approve, reject and change the settings.", "#web"),
         )
     ]
 
@@ -812,7 +811,7 @@ def _done(request: Request, state: configfile.State, section: str):
 
 def _commit(state: configfile.State, doc: Any) -> dict[str, str]:
     """Validate ``doc`` and write it. The errors by path; empty when it was written."""
-    text, _, errors = configfile.validate(doc)
+    text, _, errors = configfile.validate(state, doc)
     if errors:
         return errors
     try:
@@ -853,7 +852,7 @@ async def save_block(request: Request, path: str):
     apply_block(state, doc, block, data)
     moved = _moved_secrets(state, doc, block, data)
     try:
-        errors = (configfile.validate(doc)[2] or moved) if moved else _commit(state, doc)
+        errors = (configfile.validate(state, doc)[2] or moved) if moved else _commit(state, doc)
     except ConfigReadOnly as exc:
         return HTMLResponse(escape(str(exc)), status_code=409)
     if not errors:
