@@ -727,6 +727,7 @@ async def _run_content_check(
     check = existing or ContentCheck(media_item_id=item.id)
     check.tmdb_id = tmdb_result.tmdb_id
     check.tmdb_title = tmdb_result.title
+    check.tmdb_original_title = tmdb_result.original_title
     check.imdb_id = tmdb_result.imdb_id
     check.poster_url = tmdb_result.poster_url
     check.backdrop_url = tmdb_result.backdrop_url

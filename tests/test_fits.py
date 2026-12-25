@@ -1,0 +1,316 @@
+"""Whether a release name is the title that was checked (searcher/fits.py).
+
+A false alarm costs a person's time and a miss downloads what nobody checked,
+so the table has both. Film titles that are hard to tell apart are real ones;
+everything else is invented.
+"""
+
+import time
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+from vettarr import demo, ingest
+from vettarr.config import settings
+from vettarr.config.schema import Config
+from vettarr.models import MediaType
+from vettarr.parser.regex_parser import parse_message
+from vettarr.searcher.fits import UNREADABLE, fits, too_small
+
+M, S, E, A, Z, C, U, X = (
+    MediaType.MOVIE, MediaType.SERIES, MediaType.EBOOK, MediaType.AUDIOBOOK,
+    MediaType.MAGAZINE, MediaType.COMIC, MediaType.MUSIC, MediaType.UNKNOWN,
+)
+
+
+def item(kind, title, year=None, season=None, tmdb=None, original=None, episode=None):
+    return SimpleNamespace(
+        media_type=kind, title=title, year=year, season=season, episode=episode,
+        tmdb_title=tmdb, tmdb_original_title=original,
+    )
+
+
+FITS = [
+    # --- films
+    (item(M, "Some Film", 2024), "Some.Film.2024.1080p.WEB-DL.x264-KITE"),
+    (item(M, "Some Film", 2024), "Some Film (2024) [1080p] [BluRay]"),
+    (item(M, "Some Film", 2024), "some_film_2023_720p_bluray.mkv"),
+    (item(M, "Some Film", 2024), "Some.Film.1080p.WEB-DL"),
+    (item(M, "Some Film", 2024), "Some Film"),
+    (item(M, "Some Film"), "Some.Film.2024.1080p"),
+    (item(M, "Some Film", 2024), "[KITE] Some Film (2024) 1080p"),
+    (item(M, "Some Film", 2024), "www.tracker-a.example - Some Film 2024 HDRip"),
+    (item(M, "Some Film", 2024), "Some.Film.SPANiSH.2024.1080p.BluRay.x264-ROOK"),
+    (item(M, "Some Film", 2024), "Some.Film.Extended.Cut.2024.REMUX"),
+    (item(M, "Some Film", 2024), "Some Film - Director's Cut (2024) 1080p"),
+    (item(M, "Some Film (2024)", 2024), "Some.Film.2024.1080p"),
+    (item(M, "Léon", 1994), "Leon.1994.Remastered.1080p"),
+    (item(M, "Amélie", 2001, original="Le Fabuleux Destin d'Amélie Poulain"),
+     "Le.Fabuleux.Destin.d.Amelie.Poulain.2001.FRENCH.1080p"),
+    (item(M, "El faro inventado", 2019, tmdb="The Invented Lighthouse", original="El faro inventado"),
+     "The.Invented.Lighthouse.2019.1080p"),
+    (item(M, "El faro inventado", 2019, tmdb="The Invented Lighthouse"),
+     "El faro inventado (The Invented Lighthouse) (2019) 1080p"),
+    (item(M, "Some Film", 2019), "Otra Pelicula AKA Some Film 2019 1080p"),
+    (item(M, "Some Film", 2019), "Some.Film.AKA.Otra.Pelicula.2019.1080p"),
+    (item(M, "Lumo", 2019, original="架空の灯台"), "架空の灯台.2019.1080p.WEB-DL"),
+    (item(M, "Lumo (架空の灯台)", 2019, tmdb="Lumo", original="架空の灯台"), "Lumo.2019.1080p.WEB-DL"),
+    (item(M, "Fast & Furious", 2009), "Fast.and.Furious.2009.1080p"),
+    (item(M, "Don't Look Up", 2021), "Dont.Look.Up.2021.1080p.NF.WEB-DL"),
+    (item(M, "Don’t Look Up", 2021), "Don.t.Look.Up.2021.1080p"),
+    (item(M, "Ocean's Eleven", 2001), "Oceans.Eleven.2001.1080p"),
+    (item(M, "Spider-Man", 2002), "Spiderman.2002.1080p"),
+    (item(M, "Spider-Man", 2002), "Spider.Man.2002.1080p"),
+    (item(M, "Spiderman", 2002), "Spider.Man.2002.1080p"),
+    (item(M, "WALL·E", 2008), "WALL-E.2008.1080p.BluRay"),
+    (item(M, "E.T. the Extra-Terrestrial", 1982), "ET.the.Extra.Terrestrial.1982.1080p"),
+    (item(M, "S.W.A.T.", 2003), "SWAT.2003.1080p"),
+    (item(M, "[REC]", 2007), "[REC].2007.1080p"),
+    (item(M, "1917", 2019), "1917.2019.1080p.BluRay"),
+    (item(M, "2012", 2009), "2012.2009.1080p.BluRay"),
+    (item(M, "Blade Runner 2049", 2017), "Blade.Runner.2049.2017.2160p"),
+    (item(M, "Blade Runner 2049", 2017), "Blade.Runner.2049.1080p"),
+    (item(M, "Wonder Woman 1984", 2020), "Wonder.Woman.1984.2020.1080p"),
+    (item(M, "Dune: Part Two", 2024), "Dune.Part.2.2024.1080p"),
+    (item(M, "Dune: Part Two", 2024), "Dune Part II (2024) 1080p"),
+    (item(M, "Rocky II", 1979), "Rocky.2.1979.1080p"),
+    (item(M, "Rocky II", 1979), "Rocky II 1979 1080p"),
+    (item(M, "Se7en", 1995), "Se7en.1995.1080p"),
+    (item(M, "Alien³", 1992), "Alien.3.1992.1080p"),
+    (item(M, "Charlotte's Web", 2006), "Charlottes.Web.2006.1080p.WEB-DL"),
+    (item(M, "Open Season 2", 2008), "Open.Season.2.2008.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.2024.1080p.BluRay.Extras.x264-KITE"),
+    (item(M, "Øen", 2020), "Oen.2020.DANISH.1080p"),
+    (item(M, "Die fünf Laternen", 2020), "Die.fuenf.Laternen.2020.GERMAN.1080p"),
+    # --- series
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S02.1080p.WEB-DL-KITE"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show (2024) Season 2 Complete 1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S01-S03.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S01-03.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show - Temporada 2 [1080p]"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show 2ª Temporada 1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S01S02.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show Seasons 1 to 3 1080p"),
+    (item(S, "Some Show", 2024, "S01-S03 S05"), "Some.Show.S01-S05.1080p"),
+    (item(S, "Some Show", 2024, "S02", episode="S02E05"), "Some.Show.S02E05.1080p"),
+    (item(S, "Some Show", 2024, "S02", episode="S02E05"), "Some.Show.S02E04E05.1080p"),
+    (item(S, "Some Show", 2024, "S02", episode="S02E05"), "Some.Show.S02.1080p"),
+    (item(S, "Some Show", 2024, "S02", episode="S02E05"), "Some Show 2x05 720p"),
+    (item(S, "Some Show", 2024, None), "Some.Show.S01.1080p"),
+    (item(S, "Some Show", 2024, None), "Some.Show.2024.Complete.1080p"),
+    (item(S, "Some Show", 2020, "S01"), "Some.Show.2020-2023.S01-S04.1080p"),
+    (item(S, "Some Show", 2005, "S02"), "Some.Show.US.2005.S02.720p"),
+    (item(S, "Una serie inventada", 2024, "S01", tmdb="An Invented Show"), "An.Invented.Show.S01.1080p"),
+    (item(S, "Some Show S02", 2024, "S02"), "Some.Show.S02.1080p"),
+    (item(S, "1883", 2021, "S01"), "1883.S01.1080p"),
+    # --- books and audiobooks
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - Jane Example (2020) [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "Jane Example - The Quiet Pier.epub"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "The.Quiet.Pier.Jane.Example.2020.EPUB-KITE"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier by Jane Example EPUB"),
+    (item(E, "The Quiet Pier - Jane Example"), "Example, Jane - The Quiet Pier (epub)"),
+    (item(E, "The Quiet Pier - Jane Example"), "Jane Example - Harbour Cycle 02 - The Quiet Pier (epub)"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - Jane Example - 2020 - The Harbour Cycle"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier (Harbour Cycle #2) - Jane Example.epub"),
+    (item(E, "The Quiet Pier"), "The Quiet Pier - Jane Example [EPUB]"),
+    (item(E, "The Quiet Pier"), "The Quiet Pier (2020) - Jane Example [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier (2020) - Jane Example [EPUB]"),
+    (item(E, "Crónica de un faro - José Ejemplo"), "Cronica de un faro - Jose Ejemplo.pdf"),
+    (item(A, "The Quiet Pier - Jane Example"), "The Quiet Pier - Jane Example (Unabridged) [M4B 64kbps]"),
+    (item(A, "The Quiet Pier"), "The.Quiet.Pier.M4B-TARN"),
+    # --- magazines and comics
+    (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly - Octubre 2026 [PDF]"),
+    (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop.Monthly.October.2026.PDF-KITE"),
+    (item(Z, "Workshop Monthly 2025-03", 2025), "Workshop Monthly - March 2025.pdf"),
+    (item(Z, "Workshop Monthly 2025-03", 2025), "Workshop.Monthly.2025.03.PDF"),
+    (item(Z, "Workshop Monthly Nº 256"), "Workshop Monthly #256 PDF"),
+    (item(Z, "Trail Weekly 14 March 2025", 2025), "Trail.Weekly.2025.03.14.PDF"),
+    (item(C, "Lanternjaw #4"), "Lanternjaw 004 (2024) (Digital).cbz"),
+    (item(C, "Lanternjaw #4"), "Lanternjaw.4.CBR-VALE"),
+    (item(C, "Lanternjaw #4 - Jane Example"), "Lanternjaw #4 - Jane Example [CBZ]"),
+    (item(C, "Lanternjaw Vol. 2"), "Lanternjaw v02 (2024).cbz"),
+    # --- music, and a type that could not be read
+    (item(U, "The Paper Boats - Low Tide Sessions"), "The Paper Boats - Low Tide Sessions (2020) [FLAC]"),
+    (item(U, "The Paper Boats - Low Tide Sessions"), "The_Paper_Boats-Low_Tide_Sessions-CD-FLAC-2020-KITE"),
+    (item(X, "Some Thing", 2024), "Some.Thing.2024.1080p"),
+]
+
+OTHER = [
+    # --- films: another title, a longer one, a sequel, a remake
+    (item(M, "Some Film", 2024), "Some.Other.Film.2019.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.2.2024.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.II.2024.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.The.Return.2024.1080p"),
+    (item(M, "Some Film", 2024), "Awesome.Some.Film.2024.1080p"),
+    (item(M, "Some Film", 2024), "The.Making.of.Some.Film.2024.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.2019.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.2024.Part.2.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.S01.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.2024.S01E02.1080p"),
+    (item(M, "Some Film", 2024), "Some.Films.2024.1080p"),
+    (item(M, "Alien", 1979), "Aliens.1986.1080p"),
+    (item(M, "Alien", 1979), "Alien.Romulus.2024.1080p"),
+    (item(M, "Alien", 1979), "Alien.3.1992.1080p"),
+    (item(M, "Blade Runner", 1982), "Blade.Runner.2049.2017.1080p"),
+    (item(M, "Blade Runner"), "Blade.Runner.2049.1080p"),
+    (item(M, "Wonder Woman", 2017), "Wonder.Woman.1984.2020.1080p"),
+    (item(M, "Wonder Woman 1984", 2020), "Wonder.Woman.2017.1080p"),
+    (item(M, "Dune", 2021), "Dune.1984.1080p"),
+    (item(M, "Dune", 2021), "Dune.Part.Two.2024.1080p"),
+    (item(M, "Dune: Part Two", 2024), "Dune.Part.One.2021.1080p"),
+    (item(M, "Rocky II", 1979), "Rocky.III.1982.1080p"),
+    (item(M, "Unfriended", 2014), "Unfriended.Dark.Web.2018.1080p"),
+    (item(M, "Midnight", 2021), "Midnight.Special.2016.1080p"),
+    (item(M, "Nowhere", 1997), "Now.Here.2010.1080p"),
+    (item(M, "Lumo", 2019, original="架空の灯台"), "架空の灯台2.2019.1080p"),
+    (item(M, "The Good", 2006), "The.Good.German.Shepherd.2006.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.Trilogy.1080p"),
+    # --- the title, but not the film or the book itself
+    (item(M, "Some Film", 2024), "Some.Film.2024.Trailer.1080p"),
+    (item(M, "Some Film", 2024), "Some.Film.OST.2024.FLAC"),
+    (item(M, "Some Film", 2024), "Some Film (2024) [EPUB]"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S02.Extras.1080p"),
+    (item(E, "The Quiet Pier"), "The.Quiet.Pier.2020.1080p.WEB-DL"),
+    # --- series: another season, an episode, a part, a remake
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S01.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S02E05.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S02E01-E04.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show 2x05 720p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S02.Part.1.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.1080p.WEB-DL"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.Complete.Series.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.Origins.S02.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.S03-S05.1080p"),
+    (item(S, "Some Show", 2024, "S01-S03 S05"), "Some.Show.S01.1080p"),
+    (item(S, "Some Show", 2024, "S02", episode="S02E05"), "Some.Show.S02E06.1080p"),
+    (item(S, "Some Show", 2024, None), "Some.Show.S01E01.1080p"),
+    (item(S, "Some Show", 2005, "S02"), "Some.Show.UK.S02.720p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.2001.S02.720p"),
+    # --- books and audiobooks: another author, a sequel, a companion
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - Otto Sample [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "Jane Example - The Loud Pier [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier at Night - Jane Example [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "Jane Example - The Quiet Pier - The Loud Pier.epub"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier: Study Guide - Jane Example.epub"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier 2 - Jane Example.epub"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - The Return - Jane Example.epub"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier (2020) - Otto Sample [EPUB]"),
+    (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier [EPUB] - Otto Sample"),
+    (item(E, "The Quiet Pier"), "The Quiet Pier (2020) - The Return [EPUB]"),
+    (item(E, "Dune - Frank Herbert"), "Dune Messiah - Frank Herbert [EPUB]"),
+    (item(E, "Dune - Frank Herbert"), "Frank.Herbert.Dune.Messiah.EPUB"),
+    (item(E, "The Quiet Pier"), "The Quiet Pier - The Return [EPUB]"),
+    (item(E, "Harbour Cycle"), "Harbour Cycle (Book 2) - Jane Example.epub"),
+    (item(A, "The Quiet Pier - Jane Example"), "The Loud Pier - Jane Example [M4B]"),
+    # --- magazines and comics: another issue
+    (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly - Octubre 2025 [PDF]"),
+    (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly - November 2026 [PDF]"),
+    (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly Extra - October 2026 [PDF]"),
+    (item(Z, "Workshop Monthly Nº 256"), "Workshop Monthly #257 PDF"),
+    (item(Z, "Workshop Monthly 2025-03", 2025), "Workshop.Monthly.2025.04.PDF"),
+    (item(Z, "Trail Weekly 14 March 2025", 2025), "Trail.Weekly.2025.03.21.PDF"),
+    (item(Z, "Workshop Monthly", 2025), "Workshop.Monthly.2025.04.PDF"),
+    (item(C, "Lanternjaw #4"), "Lanternjaw 005 (2024) (Digital).cbz"),
+    (item(C, "Lanternjaw #4 - Jane Example", 2024), "Lanternjaw #4 - Jane Example (2010) [CBZ]"),
+    (item(C, "Lanternjaw #4"), "Lanternjaw 001-012 (2024).cbz"),
+    (item(C, "Lanternjaw #4"), "Lanternjaw.CBR-VALE"),
+    (item(C, "Lanternjaw #4 - Jane Example"), "Lanternjaw #4 - Otto Sample [CBZ]"),
+    # --- music, and a type that could not be read
+    (item(U, "The Paper Boats - Low Tide Sessions"), "The Paper Boats - High Tide Sessions [FLAC]"),
+    (item(U, "The Paper Boats - Low Tide Sessions"), "Otto Sample - Low Tide Sessions [FLAC]"),
+    (item(X, "Some Thing", 2024), "Some.Other.Thing.2024.1080p"),
+]
+
+
+class FitsTable(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.object(settings, "_config", Config.model_validate({}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_release_of_the_title_fits(self) -> None:
+        for wanted, name in FITS:
+            with self.subTest(wanted=wanted.title, season=wanted.episode or wanted.season, name=name):
+                self.assertEqual(fits(name, wanted), (True, ""))
+
+    def test_a_release_of_anything_else_does_not_and_says_why(self) -> None:
+        for wanted, name in OTHER:
+            with self.subTest(wanted=wanted.title, season=wanted.episode or wanted.season, name=name):
+                ok, why = fits(name, wanted)
+                self.assertFalse(ok)
+                self.assertTrue(why)
+
+    def test_the_reason_says_what_was_found(self) -> None:
+        for wanted, name, why in (
+            (item(M, "Some Film", 2024), "Some.Film.2019.1080p", "it is from 2019, not 2024"),
+            (item(M, "Some Film", 2024), "Some.Film.S01.1080p", "it is a series"),
+            (item(M, "Some Film", 2024), "Other.2024.1080p", "it is another title"),
+            (item(S, "Some Show", None, "S02"), "Some.Show.S01.1080p", "it is S01, without S02"),
+            (item(S, "Some Show", None, "S02"), "Some.Show.1080p", "it does not name S02"),
+            (item(S, "Some Show", None, "S02"), "Some.Show.S02E05.1080p", "it is one episode (S02E05), not the season"),
+            (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - Otto Sample", "it is by Otto Sample, not Jane Example"),
+            (item(C, "Lanternjaw #4"), "Lanternjaw #5 [CBZ]", "it is another issue"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(fits(name, wanted), (False, why))
+
+    def test_a_name_with_nothing_to_read_is_said_as_such(self) -> None:
+        for name in (None, "", " .-. ", "???", "Some.Film.2024." + "x" * 300):
+            with self.subTest(name=name):
+                self.assertEqual(fits(name, item(M, "Some Film")), (False, UNREADABLE))
+
+    def test_every_release_the_demo_generates_fits_its_item(self) -> None:
+        pairs = [
+            (wanted, release["title"])
+            for wanted in demo.build(datetime(2026, 10, 1, tzinfo=timezone.utc)).items
+            for search in wanted.torrent_searches for release in search.prowlarr_results
+        ]
+        self.assertGreater(len(pairs), 40)
+        for wanted, name in pairs:
+            with self.subTest(wanted=wanted.title, name=name):
+                self.assertEqual(fits(name, wanted), (True, ""))
+
+    def test_a_name_fits_the_item_that_was_read_from_it(self) -> None:
+        """A post that is only a link is named by the torrent it links to."""
+        for _wanted, name in FITS:
+            title, year, season = ingest.split_release_name(name)
+            if _wanted.media_type not in (M, S) or year is None or "AKA" in name or "(The" in name:
+                continue
+            if name.startswith(("www.", "1917", "2012", "Wonder", "Blade", "1883")):
+                continue  # Two years, or a site: `split_release_name` reads another title there.
+            episode = "S02E05" if "E05" in name else None
+            read = item(S if season else _wanted.media_type, title, year, season, episode=episode)
+            with self.subTest(name=name, read=(title, year, season)):
+                self.assertEqual(fits(name, read), (True, ""))
+        parsed = parse_message("Some.Show.S02.1080p.WEB-DL.x264-KITE", ())
+        self.assertEqual(fits("Some.Show.S02.1080p.WEB-DL.x264-KITE", item(S, parsed.title, parsed.year, parsed.season)), (True, ""))
+
+    def test_the_longest_name_is_read_in_no_time(self) -> None:
+        """Whoever made the torrent chose its name."""
+        size = 240
+        for piece in ("a", "a ", "s01", "s01e01", "(", "[a] ", "a - ", "2019 ", "i.", "aka ", "spanish ", "1-", "e1 ", "#1 "):
+            name = (piece * size)[:size]
+            for kind in (M, S, E, C, Z):
+                with self.subTest(piece=piece, kind=kind):
+                    start = time.perf_counter()
+                    fits(name, item(kind, "a a - a", 2019, "S01"))
+                    fits(f"Some Film {name}", item(kind, "Some Film", 2019, "S01"))
+                    self.assertLess(time.perf_counter() - start, 1)
+
+
+class TooSmallTests(unittest.TestCase):
+    def test_the_floor_of_each_type(self) -> None:
+        mib = 1024 * 1024
+        for kind, floor in ((M, 50), (S, 15), (A, 5)):
+            with self.subTest(kind=kind):
+                self.assertTrue(too_small(floor * mib - 1, kind))
+                self.assertFalse(too_small(floor * mib, kind))
+                self.assertFalse(too_small(0, kind), "an unknown size is not a small one")
+        for kind in (E, Z, C, U, X):
+            self.assertFalse(too_small(1, kind))
+
+
+if __name__ == "__main__":
+    unittest.main()

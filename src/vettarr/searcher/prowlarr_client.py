@@ -11,6 +11,7 @@ import httpx
 from vettarr.config import settings
 from vettarr.config.schema import Provider
 from vettarr.models import MediaType
+from vettarr.searcher.fits import too_small
 from vettarr.searcher.providers import on_provider
 
 log = logging.getLogger(__name__)
@@ -188,8 +189,10 @@ class ProwlarrClient:
             )
 
         results = [r for r in results if r.seeders > 0]
-        # Sort: non-remux first (by size), then remux (by size)
+        # Sort: non-remux first (by size), then remux (by size), then what is
+        # too small to be real
         results.sort(key=lambda r: (
+            too_small(r.size, media_type),
             1 if _REMUX_RE.search(r.title) else 0,
             r.size if r.size > 0 else float("inf"),
         ))
@@ -204,6 +207,7 @@ class ProwlarrClient:
         parts = [clean_title(title)]
         if year:
             parts.append(str(year))
-        if season:
+        # No release is named "S01-S03 S05": several seasons are looked for by the title.
+        if season and len(re.findall(r"S\d", season, re.IGNORECASE)) == 1:
             parts.append(season)
         return " ".join(parts)

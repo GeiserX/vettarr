@@ -1,0 +1,388 @@
+"""What is downloaded is the title that was checked.
+
+An item a person approves goes through the real approval, worker, search and
+download-row code against an in-memory store; only Prowlarr, the tracker, the
+download client and the reviewers' push are fakes.
+"""
+
+import asyncio
+import pathlib
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from test_actions import Store, make_item
+
+from vettarr import actions, delivery, events, ingest, pipeline, review, search_jobs
+from vettarr.checker import gather
+from vettarr.checker.imdb_client import ParentsGuide
+from vettarr.checker.tmdb_client import TMDBResult
+from vettarr.config import settings
+from vettarr.config.schema import Config
+from vettarr.models import ContentCheck, Download, ItemStatus, MediaType, TorrentSearch
+from vettarr.searcher import search_service
+from vettarr.searcher.prowlarr_client import ProwlarrClient, SearchResult, TorrentResult
+from vettarr.searcher.qbittorrent_client import AddOutcome
+
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+LINK = "https://tracker-a.example/details.php?id=1"
+MAGNET = "magnet:?xt=urn:btih:" + "ab" * 20
+CONFIG = Config.model_validate({
+    "telegram": {"bot_token": "123456:fake", "reviewers": [1]},
+    "sources": [{"key": "inbox", "kind": "bot", "chat": -100, "direct_adds": "anyone", "notify_on_review": True}],
+    "integrations": {
+        "qbittorrent": {"url": "http://qbittorrent:8080"},
+        "prowlarr": {"url": "http://prowlarr", "api_key": "k"},
+    },
+    "providers": [{
+        "key": "tracker-a", "base_url": "https://tracker-a.example",
+        "links": [{
+            "pattern": r"details\.php\?id=(?P<id>\d+)",
+            "download_url": "{base}/download.php?id={id}",
+            "examples": [{"url": LINK, "id": "1"}],
+        }],
+    }],
+    "deliver": {"movie": "qbittorrent", "series": "qbittorrent"},
+})
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def torrent(name: str) -> bytes:
+    raw = name.encode()
+    return b"d4:infod6:lengthi1e4:name%d:%b12:piece lengthi1e6:pieces0:ee" % (len(raw), raw)
+
+
+def hit(title: str, size: int = 4 * GIB, n: int = 1) -> TorrentResult:
+    return TorrentResult(
+        guid=f"g-{title}", title=title, size=size, seeders=5, indexer="x", magnet_url=f"{MAGNET}{n}",
+        download_url=f"http://indexer.invalid/{title}",
+    )
+
+
+class WorkerCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = Store()
+        self.search = mock.AsyncMock(return_value=SearchResult())
+        self.linked = None
+        self.qbt = SimpleNamespace(
+            add_torrent=mock.AsyncMock(return_value=AddOutcome("h", True)),
+            add_torrent_file=mock.AsyncMock(return_value=AddOutcome("h", True)),
+        )
+        self.pushed = mock.AsyncMock()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        async def fetch(links):
+            [provider] = CONFIG.providers
+            return search_service.LinkedFetch(self.linked, LINK, provider, "1") if self.linked and links else None
+
+        for patcher in (
+            *(mock.patch.object(module, "async_session", self.store.session)
+              for module in (delivery, search_jobs, review, actions, ingest, search_service)),
+            mock.patch.object(settings, "_config", CONFIG),
+            mock.patch.object(search_service, "fetch_linked_torrent", fetch),
+            mock.patch.object(search_service, "_trackers_initialized", True),
+            mock.patch.object(search_service, "thank_after_download", mock.AsyncMock()),
+            mock.patch.object(search_service, "qbittorrent", self.qbt),
+            mock.patch.object(search_service, "prowlarr", SimpleNamespace(
+                build_query=ProwlarrClient.build_query, search=self.search,
+            )),
+            mock.patch.object(ingest, "_review_pusher", self.pushed),
+            mock.patch.object(ingest, "TORRENTS_DIR", pathlib.Path(tmp.name)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.drain()
+        self.addCleanup(self.drain)
+
+    def drain(self) -> list[tuple[str, dict]]:
+        out = []
+        while events.pending():
+            _at, kind, _item, payload = events._pending.get_nowait()
+            out.append((kind, payload))
+        return out
+
+    def film(self, **fields):
+        values = dict(
+            media_type=MediaType.MOVIE, title="Some Film", year=2024, season=None,
+            raw_text="Some Film (2024) 1080p", source_key="inbox", telegram_chat_id=-100, external_links=[],
+        )
+        return make_item(self.store, 1, **{**values, **fields})
+
+    def show(self, **fields):
+        return self.film(**{
+            "media_type": MediaType.SERIES, "title": "Some Show", "season": "S02",
+            "raw_text": "Some Show (2024) S02 1080p", **fields,
+        })
+
+    def approve(self, item) -> None:
+        self.assertTrue(run(actions.approve(item.id)).ok)
+        [ref] = run(search_jobs._claim_approved_items(1))
+        run(search_jobs._process_item(ref, None))
+
+    def held_reasons(self, item) -> list[str]:
+        return [r["text"] for r in item.reasons or [] if r["kind"] == delivery.REASON_KIND]
+
+    def assert_held(self, item, *said: str) -> None:
+        """Nothing was added, and the item, an event and the reviewers all say why."""
+        self.qbt.add_torrent.assert_not_awaited()
+        self.qbt.add_torrent_file.assert_not_awaited()
+        self.assertEqual(self.store.all(Download), [])
+        self.assertEqual((item.status, item.error_message), (ItemStatus.PENDING_REVIEW, None))
+        [reason] = self.held_reasons(item)
+        for text in said:
+            self.assertIn(text, reason)
+        self.assertEqual([p["reasons"] for kind, p in self.drain() if kind == events.NEEDS_YOU], [[reason]])
+        self.pushed.assert_awaited_once()
+
+    def added(self) -> str:
+        """The title of the one release that was added."""
+        self.qbt.add_torrent.assert_awaited_once()
+        return self.qbt.add_torrent.await_args.kwargs["expected_title"]
+
+
+class LinkedTorrentTests(WorkerCase):
+    def test_the_linked_torrent_of_the_title_is_added(self) -> None:
+        self.linked = torrent("Some.Film.2024.1080p.WEB-DL-KITE")
+        item = self.film(external_links=[LINK])
+        self.approve(item)
+        self.qbt.add_torrent_file.assert_awaited_once()
+        self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+        self.pushed.assert_not_awaited()
+
+    def test_a_linked_torrent_of_another_title_is_held(self) -> None:
+        self.linked = torrent("Some.Other.Film.2019.1080p.WEB-DL")
+        item = self.film(external_links=[LINK])
+        self.approve(item)
+        self.assert_held(item, "Some.Other.Film.2019.1080p.WEB-DL", "it is another title")
+        self.search.assert_not_awaited()
+
+    def test_approving_with_the_reason_in_sight_adds_it(self) -> None:
+        """A person saw the name and said yes: no second question."""
+        for body in (torrent("Some.Other.Film.2019.1080p"), b"d4:infod6:lengthi1eee"):
+            with self.subTest(body=body):
+                self.store.rows[Download].clear()
+                self.qbt.add_torrent_file.reset_mock()
+                self.linked = body
+                item = self.film(external_links=[LINK])
+                self.approve(item)
+                self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
+                self.approve(item)
+                self.qbt.add_torrent_file.assert_awaited_once()
+                self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+
+    def test_a_link_that_changed_since_is_asked_about_again(self) -> None:
+        self.linked = torrent("Some.Other.Film.2019.1080p")
+        item = self.film(external_links=[LINK])
+        self.approve(item)
+        self.linked = torrent("A.Third.Film.2001.1080p")
+        self.approve(item)
+        self.qbt.add_torrent_file.assert_not_awaited()
+        self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
+        [reason] = self.held_reasons(item)
+        self.assertIn("A.Third.Film", reason)
+
+    def test_a_torrent_with_no_name_to_read_is_held(self) -> None:
+        self.linked = b"d4:infod6:lengthi1eee"
+        item = self.film(external_links=[LINK])
+        self.approve(item)
+        self.assert_held(item, "its name could not be read")
+
+    def test_a_person_who_was_told_it_was_not_read_is_not_asked_again(self) -> None:
+        from vettarr.checker.policy import unread_reason
+
+        self.linked = b"d4:infod6:lengthi1eee"
+        item = self.film(external_links=[LINK], reasons=[unread_reason("it is over 20 MB").to_json()])
+        self.approve(item)
+        self.qbt.add_torrent_file.assert_awaited_once()
+
+    def test_an_episode_is_added_when_the_post_is_that_episode(self) -> None:
+        self.linked = torrent("Some.Show.S02E05.1080p")
+        item = self.show(raw_text="Some Show S02E05 1080p", external_links=[LINK])
+        self.approve(item)
+        self.qbt.add_torrent_file.assert_awaited_once()
+
+    def test_an_episode_is_not_the_season_a_post_named(self) -> None:
+        self.linked = torrent("Some.Show.S02E05.1080p")
+        item = self.show(external_links=[LINK])
+        self.approve(item)
+        self.assert_held(item, "it is one episode (S02E05), not the season")
+
+    def test_the_sender_s_own_torrent_is_not_compared(self) -> None:
+        item = self.film(raw_text=f"Some Film (2024) {MAGNET}&dn=Whatever.2001", sender_id=1)
+        self.approve(item)
+        self.qbt.add_torrent.assert_awaited_once()
+        self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+
+    def test_a_release_a_person_picks_is_not_compared(self) -> None:
+        self.search.return_value = SearchResult(results=[hit("Some.Other.Film.2019.1080p")])
+        item = self.film()
+        self.approve(item)
+        [stored] = self.store.all(TorrentSearch)
+        self.assertTrue(run(actions.grab(item.id, stored.id, 0)).ok)
+        self.assertEqual(self.added(), "Some.Other.Film.2019.1080p")
+
+
+class SearchChoiceTests(WorkerCase):
+    def test_the_first_release_that_fits_is_taken(self) -> None:
+        self.search.return_value = SearchResult(results=[
+            hit("Some.Film.2.2024.1080p"), hit("Some.Film.1999.1080p"),
+            hit("Some.Film.2024.1080p-A"), hit("Some.Film.2024.1080p-B"),
+        ])
+        item = self.film()
+        self.approve(item)
+        self.assertEqual(self.added(), "Some.Film.2024.1080p-A")
+        self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+        [stored] = self.store.all(TorrentSearch)
+        self.assertEqual(len(stored.prowlarr_results), 4)
+        # "Grab the best" picks the first stored one: the same release the row calls best.
+        self.assertEqual(stored.best_match_title, "Some.Film.2024.1080p-A")
+        self.assertEqual(stored.prowlarr_results[0]["title"], "Some.Film.2024.1080p-A")
+
+    def test_a_season_is_not_filled_with_an_episode(self) -> None:
+        self.search.return_value = SearchResult(results=[hit("Some.Show.S02E01.1080p"), hit("Some.Show.S02.1080p")])
+        self.approve(self.show())
+        self.assertEqual(self.added(), "Some.Show.S02.1080p")
+
+    def test_a_fake_is_never_taken_unattended(self) -> None:
+        self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p", 2 * MIB)])
+        item = self.film()
+        self.approve(item)
+        self.assert_held(item, "Some.Film.2024.1080p", "only 2 MB")
+
+    def test_nothing_that_fits_goes_to_a_person_with_every_release(self) -> None:
+        names = [f"Some.Other.Film.{n}.2019.1080p" for n in range(1, 13)]
+        self.search.return_value = SearchResult(results=[hit(n) for n in names])
+        item = self.film()
+        self.approve(item)
+        self.assert_held(item, "12 releases", names[0], "it is another title")
+        [stored] = self.store.all(TorrentSearch)
+        self.assertEqual([r["title"] for r in stored.prowlarr_results], names)
+
+    def test_approving_again_searches_again_and_says_only_the_last_answer(self) -> None:
+        item = self.film(reasons=[{"kind": "rule", "rule": "r", "text": "a rule"}])
+        for name in ("Some.Other.Film.2019", "Some.Third.Film.2019"):
+            self.search.return_value = SearchResult(results=[hit(name)])
+            self.approve(item)
+            [reason] = self.held_reasons(item)
+            self.assertIn(name, reason)
+        self.assertEqual(item.reasons[0]["text"], "a rule")
+        self.qbt.add_torrent.assert_not_awaited()
+
+    def test_an_empty_search_is_still_no_match(self) -> None:
+        item = self.film()
+        self.approve(item)
+        self.assertEqual(item.status, ItemStatus.NO_MATCH)
+        self.pushed.assert_not_awaited()
+
+    def test_a_rejection_during_the_search_stands(self) -> None:
+        item = self.film()
+
+        async def rejected_meanwhile(*_args):
+            item.status = ItemStatus.REJECTED
+            return SearchResult(results=[hit("Some.Other.Film.2019")])
+
+        self.search.side_effect = rejected_meanwhile
+        self.approve(item)
+        self.assertEqual(item.status, ItemStatus.REJECTED)
+        self.assertNotIn(events.NEEDS_YOU, [kind for kind, _ in self.drain()])
+        self.pushed.assert_not_awaited()
+
+    def test_the_policy_reads_the_seeders_of_the_release_that_would_download(self) -> None:
+        wrong, right = hit("Some.Other.Film.2019"), hit("Some.Film.2024.1080p")
+        wrong.seeders, right.seeders = 900, 1
+        self.search.return_value = SearchResult(results=[wrong, right])
+        found = run(gather._search_signals(self.store.session(), self.film(), None, {"seeders"}, CONFIG))
+        self.assertEqual(found, {"seeders": 1})
+
+
+class ProwlarrTests(unittest.TestCase):
+    def found(self, media_type, *releases) -> list[str]:
+        client = ProwlarrClient()
+        data = [{"title": t, "size": s, "seeders": 5} for t, s in releases]
+        response = SimpleNamespace(json=lambda: data, raise_for_status=lambda: None)
+        with mock.patch.object(client._client, "get", mock.AsyncMock(return_value=response)), \
+                mock.patch.object(settings, "_config", CONFIG):
+            return [r.title for r in run(client.search("q", media_type)).results]
+
+    def test_an_implausibly_small_release_comes_last(self) -> None:
+        releases = (("fake", 2 * MIB), ("remux REMUX", 30 * GIB), ("large", 8 * GIB), ("small", 2 * GIB))
+        self.assertEqual(self.found(MediaType.MOVIE, *releases), ["small", "large", "remux REMUX", "fake"])
+        # A book is small.
+        self.assertEqual(self.found(MediaType.EBOOK, *releases)[0], "fake")
+
+    def test_several_seasons_stay_out_of_the_query(self) -> None:
+        for season, query in (
+            ("S02", "Some Show 2024 S02"), ("S02E05", "Some Show 2024 S02E05"), (None, "Some Show 2024"),
+            ("S01-S03 S05", "Some Show 2024"), ("S01-S03", "Some Show 2024"), ("S01 S03", "Some Show 2024"),
+        ):
+            with self.subTest(season=season):
+                self.assertEqual(ProwlarrClient.build_query("Some Show", 2024, season), query)
+
+
+class DoubtedMatchTests(WorkerCase):
+    def doubted(self, ok: bool | None = False, **fields):
+        item = self.film(signals={} if ok is None else {"_identity": {"ok": ok, "text": "t"}}, **fields)
+        self.store.put(ContentCheck(
+            id=1, media_item_id=1, tmdb_id=603, imdb_id="tt0133093",
+            tmdb_title="The Wrong Film", tmdb_original_title="Le mauvais film",
+        ))
+        return item
+
+    def searched_with(self, act) -> tuple:
+        search_for = mock.AsyncMock(return_value=SearchResult())
+        with mock.patch.object(search_service, "search_for", search_for):
+            act()
+        asked = search_for.await_args.args[0]
+        return asked.tmdb_title, asked.tmdb_original_title, asked.tmdb_id, asked.imdb_id
+
+    def test_a_doubted_match_is_not_searched_for(self) -> None:
+        trusted = ("The Wrong Film", "Le mauvais film", 603, "tt0133093")
+        for ok, expected in ((False, (None,) * 4), (True, trusted), (None, trusted)):
+            for name, act in (
+                ("worker", lambda item: self.approve(item)),
+                ("a person's search", lambda item: run(actions.search(item.id))),
+            ):
+                with self.subTest(ok=ok, by=name):
+                    item = self.doubted(ok)
+                    self.assertEqual(self.searched_with(lambda i=item, a=act: a(i)), expected)
+
+    def test_approving_a_doubted_match_never_fetches_the_doubted_title(self) -> None:
+        self.search.side_effect = lambda query, _type: SearchResult(
+            results=[hit("The.Wrong.Film.2024.1080p")] if "Wrong" in query else [])
+        item = self.doubted()
+        self.approve(item)
+        self.assertEqual(item.status, ItemStatus.NO_MATCH)
+        self.qbt.add_torrent.assert_not_awaited()
+
+    def test_radarr_still_gets_the_id_a_person_approved(self) -> None:
+        self.doubted()
+        self.assertTrue(run(actions.approve(1)).ok)
+        [ref] = run(search_jobs._claim_approved_items(1))
+        self.assertEqual(ref.tmdb_id, 603)
+
+
+class OriginalTitleTests(WorkerCase):
+    def test_the_check_keeps_the_original_title_and_the_worker_reads_it(self) -> None:
+        item = self.film(title="El faro inventado")
+        found = TMDBResult(tmdb_id=1, title="The Invented Lighthouse", original_title="Der erfundene Turm", year=2024)
+        with mock.patch.object(pipeline.tmdb_client, "search", mock.AsyncMock(return_value=found)), \
+                mock.patch.object(pipeline, "fetch_parents_guide", mock.AsyncMock(return_value=ParentsGuide())):
+            async def check():
+                async with self.store.session() as session:
+                    await pipeline._run_content_check(session, item)
+            run(check())
+        [stored] = self.store.all(ContentCheck)
+        self.assertEqual(stored.tmdb_original_title, "Der erfundene Turm")
+        self.search.return_value = SearchResult(results=[hit("Der.erfundene.Turm.2024.1080p")])
+        self.approve(item)
+        self.assertEqual(self.added(), "Der.erfundene.Turm.2024.1080p")
+
+
+if __name__ == "__main__":
+    unittest.main()
