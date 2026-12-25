@@ -79,6 +79,7 @@ const fitting = (page) => page.evaluate(() => {
   const gap = parseFloat(style.rowGap);
   const nav = document.querySelector('.nav-links');
   const floor = getComputedStyle(nav).position === 'fixed' ? nav.getBoundingClientRect().top : window.innerHeight;
+  const top = rows.getBoundingClientRect().top + window.scrollY;
   const bottom = Math.max(...tiles.map((t) => t.getBoundingClientRect().bottom)) + window.scrollY;
   const line = Math.max(...tiles.map((t) => t.offsetHeight));
   const pager = document.querySelector('.pager');
@@ -90,7 +91,8 @@ const fitting = (page) => page.evaluate(() => {
     whole: shown % columns === 0 || !full,
     fits: bottom + 80 <= floor + 1,
     pagerInSight: !pager || pager.getBoundingClientRect().bottom + window.scrollY <= floor + 1,
-    noRoomForMore: !full || bottom + gap + line + 80 > floor,
+    // As if every line were as tall as the tallest: which posters come next is not known before they are read.
+    noRoomForMore: !full || top + (Math.ceil(shown / columns) + 1) * (line + gap) - gap + 80 > floor,
     cookie: /(^|; )per=\d+/.test(document.cookie),
     ok: (full || !pager) && shown % columns === 0 || !full,
   };
