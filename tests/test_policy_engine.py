@@ -1251,7 +1251,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
         self.assertEqual(out["size_gb"], 2.0)
 
     def test_seeders_from_a_fresh_search(self) -> None:
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=3, size=0)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.1080p", seeders=3, size=0)])
         with mock.patch("vettarr.searcher.search_service.find_releases",
                         mock.AsyncMock(return_value=found)):
             self.assertEqual(_costly({"seeders"})["seeders"], 3)
@@ -1362,7 +1362,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
                 return _Rows([("Other Thing Entirely",)], scalar=4)
 
         resp = mock.Mock(json=lambda: {"server_state": {"free_space_on_disk": 2 * 1024 ** 3}})
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=3, size=1024 ** 3)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.1080p", seeders=3, size=1024 ** 3)])
         jellyfin = mock.Mock(has_tmdb_id=mock.AsyncMock(return_value=False))
         fetched = LinkedFetch(TorrentFileTests().multi(), "u", provider=None, torrent_id="1")
         with (

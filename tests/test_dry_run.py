@@ -1034,7 +1034,7 @@ class DownloadClientFlowTests(EnvCase):
         self.prowlarr = SimpleNamespace(
             build_query=mock.Mock(side_effect=ProwlarrClient.build_query),
             search=mock.AsyncMock(return_value=SearchResult(results=[TorrentResult(
-                guid="g1", title="Some.Film.1999.1080p", size=1, seeders=5, indexer="x", magnet_url=MAGNET,
+                guid="g1", title="Some.Film.1999.1080p", size=4 * 1024 ** 3, seeders=5, indexer="x", magnet_url=MAGNET,
             )])),
         )
         self.bot_calls: list[str] = []

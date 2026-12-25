@@ -869,7 +869,7 @@ class ConditionalWriteAgainstPostgresTests(unittest.TestCase):
         return conn
 
     def _closing_update(self, cur, item_id: int, status: str) -> int:
-        """What `_write_checked_result` emits, in the words PostgreSQL takes."""
+        """What `_write_if_still` emits, in the words PostgreSQL takes."""
         cur.execute(
             "UPDATE media_items SET status = %s, auto_decision = %s "
             "WHERE id = %s AND status = 'CHECKING' RETURNING id",

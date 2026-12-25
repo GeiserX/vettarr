@@ -43,6 +43,8 @@ YEAR_TOLERANCE = 1
 # returned under that title.
 SAME_TITLE_AND_YEAR = "same title and year as the TMDB match"
 SAME_TITLE_NO_YEAR = "same title, post has no year, single exact match"
+# Nothing was matched: the record is the one the request's link names.
+NAMED_BY_ID = "the request names this title by its id"
 
 
 def title_similarity(a: str | None, b: str | None) -> float:

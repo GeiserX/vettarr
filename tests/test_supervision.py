@@ -441,7 +441,7 @@ class RejectedBotTokenTests(unittest.TestCase):
     """`main()` with a config whose bot token Telegram answers 401 to."""
 
     def setUp(self) -> None:
-        from vettarr import ingest, search_jobs
+        from vettarr import ingest, pipeline, search_jobs
         from vettarr.bot import handlers
         from vettarr.searcher import search_service
 
@@ -465,6 +465,7 @@ class RejectedBotTokenTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"CONFIG_PATH": str(path), "BOT_TOKEN_UNDER_TEST": FAKE_TOKEN}),
             mock.patch.object(app, "init_db", mock.AsyncMock()),
             mock.patch.object(app, "_last_flush", mock.AsyncMock()),
+            mock.patch.object(pipeline, "requeue_unfinished", mock.AsyncMock(return_value=0)),
             mock.patch.object(search_jobs, "run_search_jobs", download_jobs),
             mock.patch.object(search_service, "init_trackers", lambda: None),
             mock.patch("telegram.request.HTTPXRequest.do_request", self.do_request),

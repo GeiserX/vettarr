@@ -72,7 +72,7 @@ REVIEWABLE_STATUSES = frozenset({
 # and the operator should not have to wait for it to say no.
 #
 # Exactly two paths end a CHECKING window, and both close it with an UPDATE
-# conditional on the row still being CHECKING -- `_write_checked_result` for
+# conditional on the row still being CHECKING -- `_write_if_still` for
 # the first pass through the pipeline, `_write_recheck_result` for the hourly
 # re-check, which also matches on its own claim marker. When that UPDATE
 # matches nothing the worker drops what it found and leaves the item alone, so

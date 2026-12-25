@@ -290,7 +290,7 @@ class FakeProwlarr(fakes.FakeServer):
 
     def offer(self, info_hash: str, title: str = "Some.Film.1999.1080p") -> None:
         self.releases = [{
-            "guid": info_hash, "title": title, "size": 1_000, "seeders": 5, "indexer": "tracker-a",
+            "guid": info_hash, "title": title, "size": 4_000_000_000, "seeders": 5, "indexer": "tracker-a",
             "magnetUrl": f"magnet:?xt=urn:btih:{info_hash}&dn=Some.Film",
         }]
 
