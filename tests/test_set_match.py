@@ -785,6 +785,13 @@ class PolicyOrderTests(unittest.TestCase):
                     # A copy is still said, after it.
                     self.assertEqual([r.text for r in decided.reasons[2:]], list(signals.get("_duplicate", ()) and ["Already here: x"]))
 
+    def test_the_page_is_told_that_no_rule_was_checked(self) -> None:
+        item = SimpleNamespace(media_type=MediaType.MOVIE, created_at=None)
+        for mode in ("always", "never", "rules"):
+            with self.subTest(mode=mode):
+                explained = policy.explain(item, {**self.ANOTHER, **self.SET}, config("reject", mode=mode).policy)
+                self.assertEqual((explained.rules, explained.rules_not_reached), ((), True))
+
     def test_without_one_the_order_is_what_it_was(self) -> None:
         for mode, signals, outcome, kind in (
             ("always", {}, policy.APPROVE, policy.TYPE), ("never", {}, policy.REVIEW, policy.TYPE),

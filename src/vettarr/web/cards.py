@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,9 +29,13 @@ from sqlalchemy import Select, and_, func, or_, select
 
 from vettarr import actions, delivery, dryrun, events, ingest
 from vettarr.checker import gather, policy
+from vettarr.config.runtime import get_config
+from vettarr.config.schema import Policy
 from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
 from vettarr.searcher import search_service
+
+log = logging.getLogger(__name__)
 from vettarr.models import (
     DELETABLE_ON_REJECT,
     REJECTABLE_STATUSES,
@@ -302,6 +307,10 @@ class Card:
     #: False when nothing is set up to search with: no Prowlarr, and no
     #: provider with a search of its own.
     searchable: bool = True
+    #: The running policy, when available, so rule names and explanations can be shown.
+    policy: Policy | None = None
+    #: Precomputed ``policy_version(policy)`` to avoid rehashing per card.
+    policy_version: str | None = None
 
     @property
     def id(self) -> int:
@@ -454,15 +463,34 @@ class Card:
     def verdict(self) -> tuple[str, str] | None:
         return _VERDICT.get(self.outcome or "")
 
-    @property
-    def reasons(self) -> list[ReasonLine]:
-        """The decision's reasons in words. Shadow mode's line goes last: it says
-        what the settings did, and the rest says what the policy found."""
+    def _policy_version(self) -> str | None:
+        if self.policy is None:
+            return None
+        if self.policy_version is None:
+            self.policy_version = policy.policy_version(self.policy)
+        return self.policy_version
+
+    def _rule_names(self) -> dict[str, str]:
+        """Rule id -> rule name, only when the running policy is the one that decided."""
+        if self.policy is None or self.item.policy_version != self._policy_version():
+            return {}
+        signals = self.item.signals if isinstance(self.item.signals, Mapping) else {}
+        scope = policy.applying_scope(self.policy, signals)
+        names = {r.id: r.name for r in self.policy.rules if r.name}
+        if scope is not None:
+            names.update({r.id: r.name for r in scope.rules if r.name})
+        return names
+
+    def _format_reasons(self, *, exclude_kinds: frozenset[str] = frozenset()) -> list[ReasonLine]:
+        """Stored reasons in words, optionally excluding kinds already shown elsewhere."""
+        rule_names = self._rule_names()
         lines = []
         for reason in policy.legacy_reasons(self.item.reasons, self.item.auto_reasons):
-            if not reason.text or (reason.kind == policy.UNREAD and self.failed):
+            if not reason.text or reason.kind in exclude_kinds or (reason.kind == policy.UNREAD and self.failed):
                 continue
-            text = words.reason(reason.text)
+            # Only a rule that actually hit uses its own name; a missing-data reason must not state the hit as fact.
+            rule_name = rule_names.get(reason.rule) if reason.rule and reason.kind in (policy.RULE, policy.NOTIFY) else None
+            text = words.reason(reason.text, rule_name=rule_name)
             note = reason.kind if reason.rule and reason.kind != policy.RULE else ""
             lines.append(ReasonLine(
                 tag=reason.rule or reason.kind,
@@ -472,6 +500,12 @@ class Card:
                 finding=reason.kind in _FINDINGS,
             ))
         return sorted(lines, key=lambda line: line.tag == policy.SHADOW)
+
+    @property
+    def reasons(self) -> list[ReasonLine]:
+        """The decision's reasons in words. Shadow mode's line goes last: it says
+        what the settings did, and the rest says what the policy found."""
+        return self._format_reasons()
 
     @property
     def row_reasons(self) -> list[ReasonLine]:
@@ -640,18 +674,28 @@ def guide_bars(item: MediaItem, check: ContentCheck | None) -> list[GuideBar]:
         signal = signals.get(signal_name)
         if isinstance(signal, Mapping):
             if "severity" in signal:
-                severity = signal.get("severity") or severity
-                votes = signal.get("votes", votes)
-                breakdown = signal.get("breakdown") or {}
+                raw_sev = signal.get("severity")
+                if isinstance(raw_sev, str) and raw_sev:
+                    severity = raw_sev
+                raw_votes = signal.get("votes")
+                if isinstance(raw_votes, int) and not isinstance(raw_votes, bool):
+                    votes = raw_votes
+                raw_breakdown = signal.get("breakdown")
+                breakdown = raw_breakdown if isinstance(raw_breakdown, Mapping) else {}
             elif signal.get("missing"):
                 note = str(signal["missing"])
             elif signal.get("unavailable"):
                 note = f"{signal['unavailable']} is switched off"
-        counts = [(name, int(breakdown.get(name) or 0)) for name in SEVERITIES]
+        counts = [
+            (name, v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0)
+            for name in SEVERITIES
+            for v in (breakdown.get(name),)
+        ]
         total = sum(count for _, count in counts)
         segments = tuple((name, count, round(100 * count / total, 1)) for name, count in counts) if total else ()
+        safe_votes = votes if isinstance(votes, int) and not isinstance(votes, bool) else None
         if severity or segments or note:
-            bars.append(GuideBar(label, severity, int(votes) if votes is not None else None, segments, note))
+            bars.append(GuideBar(label, severity if isinstance(severity, str) else None, safe_votes, segments, note))
     return bars
 
 
@@ -790,6 +834,11 @@ def post_link(item: MediaItem, source: Any | None) -> str | None:
     return None
 
 
+_NOT_AS_THEY_WERE = "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+_NON_DECISION_KINDS = frozenset({policy.SETTING, policy.SHADOW, delivery.REASON_KIND})
+_RULE_LIST_SKIP = frozenset({policy.RULE, policy.MISSING, policy.UNAVAILABLE, policy.NOTIFY, policy.CLEAR, policy.SCOPE})
+
+
 @dataclass
 class Detail:
     card: Card
@@ -800,6 +849,66 @@ class Detail:
     post_link: str | None = None
     #: Where the item went, or where approving sends it; None for the download client.
     delivery: str | None = None
+    policy: Policy | None = None
+
+    @functools.cached_property
+    def _verdict_state(self) -> tuple[policy.Explanation | None, str | None]:
+        """``(explanation, notice)`` for the item page.
+
+        Replays ``policy.evaluate`` on the stored snapshot and shows the rule
+        list only when its outcome and decision reasons match the stored ones
+        (leaving out setting, shadow and delivery reasons).
+        """
+        if self.policy is None or self.card.verdict is None:
+            return None, None
+        item = self.card.item
+        if not item.policy_version:
+            return None, "Decided before rule versions were recorded. Showing the stored reasons only."
+        ver = self.card._policy_version()
+        if item.policy_version != ver:
+            return None, "The rules have changed since this decision. Showing the stored reasons only."
+        signals = item.signals
+        if not isinstance(signals, Mapping):
+            return None, _NOT_AS_THEY_WERE
+        stored_min = signals.get(policy.META_MIN_VOTES)
+        # An older row has none, and a hit stores no word about the rules that
+        # lacked votes: no replay can vouch for what those said.
+        recorded = isinstance(stored_min, int) and not isinstance(stored_min, bool) and stored_min >= 0
+        min_votes = stored_min if recorded else 0
+        try:
+            replayed = policy.evaluate(
+                item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes,
+            )
+            stored_policy = tuple(
+                r for r in policy.legacy_reasons(item.reasons, item.auto_reasons)
+                if r.kind not in _NON_DECISION_KINDS
+            )
+            if replayed.outcome != self.card.outcome or replayed.reasons != stored_policy:
+                return None, _NOT_AS_THEY_WERE
+            explained = policy.explain(
+                item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes, version=ver,
+            )
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            log.warning("Could not explain item %s from stored signals: %s", item.id, exc, exc_info=True)
+            return None, _NOT_AS_THEY_WERE
+        if explained.rules_not_reached:
+            return explained, "No rule was checked, for this reason:"
+        if not recorded:
+            return None, _NOT_AS_THEY_WERE
+        return explained, None
+
+    @property
+    def explanation(self) -> policy.Explanation | None:
+        return self._verdict_state[0]
+
+    @property
+    def rules_notice(self) -> str | None:
+        return self._verdict_state[1]
+
+    @property
+    def other_reasons(self) -> list[ReasonLine]:
+        """Non-rule stored reasons (shadow mode, expiry, setting, delivery) shown beside the rule list."""
+        return self.card._format_reasons(exclude_kinds=_RULE_LIST_SKIP)
 
     @property
     def read(self) -> list[tuple[str, str]]:
@@ -876,15 +985,17 @@ def detail_of(
     to_client: bool = True,
     delivery: str | None = None,
     searchable: bool = True,
+    policy: Policy | None = None,
+    policy_version: str | None = None,
 ) -> Detail:
     """The whole item from its rows. ``searches`` newest first."""
     card = Card(
         item, check, search_summary(searches[0]) if searches else None, download, direct_add,
-        getattr(source, "on_reject", "none"), to_client, searchable,
+        getattr(source, "on_reject", "none"), to_client, searchable, policy, policy_version,
     )
     return Detail(
         card, list(searches), guide_bars(item, check), history(item, rows, download), post_link(item, source),
-        delivery,
+        delivery, policy,
     )
 
 
@@ -1046,8 +1157,13 @@ async def _cards(session, items: Sequence[MediaItem]) -> list[Card]:
         )).scalars()
     }
     searchable = search_service.has_search()
+    current_policy = get_config().policy
+    ver = policy.policy_version(current_policy)
     return [
-        Card(item, checks.get(item.id), searches.get(item.id), downloads.get(item.id), *_handed(item), searchable)
+        Card(
+            item, checks.get(item.id), searches.get(item.id), downloads.get(item.id),
+            *_handed(item), searchable, current_policy, ver,
+        )
         for item in items
     ]
 
@@ -1103,11 +1219,14 @@ async def load_detail(item_id: int) -> Detail | None:
             select(Event).where(Event.item_id == item_id).order_by(Event.at.asc(), Event.id.asc())
         )).scalars().all()
     direct_add, _on_reject, to_client = _handed(item)
+    cfg = get_config()
     return detail_of(
         item, check=check, searches=searches, download=download, rows=rows,
         source=ingest.source_for(item.source_key, item.telegram_chat_id),
         direct_add=direct_add, to_client=to_client, delivery=delivery.where(item, download),
         searchable=search_service.has_search(),
+        policy=cfg.policy,
+        policy_version=policy.policy_version(cfg.policy),
     )
 
 
