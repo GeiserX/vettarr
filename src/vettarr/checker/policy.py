@@ -64,10 +64,11 @@ whether the TMDB match is the title), ``_no_title``, ``_released_on``
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -75,7 +76,15 @@ from typing import Any
 from vettarr.checker import folding
 from vettarr.checker.content_rules import IDENTITY_UNCONFIRMED
 from vettarr.config.schema import Condition, Policy, Rule, Scope, TypePolicy
-from vettarr.config.signals import MEDIA_TYPES, RESOLUTIONS, SEVERITIES, SIGNALS, certification_rank
+from vettarr.config.signals import (
+    MEDIA_TYPES,
+    RESOLUTIONS,
+    SEVERITIES,
+    SIGNALS,
+    certification_rank,
+    integration_label,
+    signal_label,
+)
 
 APPROVE = "approve"
 REVIEW = "review"
@@ -103,6 +112,11 @@ SCOPE = "scope"
 LEGACY = "legacy"
 UNREAD = "unread"
 
+# Rule explanation outcomes (CLEAR and MISSING are defined above).
+HIT = "hit"
+SILENT = "silent"
+NOT_REACHED = "not_reached"
+
 # Reasons a review came from the settings, not from anything found about the
 # item. The backlog re-run re-decides exactly these.
 SETTINGS_KINDS = frozenset({SETTING, SHADOW, TYPE})
@@ -116,6 +130,8 @@ META_UNREAD = "_unread"
 META_RELEASED_ON = "_released_on"
 #: Country -> every distinct rating TMDB lists for it.
 META_CERTIFICATIONS = "_certifications"
+#: Effective minimum IMDb votes when the item was decided.
+META_MIN_VOTES = "_min_votes"
 
 AUTO_APPROVE_OFF = "auto-approval is switched off"
 # How the reason of a decision made under a scope starts; the scope's id follows.
@@ -238,21 +254,31 @@ def _words(value: Any, lists: Mapping[str, list[str]]) -> list[str]:
     return [str(v) for v in value]
 
 
+@functools.lru_cache(maxsize=512)
+def _loose_str(text: str) -> str:
+    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+|\\d+)", r" \1 ", folding.fold(text)).split())
+
+
 def _loose(text: Any) -> str:
     """``fold`` with every punctuation mark a space: "sea-monster" reads "sea monster".
 
     A run of Latin letters and digits is a word of its own, also right beside
     another script: "SF映画" reads "sf 映画".
     """
-    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+|\\d+)", r" \1 ", folding.fold(text)).split())
+    return _loose_str(str(text))
 
 
-def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
-    """Whole-word matcher for ``matches_any``; None when the list holds no word."""
+@functools.lru_cache(maxsize=256)
+def _matches_pattern_cached(words: tuple[str, ...]) -> re.Pattern[str] | None:
     ordered = sorted({_loose(w) for w in words if _loose(w)}, key=len, reverse=True)
     if not ordered:
         return None
     return re.compile(r"(?<!\S)(?:" + "|".join(re.escape(w) for w in ordered) + r")(?!\S)")
+
+
+def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
+    """Whole-word matcher for ``matches_any``; None when the list holds no word."""
+    return _matches_pattern_cached(tuple(words))
 
 
 def _share(breakdown: Mapping[str, Any] | None, threshold: str, above: bool) -> float | None:
@@ -677,6 +703,115 @@ def _as_utc(moment: datetime) -> datetime:
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
 
 
+@dataclass(frozen=True)
+class _RuleStep:
+    rule: Rule
+    hit: bool | None
+    text: str
+    short: Condition | None
+    #: True when the rule did not hit, yet had nothing to read (``_silence``).
+    silent: bool = False
+    #: True when an earlier ``approve`` rule already ended the walk.
+    not_reached: bool = False
+    #: True when this hit is one ``evaluate`` records in ``decision.hits``.
+    decided: bool = False
+
+
+def _walk_rules(
+    rules: Sequence[Rule],
+    signals: Mapping[str, Any],
+    lists: Mapping[str, list[str]],
+    min_votes_default: int,
+    *,
+    stop_on_approve: bool = False,
+    include_not_reached: bool = False,
+    check_silence: bool = False,
+) -> list[_RuleStep]:
+    """Walk ``rules`` once using ``_condition`` (the core of ``check_condition``).
+
+    Shared by ``evaluate``, ``check_title`` and ``explain`` so no second
+    evaluator can disagree with the first.
+    """
+    steps: list[_RuleStep] = []
+    blocked_or_gap = False
+    stopped = False
+    for rule in rules:
+        if stopped:
+            if not include_not_reached:
+                break
+            steps.append(_RuleStep(rule, False, "", None, not_reached=True))
+            continue
+        stops = rule.on_hit != APPROVE
+        hit, text, short = _condition(rule, signals, lists, min_votes_default, stops)
+        silent = False
+        if hit is False and check_silence:
+            if not rule.is_group:
+                silence = _silence(rule, _signal(rule.check, signals), lists)
+                if silence is not None:
+                    silent, text, short = True, silence, rule
+            else:
+                strict_hit, strict_text, strict_short = _condition(
+                    rule, signals, lists, min_votes_default, stops, silence_clears=False,
+                )
+                if strict_hit is None:
+                    silent, text, short = True, strict_text, strict_short
+        decided = False
+        if hit is None:
+            blocked_or_gap = True
+        elif hit:
+            if rule.on_hit in (REVIEW, REJECT):
+                blocked_or_gap = True
+                decided = True
+            elif rule.on_hit == APPROVE and not blocked_or_gap:
+                decided = True
+                if stop_on_approve:
+                    stopped = True
+        steps.append(_RuleStep(rule, hit, text, short, silent=silent, decided=decided))
+    return steps
+
+
+def _prepare(
+    item: Any, signals: Mapping[str, Any], policy: Policy
+) -> tuple[Scope | None, TypePolicy, list[Rule], bool, tuple[str, tuple[Reason, ...], bool] | None]:
+    """Shared pre-rule checks for ``evaluate`` and ``explain``.
+
+    Returns ``(scope, type_policy, rules, reads_title, early)``. When ``early``
+    is set, it holds ``(outcome, reasons, rules_not_reached)`` and no rule ran.
+    """
+    media_type = _media_type(item)
+    scope = applying_scope(policy, signals)
+    tp = type_policy(policy, media_type, scope)
+
+    duplicate = signals.get(META_DUPLICATE)
+    if duplicate:
+        return scope, tp, [], False, (REVIEW, (Reason(DUPLICATE, None, str(duplicate)),), True)
+    if tp.mode == "always":
+        return scope, tp, [], False, (APPROVE, (Reason(TYPE, None, f"{media_type} is always approved"),), False)
+    if tp.mode == "never":
+        return scope, tp, [], False, (REVIEW, (Reason(TYPE, None, f"{media_type} is always reviewed by hand"),), False)
+
+    rules = applicable_rules(policy, media_type, scope)
+    if not rules:
+        # Mode `rules` with nothing to check: approving would approve unseen.
+        return scope, tp, [], False, (REVIEW, (Reason(TYPE, None, no_rules_text(media_type)),), False)
+
+    if signals.get(META_NO_TITLE):
+        return scope, tp, rules, False, (REVIEW, (Reason(IDENTITY, None, NO_TITLE),), True)
+
+    reads_title = any(
+        SIGNALS[leaf.check].group in ("title", "parents_guide") or leaf.check in _TMDB_RECORD_SIGNALS
+        for rule in rules for leaf in rule.leaves()
+    )
+    identity = signals.get(META_IDENTITY)
+    if reads_title and isinstance(identity, Mapping) and not identity.get("ok"):
+        return scope, tp, rules, reads_title, (
+            REVIEW,
+            (Reason(IDENTITY, None, IDENTITY_UNCONFIRMED), Reason(IDENTITY, None, str(identity.get("text") or ""))),
+            True,
+        )
+    return scope, tp, rules, reads_title, None
+
+
 def evaluate(
     item: Any,
     signals: Mapping[str, Any],
@@ -687,44 +822,18 @@ def evaluate(
 ) -> Decision:
     """Decide one item from its signals. See the module docstring for the order."""
     version = policy_version(policy)
-    media_type = _media_type(item)
-    scope = applying_scope(policy, signals)
+    scope, tp, rules, reads_title, early = _prepare(item, signals, policy)
     # Last, so what leads a decision is what it leads with without scopes.
     under = (Reason(SCOPE, scope.id, f"{SCOPE_LEAD}{scope.id}"),) if scope is not None else ()
 
     def done(outcome: str, *reasons: Reason) -> Decision:
         return Decision(outcome, (*reasons, *under), version)
 
-    duplicate = signals.get(META_DUPLICATE)
-    if duplicate:
-        return done(REVIEW, Reason(DUPLICATE, None, str(duplicate)))
+    if early is not None:
+        outcome, reasons, _ = early
+        return done(outcome, *reasons)
 
-    tp = type_policy(policy, media_type, scope)
-    if tp.mode == "always":
-        return done(APPROVE, Reason(TYPE, None, f"{media_type} is always approved"))
-    if tp.mode == "never":
-        return done(REVIEW, Reason(TYPE, None, f"{media_type} is always reviewed by hand"))
-
-    rules = applicable_rules(policy, media_type, scope)
-    if not rules:
-        # Mode `rules` with nothing to check: approving would approve unseen.
-        return done(REVIEW, Reason(TYPE, None, no_rules_text(media_type)))
-
-    if signals.get(META_NO_TITLE):
-        return done(REVIEW, Reason(IDENTITY, None, NO_TITLE))
-
-    reads_title = any(
-        SIGNALS[leaf.check].group in ("title", "parents_guide") or leaf.check in _TMDB_RECORD_SIGNALS
-        for rule in rules for leaf in rule.leaves()
-    )
     identity = signals.get(META_IDENTITY)
-    if reads_title and isinstance(identity, Mapping) and not identity.get("ok"):
-        return done(
-            REVIEW,
-            Reason(IDENTITY, None, IDENTITY_UNCONFIRMED),
-            Reason(IDENTITY, None, str(identity.get("text") or "")),
-        )
-
     min_votes_default = policy.min_votes if policy.min_votes is not None else default_min_votes
     raw_signals = signals
     signals, votes_from, masked = _votes_that_count(signals, now)
@@ -737,8 +846,8 @@ def evaluate(
     held: list[str] = []
     notes: list[Reason] = []
     approved_by: Reason | None = None
-    for rule in rules:
-        hit, text, short = _condition(rule, signals, policy.lists, min_votes_default, rule.on_hit != "approve")
+    for step in _walk_rules(rules, signals, policy.lists, min_votes_default, stop_on_approve=True):
+        rule, hit, text, short = step.rule, step.hit, step.text, step.short
         if hit is None:
             value = signals.get(short.check) if short is not None else None
             off = isinstance(value, Mapping) and "unavailable" in value
@@ -754,9 +863,8 @@ def evaluate(
         if rule.on_hit == "notify":
             notes.append(Reason(NOTIFY, rule.id, text))
         elif rule.on_hit == "approve":
-            if not blocks and not gaps:
+            if step.decided:
                 approved_by = reason
-                break
         else:
             blocks.append((rule.on_hit, reason))
 
@@ -802,6 +910,422 @@ def evaluate(
         cleared.append(Reason(CLEAR, None, str(identity["text"])))
     cleared.append(Reason(CLEAR, None, f"no rule hit ({len(rules)} checked)"))
     return done(APPROVE, *cleared, *notes)
+
+
+# --- explaining every rule that applied --------------------------------------
+
+_ON_HIT_VERB = {
+    REJECT: "refuse",
+    REVIEW: "ask you",
+    APPROVE: "approve",
+    NOTIFY: "note",
+}
+_HIT_TONE = {
+    REJECT: "flag",
+    REVIEW: "warn",
+    APPROVE: "ok",
+    NOTIFY: "muted",
+}
+_LIST_LIMIT = 4
+
+
+@dataclass(frozen=True)
+class RuleExplanation:
+    """One line per applicable rule, worked out from the item's stored signals."""
+
+    rule_id: str
+    rule_name: str | None
+    on_hit: str
+    outcome: str
+    expects: str
+    found: str
+    verdict: str
+    tone: str
+    #: True when this hit is one ``evaluate`` records in ``decision.hits``.
+    decided: bool = False
+
+    @property
+    def title(self) -> str:
+        return self.rule_name or self.rule_id
+
+
+@dataclass(frozen=True)
+class Explanation:
+    """What every rule that applied to an item checked and found."""
+
+    scope: Scope | None
+    rules: tuple[RuleExplanation, ...] = field(default_factory=tuple)
+    policy_version: str = ""
+    #: True when the decision stopped before any rule ran (duplicate, no title, doubtful match).
+    rules_not_reached: bool = False
+
+
+def _short_list(values: Sequence[Any], limit: int = _LIST_LIMIT) -> str:
+    items = [str(v) for v in values]
+    if len(items) <= limit:
+        return ", ".join(items)
+    return f"{', '.join(items[:limit])} (+{len(items) - limit} more)"
+
+
+def _describe_list(value: Any, lists: Mapping[str, list[str]]) -> str:
+    if isinstance(value, str):
+        words = lists.get(value, [])
+        if not words:
+            return f'list "{value}" (empty)'
+        return f'list "{value}" ({_short_list(words)})'
+    return _short_list(value)
+
+
+def _describe_leaf(cond: Condition, lists: Mapping[str, list[str]], *, include_label: bool = True) -> str:
+    sig = SIGNALS[cond.check]
+    label = signal_label(cond.check)
+    op, val = cond.operator, cond.value
+    if sig.voted:
+        if op == "at_least":
+            threshold = val if val == "severe" else f"{val} or above"
+        else:
+            threshold = val if val == "none" else f"{val} or below"
+        split = (
+            f", or when {cond.split_vote:.0%} of IMDb votes say {threshold}"
+            if cond.split_vote is not None else ""
+        )
+        if not include_label:
+            return f"at {threshold}{split}"
+        return f"when {label} is {threshold}{split}"
+    if sig.kind == "certification":
+        if op == "at_least":
+            return f"at {val} or above" if not include_label else f"when {label} is {val} or above"
+        if op == "any_of":
+            return f"at any of {_describe_list(val, lists)}" if not include_label else f"when {label} is any of {_describe_list(val, lists)}"
+        return f"when {label} is none of {_describe_list(val, lists)}"
+    if sig.kind == "resolution":
+        if op == "at_least":
+            return f"at {val} or above" if not include_label else f"when {label} is {val} or above"
+        if op == "at_most":
+            return f"at {val} or below" if not include_label else f"when {label} is {val} or below"
+        if op == "any_of":
+            return f"at any of {_describe_list(val, lists)}" if not include_label else f"when {label} is any of {_describe_list(val, lists)}"
+        return f"when {label} is none of {_describe_list(val, lists)}"
+    if sig.kind == "number":
+        if op == "at_least":
+            return f"when {label} is at least {val}"
+        if op == "at_most":
+            return f"when {label} is at most {val}"
+        return f"when {label} is between {val[0]} and {val[1]}"
+    if sig.kind == "bool":
+        return f"when {label} is {'yes' if val else 'no'}"
+    if sig.kind == "time":
+        return f"when the time is between {val[0]} and {val[1]}"
+    # terms
+    if op == "any_of":
+        return f"when {label} is any of {_describe_list(val, lists)}"
+    if op == "none_of":
+        return f"when {label} is none of {_describe_list(val, lists)}"
+    return f"when {label} matches {_describe_list(val, lists)}"
+
+
+def _describe_condition(cond: Condition, lists: Mapping[str, list[str]]) -> str:
+    if not cond.is_group:
+        phrase = _describe_leaf(cond, lists, include_label=True)
+        return phrase[5:] if phrase.startswith("when ") else phrase
+    if cond.not_ is not None:
+        return f"not ({_describe_condition(cond.not_, lists)})"
+    if cond.all_ is not None:
+        return "all of (" + "; ".join(_describe_condition(c, lists) for c in cond.all_) + ")"
+    return "any of (" + "; ".join(_describe_condition(c, lists) for c in cond.any_) + ")"
+
+
+def _describe_expects(rule: Rule, lists: Mapping[str, list[str]]) -> str:
+    verb = _ON_HIT_VERB.get(rule.on_hit, rule.on_hit)
+    if rule.is_group:
+        return f"{verb} when {_describe_condition(rule, lists)}"
+    sig = SIGNALS[rule.check]
+    short_label = False
+    if sig.kind in ("certification", "resolution"):
+        short_label = True
+    elif sig.voted and rule.name:
+        category = rule.check.split(".", 1)[-1].replace("_", " ")
+        short_label = category in rule.name.lower()
+    return f"{verb} {_describe_leaf(rule, lists, include_label=not short_label)}"
+
+
+def _leaf_list_is_empty(cond: Condition, lists: Mapping[str, list[str]]) -> bool:
+    if cond.operator not in ("any_of", "none_of", "matches_any"):
+        return False
+    raw = _words(cond.value, lists)
+    if SIGNALS[cond.check].kind == "terms":
+        return not any(folding.fold(w) for w in raw)
+    return not raw
+
+
+def _is_silent_clear(
+    cond: Condition,
+    signals: Mapping[str, Any],
+    lists: Mapping[str, list[str]],
+    min_votes_default: int,
+    stops: bool,
+) -> bool:
+    """True when a ``False`` condition cleared only because a list had nothing readable.
+
+    Used by ``explain`` only so ``_silence`` and ``check_title`` stay unchanged.
+    """
+    if not cond.is_group:
+        return _leaf_list_is_empty(cond, lists) or _silence(cond, _signal(cond.check, signals), lists) is not None
+    if cond.not_ is not None:
+        return all(_leaf_list_is_empty(leaf, lists) for leaf in cond.leaves())
+    if cond.all_ is not None:
+        # `all` is genuinely clear only if at least one child genuinely evaluated False.
+        for child in cond.all_:
+            hit, _, _ = _condition(child, signals, lists, min_votes_default, stops)
+            if hit is False and not _is_silent_clear(child, signals, lists, min_votes_default, stops):
+                return False
+        return True
+    # `any`: every child was False; silent if any child was silent/empty-list.
+    return any(
+        _is_silent_clear(child, signals, lists, min_votes_default, stops)
+        for child in cond.any_
+    )
+
+
+def _describe_found_leaf(
+    cond: Condition,
+    signals: Mapping[str, Any],
+    lists: Mapping[str, list[str]],
+    min_votes_default: int,
+    *,
+    hit: bool | None = None,
+) -> str:
+    value = _signal(cond.check, signals)
+    if isinstance(value, Mapping) and "unavailable" in value:
+        return str(value["why"]) if value.get("why") else f"{integration_label(str(value['unavailable']))} is switched off"
+    if isinstance(value, Mapping) and "missing" in value:
+        return str(value["missing"])
+    if value is None:
+        return "No data"
+    sig = SIGNALS[cond.check]
+    if sig.voted:
+        if not isinstance(value, Mapping):
+            return "No parents guide"
+        votes = value.get("votes") or 0
+        min_votes = cond.min_votes if cond.min_votes is not None else min_votes_default
+        severity = value.get("severity")
+        if votes < min_votes:
+            unit = "vote" if votes == 1 else "votes"
+            return f"Only {votes} {unit}, need {min_votes}"
+        if severity not in _SEVERITY_RANK:
+            return f"No severity recorded ({votes} votes)"
+        unit = "vote" if votes == 1 else "votes"
+        parts = [f"Found {severity}", f"{votes} {unit}"]
+        if cond.split_vote is not None:
+            above = cond.operator == "at_least"
+            share = _share(value.get("breakdown"), cond.value, above)
+            if share is not None:
+                if above:
+                    tag = cond.value if cond.value == "severe" else f"{cond.value}+"
+                else:
+                    tag = cond.value if cond.value == "none" else f"{cond.value} or below"
+                parts.append(f"{share:.0%} {tag}")
+        return ", ".join(parts)
+    if sig.kind == "certification":
+        if not isinstance(value, Mapping):
+            return "No certification data"
+        certs = {
+            str(k).upper(): [str(r) for r in (v if isinstance(v, list) else [v])]
+            for k, v in value.items() if v
+        }
+        if cond.operator == "at_least":
+            country, rating = _split_cert(cond.value)
+            have = certs.get(country)
+            if have is None:
+                return f"No {country} rating"
+            telling = _telling(country, have)
+            line = certification_rank(country, rating)
+            rank = certification_rank(country, telling[0])
+            if rank is not None and line is not None and (rank >= line or len(telling) == 1):
+                return f"Found {country}:{telling[0]}"
+            return f"Found {country}:{telling[-1]} (cannot be ordered against {rating})"
+        wanted = [_split_cert(v) for v in _words(cond.value, lists)]
+        if not wanted:
+            return "The list in this rule is empty"
+        named = sorted({c for c, _ in wanted})
+        listed = {(c, r.upper()) for c, r in wanted}
+        matched = [f"{c}:{have}" for c, r in wanted for have in certs.get(c, ()) if have.upper() == r.upper()]
+        if cond.operator == "any_of":
+            if matched:
+                return f"Found {_short_list(matched)}"
+            present = [
+                f"{c}:{r}" for c in named for r in certs.get(c, ())
+                if r and r.upper() not in UNRATED
+            ]
+            if not present:
+                countries = " or ".join(named) if len(named) <= 2 else _short_list(named)
+                return f"No {countries} rating"
+            return f"Found {_short_list(present)}"
+        # none_of: show ratings that are NOT in listed first (including NR/Unrated).
+        unlisted = [
+            f"{c}:{r}" for c in named for r in certs.get(c, ())
+            if r and (c, r.upper()) not in listed
+        ]
+        if unlisted:
+            return f"Found {_short_list(unlisted)}"
+        if matched:
+            return f"Found {_short_list(matched)}"
+        countries = " or ".join(named) if len(named) <= 2 else _short_list(named)
+        return f"No {countries} rating"
+    if sig.kind == "resolution":
+        if value not in _RESOLUTION_RANK:
+            return "No resolution data"
+        return f"Found {value}"
+    if sig.kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return "No data"
+        shown = round(value, 2) if isinstance(value, float) else value
+        return f"Found {shown}"
+    if sig.kind == "bool":
+        if not isinstance(value, bool):
+            return "No data"
+        return f"Found {'yes' if value else 'no'}"
+    if sig.kind == "time":
+        if not isinstance(value, str) or not re.fullmatch(r"\d{2}:\d{2}", value):
+            return "No clock"
+        return f"Found {value}"
+    # terms
+    partial = isinstance(value, Mapping) and "partial" in value
+    raw_items = value["partial"] if partial else value
+    if not isinstance(raw_items, list):
+        return "No data"
+    items = [str(i) for i in raw_items if folding.fold(i)]
+    words = [w for w in _words(cond.value, lists) if folding.fold(w)]
+    if not words:
+        return "The list in this rule is empty"
+    matched: list[str] = []
+    if hit is not False or cond.operator == "none_of":
+        if cond.operator == "matches_any":
+            pattern = _matches_pattern(words)
+            matched = [i for i in items if pattern is not None and pattern.search(_loose(i))]
+        else:
+            wanted_set = {fold(w) for w in words}
+            matched = [i for i in items if fold(i) in wanted_set]
+    if matched:
+        return f"Found {_short_list(matched)}"
+    if partial:
+        return f"Only {len(items)} known ({_short_list(items)}), too few to clear" if items else "Partial list is empty, too few to clear"
+    if not items:
+        return "Nothing listed"
+    return f"Found {_short_list(items)}"
+
+
+def _leaves_that_hit_when(cond: Condition, hits: bool = True) -> list[tuple[Condition, bool]]:
+    """Every leaf, with the result of its own that makes ``cond`` hit: a ``not`` turns it round."""
+    if not cond.is_group:
+        return [(cond, hits)]
+    return [found for child in cond.children
+            for found in _leaves_that_hit_when(child, hits if cond.not_ is None else not hits)]
+
+
+def _describe_found(
+    cond: Condition,
+    signals: Mapping[str, Any],
+    lists: Mapping[str, list[str]],
+    min_votes_default: int,
+    *,
+    hit: bool | None = None,
+    stops: bool = True,
+) -> str:
+    if not cond.is_group:
+        return _describe_found_leaf(cond, signals, lists, min_votes_default, hit=hit)
+    leaves = _leaves_that_hit_when(cond)
+    if len(leaves) == 1:
+        return _describe_found_leaf(leaves[0][0], signals, lists, min_votes_default, hit=None if cond.is_group else hit)
+    # What made the rule hit comes first, so it is never hidden behind (+N more).
+    ranked: list[tuple[int, Condition, bool | None]] = []
+    for leaf, wanted in leaves:
+        leaf_hit, _, _ = _condition(leaf, signals, lists, min_votes_default, stops if wanted else not stops)
+        priority = 1 if leaf_hit is None else 0 if leaf_hit is wanted else 2
+        ranked.append((priority, leaf, leaf_hit))
+    ranked.sort(key=lambda entry: entry[0])
+    parts = [
+        f"{signal_label(leaf.check)}: {_describe_found_leaf(leaf, signals, lists, min_votes_default, hit=leaf_hit)}"
+        for _, leaf, leaf_hit in ranked[:_LIST_LIMIT]
+    ]
+    if len(ranked) > _LIST_LIMIT:
+        parts.append(f"+{len(ranked) - _LIST_LIMIT} more")
+    return "; ".join(parts)
+
+
+def explain(
+    item: Any,
+    signals: Mapping[str, Any],
+    policy: Policy,
+    *,
+    now: datetime | None = None,
+    default_min_votes: int = 20,
+    version: str | None = None,
+) -> Explanation:
+    """Explain every rule that applied to ``item``, using the same walk as ``evaluate``."""
+    ver = version if version is not None else policy_version(policy)
+    scope, _tp, rules, _reads_title, early = _prepare(item, signals, policy)
+    if early is not None:
+        _, _, not_reached = early
+        return Explanation(scope, (), ver, rules_not_reached=not_reached)
+
+    min_votes_default = policy.min_votes if policy.min_votes is not None else default_min_votes
+    effective_signals, _, _ = _votes_that_count(signals, now)
+    steps = _walk_rules(
+        rules, effective_signals, policy.lists, min_votes_default,
+        stop_on_approve=True, include_not_reached=True, check_silence=True,
+    )
+
+    explained: list[RuleExplanation] = []
+    for step in steps:
+        rule = step.rule
+        expects = _describe_expects(rule, policy.lists).rstrip(".")
+        if step.not_reached:
+            explained.append(RuleExplanation(
+                rule_id=rule.id,
+                rule_name=rule.name,
+                on_hit=rule.on_hit,
+                outcome=NOT_REACHED,
+                expects=expects,
+                found="",
+                verdict="Not reached",
+                tone="muted",
+                decided=False,
+            ))
+            continue
+        stops = rule.on_hit != APPROVE
+        found = _describe_found(
+            rule, effective_signals, policy.lists, min_votes_default, hit=step.hit, stops=stops,
+        ).rstrip(".")
+        found = found[:1].upper() + found[1:]
+        if step.hit is True:
+            outcome, verdict, tone = HIT, "Hit", _HIT_TONE.get(rule.on_hit, "warn")
+        elif step.hit is None:
+            value = effective_signals.get(step.short.check) if step.short is not None else None
+            off = isinstance(value, Mapping) and "unavailable" in value
+            outcome = MISSING
+            verdict = "Not read" if off else "Missing data"
+            tone = "muted"
+        elif step.silent or _is_silent_clear(rule, effective_signals, policy.lists, min_votes_default, stops):
+            outcome = SILENT
+            verdict = "Did not apply, nothing to read" if rule.on_hit == APPROVE else "Clear, but nothing to read"
+            tone = "muted"
+        elif rule.on_hit == APPROVE:
+            outcome, verdict, tone = CLEAR, "Did not apply", "muted"
+        else:
+            outcome, verdict, tone = CLEAR, "Clear", "ok"
+        explained.append(RuleExplanation(
+            rule_id=rule.id,
+            rule_name=rule.name,
+            on_hit=rule.on_hit,
+            outcome=outcome,
+            expects=expects,
+            found=found,
+            verdict=verdict,
+            tone=tone,
+            decided=step.decided,
+        ))
+    return Explanation(scope, tuple(explained), ver)
 
 
 # --- a title already in the library -------------------------------------------
@@ -878,18 +1402,15 @@ def check_title(
     found: dict[str, list[Reason]] = {REJECT: [], REVIEW: []}
     gaps: list[Reason] = []
     only_the_guide = True
-    for rule in rules:
-        hit, text, _ = _condition(rule, signals, policy.lists, min_votes)
-        if hit:
-            found[rule.on_hit].append(Reason(RULE, rule.id, text))
+    for step in _walk_rules(rules, signals, policy.lists, min_votes, check_silence=True):
+        if step.hit:
+            found[step.rule.on_hit].append(Reason(RULE, step.rule.id, step.text))
             continue
-        if hit is False:
-            hit, text, _ = _condition(rule, signals, policy.lists, min_votes, silence_clears=False)
-        if hit is None:
-            gaps.append(Reason(MISSING, rule.id, text))
+        if step.hit is None or step.silent:
+            gaps.append(Reason(MISSING, step.rule.id, step.text))
             only_the_guide = only_the_guide and all(
                 signals.get(leaf.check) == missing(GUIDE_NOT_ASKED)
-                for leaf in _open_leaves(rule, signals, policy.lists, min_votes)
+                for leaf in _open_leaves(step.rule, signals, policy.lists, min_votes)
             )
     if found[REJECT]:
         return REFUSED, (*found[REJECT], *found[REVIEW])
