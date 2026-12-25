@@ -40,6 +40,7 @@ import httpx
 import delivery_fakes as fakes
 from delivery_fakes import API_KEY, TVDB_ID, FakeRadarr, FakeSeerr, FakeSonarr
 from test_actions import Store, make_item
+from test_wiring import _throwaway_postgres
 
 from vettarr import actions, delivery, events, ingest, review, scheduler, search_jobs
 from vettarr.checker import gather
@@ -1348,6 +1349,125 @@ class RadarrCompletionTests(CompletionCase):
         self.assertIn("assumed complete", delivery.where(item, dl))
         self.assertIn("no torrent hash", delivery.where(item, dl))
         self.assertIsNotNone(dl.completed_at)
+        [(kind, _id, payload)] = drain()
+        self.assertEqual((kind, payload["note"]), (events.COMPLETED, self.reasons(item)[0]))
+
+    def test_a_confirmed_completion_has_no_note(self) -> None:
+        _item, ref = self.claimed()
+        self.delivered(ref)
+        self.radarr.movies[11]["hasFile"] = True
+        self.poll()
+        [(kind, _id, payload)] = drain()
+        self.assertEqual(kind, events.COMPLETED)
+        self.assertNotIn("note", payload)
+
+    def test_a_download_is_not_completed_without_its_item(self) -> None:
+        item, ref = self.claimed()
+        dl = self.delivered(ref)
+        item.status = ItemStatus.ERROR
+        self.radarr.movies[11]["hasFile"] = True
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.DOWNLOADING, ItemStatus.ERROR))
+        self.assertIsNone(dl.completed_at)
+        self.assertEqual(drain(), [])
+
+    def unmonitored(self):
+        """An item in error because Radarr stopped watching its movie."""
+        item, ref = self.claimed()
+        dl = self.delivered(ref)
+        self.radarr.movies[11]["monitored"] = False
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+        drain()
+        return item, ref, dl
+
+    def assert_radarr_s_recovery_leaves_the_error(self, deliver: dict, starts: str) -> None:
+        item, ref, dl = self.unmonitored()
+        self.cfg.deliver = deliver
+        self.approve_again(item)
+        self.work(ref)
+        error = item.error_message
+        self.assertTrue(error.startswith(starts), error)
+        drain()
+        for files in (False, True):
+            self.radarr.movies[11].update(monitored=True, hasFile=files)
+            self.poll()
+            self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+            self.assertEqual(item.error_message, error)
+        self.assertEqual(drain(), [])
+        self.posts.after.assert_not_awaited()
+
+    def test_radarr_s_recovery_leaves_a_newer_seerr_error(self) -> None:
+        self.seerr.down = httpx.ReadTimeout
+        self.assert_radarr_s_recovery_leaves_the_error({"movie": "seerr"}, "Seerr delivery failed")
+
+    def test_radarr_s_recovery_leaves_a_newer_error_about_no_target(self) -> None:
+        self.assert_radarr_s_recovery_leaves_the_error({}, "Not delivered: deliver lists no target for movie")
+
+    def test_a_target_the_item_no_longer_goes_to_is_not_asked(self) -> None:
+        item, _ref, dl = self.unmonitored()
+        self.cfg.deliver = {"movie": "seerr"}
+        self.radarr.movies[11]["hasFile"] = True
+        asked = len(self.radarr.calls)
+        self.poll()
+        self.assertEqual(len(self.radarr.calls), asked)
+        self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+
+    def test_a_newer_failure_at_the_same_target_is_not_cleared_by_the_older_delivery(self) -> None:
+        item, ref, dl = self.unmonitored()
+        self.radarr.accepts = "another-key"
+        self.approve_again(item)
+        self.work(ref)
+        error = item.error_message
+        self.assertTrue(error.startswith("Radarr delivery failed"), error)
+        drain()
+        self.radarr.accepts = API_KEY
+        self.radarr.movies[11].update(monitored=True, hasFile=True)
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+        self.assertEqual(item.error_message, error)
+        self.assertEqual(drain(), [])
+
+    def test_a_failure_that_lands_while_the_target_is_asked_is_kept(self) -> None:
+        item, _ref, dl = self.unmonitored()
+
+        async def failed_again(_dl):
+            item.error_message = "The search failed: no answer"
+            return delivery.RemoteState(done=True)
+
+        with mock.patch.object(delivery, "poll", failed_again):
+            self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+        self.assertEqual(item.error_message, "The search failed: no answer")
+        self.assertEqual(drain(), [])
+
+    def test_a_row_taken_during_recovery_rolls_the_item_back(self) -> None:
+        item, _ref, dl = self.unmonitored()
+        error = item.error_message
+        for done in (False, True):
+            dl.status = DownloadStatus.ERROR
+
+            async def taken(_dl):
+                dl.status = DownloadStatus.CANCELLED
+                return delivery.RemoteState(done=done)
+
+            with mock.patch.object(delivery, "poll", taken):
+                self.poll()
+            self.assertEqual((dl.status, item.status), (DownloadStatus.CANCELLED, ItemStatus.ERROR))
+            self.assertEqual(item.error_message, error)
+        self.assertEqual(drain(), [])
+        self.posts.after.assert_not_awaited()
+
+    def test_a_delivery_that_just_failed_waits_for_the_next_check(self) -> None:
+        item, ref = self.claimed()
+        self.delivered(ref)
+        answers = [delivery.RemoteState(problem="it was unmonitored"), delivery.RemoteState(done=True)]
+        with mock.patch.object(delivery, "poll", mock.AsyncMock(side_effect=answers)) as asked:
+            self.poll()
+            self.assertEqual(asked.await_count, 1)
+            self.assertEqual(item.status, ItemStatus.ERROR)
+            self.poll()
+            self.assertEqual(item.status, ItemStatus.COMPLETED)
 
     def test_a_movie_without_a_file_keeps_waiting_however_long(self) -> None:
         """The hashless grace period completed any download after two hours."""
@@ -1542,6 +1662,99 @@ class RadarrCompletionTests(CompletionCase):
         self.poll()
         self.assertEqual((dl.status, item.status), (DownloadStatus.COMPLETED, ItemStatus.COMPLETED))
         self.assertEqual([(kind, p["target"]) for kind, _id, p in drain()], [(events.COMPLETED, "qbittorrent")])
+
+
+@unittest.skipUnless(
+    _throwaway_postgres(),
+    "no throwaway PostgreSQL offered (set MIGRATION_TEST_DSN); "
+    "recovery is checked against the fake session instead",
+)
+class RecoveryAgainstPostgresTests(unittest.TestCase):
+    """The recovery's own statements and its rollback, on a real database.
+
+    The test creates its own database on the server MIGRATION_TEST_DSN names
+    and drops it again.
+    """
+
+    DATABASE = "delivery_recovery_probe"
+    STALLED = "Radarr: the movie was unmonitored in Radarr before it had a file"
+
+    def setUp(self) -> None:
+        import psycopg
+        from sqlalchemy import URL
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import NullPool
+
+        self.admin = psycopg.connect(_throwaway_postgres(), autocommit=True)
+        self.addCleanup(self.admin.close)
+        self._drop()
+        self.admin.execute(f"CREATE DATABASE {self.DATABASE}")
+        self.addCleanup(self._drop)
+        info = self.admin.info
+        driver = settings.database_url.split(":", 1)[0]
+        # One connection per use: every asyncio.run here is its own event loop.
+        self.engine = create_async_engine(URL.create(
+            driver, username=info.user, password=info.password or None,
+            host=info.host, port=info.port, database=self.DATABASE,
+        ), poolclass=NullPool)
+        self.session = async_sessionmaker(self.engine, expire_on_commit=False)
+        for patcher in (
+            mock.patch.object(scheduler, "async_session", self.session),
+            mock.patch.object(delivery, "async_session", self.session),
+            mock.patch.object(settings, "_config", config({"movie": "radarr"})),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        drain()
+        self.addCleanup(drain)
+
+    def _drop(self) -> None:
+        self.admin.execute(f"DROP DATABASE IF EXISTS {self.DATABASE} WITH (FORCE)")
+
+    def recover(self, error: str, *, taken: bool = False) -> tuple[DownloadStatus, ItemStatus, str | None]:
+        """An item with ``error`` beside a failed Radarr row, after one recovery finds the file there."""
+        async def go():
+            async with self.engine.begin() as conn:
+                await conn.run_sync(MediaItem.metadata.create_all)
+            async with self.session() as session:
+                item = MediaItem(
+                    telegram_message_id=1, telegram_chat_id=-1, raw_text="Some Film (1999)", title="Some Film",
+                    media_type=MediaType.MOVIE, status=ItemStatus.ERROR, error_message=error,
+                )
+                item.download = Download(delivery_target="radarr", remote_id="11", status=DownloadStatus.ERROR)
+                session.add(item)
+                await session.commit()
+
+            async def there(dl):
+                if taken:
+                    async with self.session() as session:
+                        (await session.get(Download, dl.id)).status = DownloadStatus.CANCELLED
+                        await session.commit()
+                return delivery.RemoteState(done=True)
+
+            with mock.patch.object(delivery, "poll", there):
+                await scheduler._recover_remote(None, set(), {})
+            async with self.session() as session:
+                stored = await session.get(MediaItem, item.id)
+                row = await session.get(Download, item.download.id)
+                return row.status, stored.status, stored.error_message
+
+        return run(go())
+
+    def test_the_file_s_arrival_clears_the_error_its_delivery_wrote(self) -> None:
+        self.assertEqual(self.recover(self.STALLED), (DownloadStatus.COMPLETED, ItemStatus.COMPLETED, None))
+        self.assertEqual([kind for kind, _id, _p in drain()], [events.COMPLETED])
+
+    def test_a_newer_error_stays(self) -> None:
+        error = "Radarr delivery failed: it refused the API key"
+        self.assertEqual(self.recover(error), (DownloadStatus.ERROR, ItemStatus.ERROR, error))
+        self.assertEqual(drain(), [])
+
+    def test_a_row_taken_meanwhile_rolls_the_item_back(self) -> None:
+        self.assertEqual(
+            self.recover(self.STALLED, taken=True), (DownloadStatus.CANCELLED, ItemStatus.ERROR, self.STALLED),
+        )
+        self.assertEqual(drain(), [])
 
 
 class SonarrCompletionTests(CompletionCase):
@@ -2223,6 +2436,21 @@ class ConfigCheckTests(unittest.TestCase):
 
 
 class WhereTests(DeliveryCase):
+    def test_history_claims_no_more_than_is_known_about_the_end(self) -> None:
+        from vettarr.web.cards import history
+
+        item, _ref = self.claimed()
+        at = datetime.now(timezone.utc)
+        for fields, text in (
+            ({"delivery_target": delivery.ABREQ, "remote_id": "B000000001"}, "Handed to its download client"),
+            ({}, "Assumed complete"),
+            ({"qbittorrent_hash": "abc"}, "Download finished"),
+            ({"delivery_target": delivery.RADARR, "remote_id": "11"}, "Download finished"),
+        ):
+            with self.subTest(text=text, **fields):
+                dl = Download(media_item_id=item.id, status=DownloadStatus.COMPLETED, completed_at=at, **fields)
+                self.assertEqual([m.text for m in history(item, [], dl) if m.at == at], [text])
+
     def test_an_audiobook_handoff_does_not_confirm_arrival(self) -> None:
         item, _ref = self.claimed()
         dl = Download(media_item_id=item.id, delivery_target=delivery.ABREQ, status=DownloadStatus.COMPLETED)
