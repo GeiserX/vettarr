@@ -127,6 +127,17 @@ class InfoHashTests(unittest.TestCase):
         info = b"d4:name1:x6:lengthi007ee"
         self.assertEqual(torrent_info_hash(b"d4:info" + info + b"e"), hashlib.sha1(info).hexdigest())
 
+    def test_only_the_info_of_the_torrent_itself_counts(self) -> None:
+        info = encode({"length": 1, "name": "film.mkv"})
+        data = b"d1:ad4:info" + encode({"name": "other"}) + b"e4:info" + info + b"e"
+        self.assertEqual(torrent_info_hash(data), hashlib.sha1(info).hexdigest())
+
+    def test_what_is_malformed_before_the_end_of_info_has_none(self) -> None:
+        for data in (b"", b"i1e", b"d4:infoe", b"d4:infod4:nameee", b"d4:infodi1ei2eee", b"d4:infol1:ae", b"d4:info9:xe",
+                     b"di1e4:infodee", b"<html>", b"d1:a1:be"):
+            with self.subTest(data=data):
+                self.assertIsNone(torrent_info_hash(data))
+
     def test_of_two_info_dictionaries_the_first_is_hashed_and_read(self) -> None:
         """The download client takes the first; reading the last would judge another torrent."""
         first, second = encode({"length": 1, "name": "setup.exe"}), encode({"length": 1, "name": "film.mkv"})
@@ -146,12 +157,12 @@ class LimitTests(unittest.TestCase):
 
     def test_nesting_is_bounded_without_recursion(self) -> None:
         deep = bencode.MAX_DEPTH
-        self.assertIsInstance(bencode.decode(b"l" * deep + b"e" * deep)[0], list)
+        self.assertIsInstance(bencode.decode(b"l" * deep + b"e" * deep), list)
         with self.assertRaises(ValueError):
             bencode.decode(b"l" * (deep + 1) + b"e" * (deep + 1))
 
     def test_numbers_and_lengths_have_bounded_digits(self) -> None:
-        self.assertEqual(bencode.decode(b"i-18446744073709551615e")[0], -18446744073709551615)
+        self.assertEqual(bencode.decode(b"i-18446744073709551615e"), -18446744073709551615)
         for data in (b"i" + b"9" * 21 + b"e", b"0" * 11 + b":", b"9" * 100_000 + b":", b"i" + b"9" * 100_000):
             with self.subTest(data=data[:20]), self.assertRaises(ValueError):
                 bencode.decode(data)
@@ -179,12 +190,12 @@ class LimitTests(unittest.TestCase):
             "file_count": 2 * count, "file_extensions": ["jpg"],
         })
 
-    def test_a_torrent_over_the_limit_has_no_name_files_or_hash(self) -> None:
+    def test_a_torrent_over_the_limit_has_no_name_or_files_but_its_hash(self) -> None:
         with mock.patch.object(bencode, "MAX_NODES", 10):
             data = GENERATED["multi file"]
             self.assertEqual(ingest.torrent_name(data), (None, []))
             self.assertIsNone(gather.torrent_files(data))
-            self.assertIsNone(torrent_info_hash(data))
+            self.assertEqual(torrent_info_hash(data), _recursive_hash(data))
 
 
 class FileListTests(unittest.TestCase):
@@ -239,6 +250,15 @@ class FileListTests(unittest.TestCase):
                 ]))
                 self.assert_files(both, torrent(name=plain, name_utf8=utf8, length=1))
                 self.assertIn("exe", gather.file_signals(both)["file_extensions"])
+
+    def test_a_name_that_is_all_extension_does_not_hide_one_that_has_it(self) -> None:
+        """".exe" has no extension to a rule, "\\xff.exe" has."""
+        for data in (
+            torrent(name="Pack", files=[{"length": 1, "path": [b"\xff.exe"], "path.utf-8": [b".exe"]}]),
+            torrent(**{"name": b"\xff.exe", "name.utf-8": b".exe", "length": 1}),
+        ):
+            with self.subTest(data=data[:40]):
+                self.assertEqual(gather.file_signals(gather.torrent_files(data))["file_extensions"], ["exe"])
 
     def test_the_same_name_in_two_folders_is_two_files(self) -> None:
         files = [{"length": 1, "path": [d, "cover.jpg"]} for d in ("A", "B")]

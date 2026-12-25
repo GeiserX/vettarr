@@ -28,13 +28,68 @@ class TooLarge(ValueError):
     """A file over a limit: perhaps an honest torrent, so a person is told."""
 
 
-def decode(data: bytes, *, until_info: bool = False) -> tuple[Any, tuple[int, int] | None]:
-    """The first bencoded value in ``data``, and where its ``info`` value lies.
+def info_span(data: bytes) -> tuple[int, int] | None:
+    """Where the ``info`` value of a torrent lies, in its original bytes: an info hash is taken of those.
 
-    The span is of the original bytes (``data[start:end]``), which is what an
-    info hash is taken of; None when the value has no ``info`` key. With
-    ``until_info`` reading stops there, and whatever follows is not checked.
-    Of a key written twice the first counts, as in the download client.
+    None when there is none. Nothing is stored, so it has no limit of entries: a
+    torrent too large to check can still be named to the download client. Reading stops
+    after ``info``, the first one if there are two, as in the download client.
+
+    Raises ValueError for anything malformed on the way there.
+    """
+    size = len(data)
+    pos = 0
+    start = None
+    # The containers around `pos`: None for a list, and for a dictionary
+    # whether it expects a key next.
+    around: list[bool | None] = []
+    while pos < size:
+        token = data[pos]
+        wants_key = around[-1] if around else None
+        if 0x30 <= token <= 0x39:  # a string
+            m = _LENGTH.match(data, pos)
+            if m is None:
+                raise ValueError("a string with no length")
+            pos = m.end() + int(m[1])
+            if pos > size:
+                raise ValueError("a string cut short")
+            if wants_key:
+                around[-1] = False
+                if len(around) == 1 and data[m.end():pos] == b"info":
+                    start = pos
+                continue
+        elif token == 0x65:  # e
+            if not around or wants_key is False:
+                raise ValueError("an end where a value belongs")
+            around.pop()
+            pos += 1
+        elif wants_key:
+            raise ValueError("a dictionary key that is not a string")
+        elif token == 0x69:  # i
+            m = _INTEGER.match(data, pos)
+            if m is None:
+                raise ValueError("not an integer")
+            pos = m.end()
+        elif token == 0x6C or token == 0x64:  # l, d
+            if len(around) >= MAX_DEPTH:
+                raise ValueError("nested too deep")
+            around.append(True if token == 0x64 else None)
+            pos += 1
+            continue
+        else:
+            raise ValueError("not bencoded")
+        # A value is whole.
+        if not around:
+            return None
+        if around[-1] is False:
+            if start is not None and len(around) == 1:
+                return start, pos
+            around[-1] = True
+    raise ValueError("cut short")
+
+
+def decode(data: bytes) -> Any:
+    """The first bencoded value in ``data``. Of a key written twice the first counts.
 
     Raises ValueError for anything malformed, and TooLarge past MAX_NODES.
     """
@@ -46,8 +101,6 @@ def decode(data: bytes, *, until_info: bool = False) -> tuple[Any, tuple[int, in
     in_dict = False
     key: bytes | None = None
     around: list[tuple[Any, bool, bytes | None]] = []
-    info_start = None
-    span = None
     while True:
         if pos >= size:
             raise ValueError("cut short")
@@ -73,8 +126,6 @@ def decode(data: bytes, *, until_info: bool = False) -> tuple[Any, tuple[int, in
                 value = data[start:pos]
                 if in_dict and key is None:
                     key = value
-                    if key == b"info" and len(around) == 1 and info_start is None:
-                        info_start = pos
                     continue
             elif in_dict and key is None:
                 raise ValueError("a dictionary key that is not a string")
@@ -96,13 +147,9 @@ def decode(data: bytes, *, until_info: bool = False) -> tuple[Any, tuple[int, in
                 raise ValueError("not bencoded")
         # `value` is whole: into the container it belongs to.
         if box is None:
-            return value, span
+            return value
         if in_dict:
             box.setdefault(key, value)
-            if info_start is not None and span is None and len(around) == 1:
-                span = info_start, pos
-                if until_info:
-                    return box, span
             key = None
         else:
             box.append(value)
@@ -116,14 +163,16 @@ def _same_file(utf8: bytes, plain: bytes) -> bool:
     """Whether a UTF-8 name and the plain one beside it say the same.
 
     A plain name in an old encoding is not a second name. One with another
-    extension, or with one where the other has none, is, whatever its encoding.
+    extension, or with one where the other has none, is, whatever its encoding:
+    ".exe" has none, being all name.
     """
     if utf8 == plain:
         return True
     try:
         plain.decode("utf-8")
     except UnicodeDecodeError:
-        return utf8.lower().rpartition(b".")[1:] == plain.lower().rpartition(b".")[1:]
+        (utf8, *kind), (plain, *other) = utf8.lower().rpartition(b"."), plain.lower().rpartition(b".")
+        return kind == other and bool(utf8) == bool(plain)
     return False
 
 

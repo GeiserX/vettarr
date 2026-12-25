@@ -644,15 +644,13 @@ class AddTorrentFileTests(unittest.TestCase):
         self.assertEqual(result.hash, _TORRENT_HASH)
         self.assertFalse(result.created)
 
-    def test_a_file_add_with_no_hash_of_its_own_is_not_provably_ours(self) -> None:
-        """A torrent over a reading limit has no hash here, so nobody asked
-        whether the client held it: a reject must not delete its files."""
-        client = _url_add_client(httpx.Response(200, json=_ACCEPTED_BODY), _seeding_duplicate())
-        with patch.object(bencode, "MAX_NODES", 2):
-            result = asyncio.run(client.add_torrent_file(_TORRENT, MediaType.MAGAZINE))
-
-        self.assertEqual(result.hash, _TORRENT_HASH)
-        self.assertFalse(result.created)
+    def test_a_torrent_too_large_to_check_is_followed_by_its_own_hash(self) -> None:
+        """With none, two hours would complete it whatever the client did."""
+        for held, created in (([], True), (_seeding_duplicate(), False)):
+            with self.subTest(created=created), patch.object(bencode, "MAX_NODES", 2):
+                client = _url_add_client(httpx.Response(200, text="Ok."), held)
+                result = asyncio.run(client.add_torrent_file(_TORRENT, MediaType.MAGAZINE))
+                self.assertEqual((result.hash, result.created), (_TORRENT_HASH, created))
 
     def test_file_add_fails_when_the_torrent_is_absent(self) -> None:
         client = _url_add_client(httpx.Response(202, json=_PENDING_BODY), [])

@@ -43,7 +43,7 @@ class AddOutcome:
 def torrent_info_hash(data: bytes) -> str | None:
     """The info hash of a bencoded .torrent, or None if `data` is not one."""
     try:
-        _, span = bencode.decode(data, until_info=True)
+        span = bencode.info_span(data)
     except ValueError:
         return None
     return hashlib.sha1(data[span[0]:span[1]]).hexdigest() if span else None
@@ -305,7 +305,7 @@ class QBittorrentClient:
         if info_hash is None and download_url:
             torrent_data = await self._fetch_torrent_file(download_url)
             if torrent_data:
-                info_hash = torrent_info_hash(torrent_data)
+                info_hash = await asyncio.to_thread(torrent_info_hash, torrent_data)
         if not info_hash:
             return None
         return info_hash if await self._torrent_exists(info_hash) else None
@@ -534,7 +534,7 @@ class QBittorrentClient:
             # The .torrent names its own hash, so whether the client already
             # held it is one question, asked before anything is added.
             # One with no hash to ask about may have been there all along.
-            info_hash = torrent_info_hash(torrent_data)
+            info_hash = await asyncio.to_thread(torrent_info_hash, torrent_data)
             held_before = info_hash is None or await self._torrent_exists(info_hash)
 
             resp = await self._request(

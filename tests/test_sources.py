@@ -46,10 +46,11 @@ from telegram.constants import MessageEntityType
 
 from vettarr import ingest, pipeline
 from vettarr.checker.imdb_client import ParentsGuide
+from vettarr.checker.policy import unread_torrent
 from vettarr.bot import handlers
 from vettarr.config.schema import Config
 from vettarr.ingester import telegram_reader
-from vettarr.models import REVIEWABLE_STATUSES, ItemStatus, MediaType
+from vettarr.models import ItemStatus, MediaType
 from vettarr.searcher import search_service
 from vettarr.searcher.search_service import ItemRef
 from policy_fixture import FLAGGED_GENRE_ID
@@ -992,9 +993,8 @@ class HostileTorrentTests(unittest.TestCase):
     def _assert_held(self, result, h, reason: str) -> None:
         self.assertEqual((result.outcome, result.kind, result.title), ("added", "torrent", "Some Film"))
         values = h.inserted[0]
-        self.assertEqual(values["status"], ItemStatus.PARSE_FAILED)
-        self.assertIn(values["status"], REVIEWABLE_STATUSES)
-        self.assertIn(reason, values["error_message"])
+        self.assertEqual(values["status"], ItemStatus.PENDING_REVIEW)
+        self.assertIn(reason, unread_torrent(values["reasons"]))
         self.assertIn("Some.Film.2024.1080p.torrent", values["raw_text"])
         self.assertTrue(h.queue.empty(), "nothing but a person decides an item whose torrent was not read")
 
@@ -1015,6 +1015,30 @@ class HostileTorrentTests(unittest.TestCase):
         self._assert_held(result, h, "characters")
         self.assertLess(max(len(c.args[0]) for c in split.call_args_list), 100)
         self.assertLess(len(h.inserted[0]["raw_text"]), 100)
+
+    def test_a_linked_torrent_over_a_limit_reaches_a_person_too(self) -> None:
+        link = "https://tracker-a.example/details.php?id=42"
+        for what, data, nodes in (("name", torrent("x" * 5000), None), ("entries", torrent("Some.Film.2024"), 3)):
+            fetched = SimpleNamespace(data=data)
+            with self.subTest(what=what), Harness() as h, \
+                    mock.patch.object(search_service, "fetch_linked_torrent", mock.AsyncMock(return_value=fetched)), \
+                    mock.patch.object(ingest.bencode, "MAX_NODES", nodes or ingest.bencode.MAX_NODES), \
+                    mock.patch.object(ingest, "held_for_review", mock.AsyncMock()) as push:
+                result = h.run("films", ingest.Incoming(GROUP, 12, link))
+                self.assertEqual((result.outcome, result.kind), ("added", "tracker_link"))
+                self.assertEqual(h.inserted[0]["status"], ItemStatus.PENDING_REVIEW)
+                self.assertIn("not read", unread_torrent(h.inserted[0]["reasons"]))
+                self.assertEqual(h.inserted[0]["raw_text"], link)
+                self.assertTrue(h.queue.empty())
+                push.assert_awaited_once_with(result.item_id)
+
+    def test_reviewers_are_told_of_one_that_waits_and_of_no_other(self) -> None:
+        data = torrent("Some.Film.2024.1080p.WEB-DL.x264-GRP")
+        for nodes, told in ((3, 1), (1000, 0)):
+            with self.subTest(nodes=nodes), mock.patch.object(ingest.bencode, "MAX_NODES", nodes), \
+                    mock.patch.object(ingest, "held_for_review", mock.AsyncMock()) as push:
+                self._send(data)
+                self.assertEqual(push.await_count, told)
 
     def test_a_long_name_that_fits_a_message_is_read(self) -> None:
         name = "Some.Film.2024.1080p.WEB-DL." + "x" * 3000

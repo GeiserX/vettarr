@@ -25,7 +25,6 @@ from vettarr.checker.policy import (
     act,
     evaluate,
     needed_signals,
-    unread_torrent,
     worth_rerunning,
 )
 from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
@@ -1066,16 +1065,12 @@ async def process_queue(queue) -> None:
 
 
 async def reprocess_failed() -> int:
-    """Re-parse items that previously failed parsing.
-
-    Not one whose .torrent was not read: its post was never the trouble, and
-    parsing it would hand the file to the policy with nothing in it checked.
-    """
+    """Re-parse items that previously failed parsing."""
     async with async_session() as session:
         result = await session.execute(
-            select(MediaItem.id, MediaItem.reasons).where(MediaItem.status == ItemStatus.PARSE_FAILED)
+            select(MediaItem.id).where(MediaItem.status == ItemStatus.PARSE_FAILED)
         )
-        ids = [item_id for item_id, reasons in result.all() if unread_torrent(reasons) is None]
+        ids = result.scalars().all()
 
     count = 0
     for item_id in ids:

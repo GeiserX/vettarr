@@ -51,7 +51,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from vettarr import bencode, dryrun, events
-from vettarr.checker.policy import UNREAD, Reason
+from vettarr.checker.policy import unread_reason
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
@@ -279,7 +279,7 @@ def source_for(source_key: str | None, chat_id: int, config: Config | None = Non
 def _read_torrent(data: bytes) -> tuple[str | None, list[str]]:
     """``torrent_name``, but a torrent over a limit raises ``bencode.TooLarge`` saying which."""
     try:
-        meta, _ = bencode.decode(data)
+        meta = bencode.decode(data)
         info = meta.get(b"info") if isinstance(meta, dict) else None
         name = bencode.torrent_name(info) if isinstance(info, dict) else None
         if name is None:
@@ -508,7 +508,8 @@ async def read(
     """What the message is: (kind, the raw text to store, what intake resolved).
 
     ``source`` is the key of the source the message came from: a post is
-    recognised by that source's formats.
+    recognised by that source's formats. Raises ``bencode.TooLarge`` for a
+    linked torrent over a limit.
     """
     if torrent is not None:
         name, files = await asyncio.to_thread(torrent_name, torrent)
@@ -533,7 +534,7 @@ async def read(
             # fetch it (`ingest` records that on the item).
             return "tracker_link", text, None
         data = await _linked_torrent(urls)
-        name, files = torrent_name(data) if data else (None, [])
+        name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
         if name:
             return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
         return "post", text, None
@@ -735,9 +736,13 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         raw_text = "\n".join(part for part in (message.document_name, text) if part)
         resolved = await resolve_name(message.document_name or "")
     else:
-        kind, raw_text, resolved = await read(
-            text, torrent, private=source.kind == "bot" and source.chat == "private", source=source.key,
-        )
+        try:
+            kind, raw_text, resolved = await read(
+                text, torrent, private=source.kind == "bot" and source.chat == "private", source=source.key,
+            )
+        except bencode.TooLarge as exc:
+            log.warning("The torrent message %d links was not read: %s", message.message_id, exc)
+            kind, raw_text, resolved, unread = "tracker_link", text, None, str(exc)
     values: dict = {
         "telegram_message_id": message.message_id,
         "telegram_chat_id": message.chat_id,
@@ -753,11 +758,7 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         if resolved.season:
             values["season"] = resolved.season
     if unread is not None:
-        why = f"The .torrent was not read: {unread}. Nothing in it was checked."
-        # The reason is also what keeps the item from the policy (`unread_torrent`).
-        values.update(
-            status=ItemStatus.PARSE_FAILED, error_message=why, reasons=[Reason(UNREAD, None, why).to_json()],
-        )
+        values.update(status=ItemStatus.PENDING_REVIEW, reasons=[unread_reason(unread).to_json()])
     item_id = await _insert(values)
     if item_id is None:
         return IngestResult("duplicate", kind)
@@ -769,7 +770,9 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
     # else's named the item and is not needed again.
     if torrent is not None and direct_adds_allowed(source, message.sender_id):
         _save_torrent(item_id, torrent)
-    if _queue is not None and unread is None:
+    if unread is not None:
+        await held_for_review(item_id)
+    elif _queue is not None:
         _queue.put_nowait(item_id)
     if source.kind == "bot":
         # What the message was read as and where from; never its text.

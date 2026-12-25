@@ -9,12 +9,16 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import policy_fixture
 import test_actions
 import test_pipeline_auto_approve as auto
 import test_sources as sources
 
 from vettarr import actions, ingest, pipeline, search_jobs
 from vettarr.bot import handlers
+from vettarr.checker import gather
+from vettarr.checker.policy import evaluate, unread_torrent
+from vettarr.config.schema import Policy
 from vettarr.models import ItemStatus, MediaItem, MediaType, Recommendation
 from vettarr.searcher.prowlarr_client import SearchResult
 from vettarr.web import cards
@@ -49,7 +53,7 @@ class UnreadCase(test_actions.ActionTestCase):
             ))
         fields = {"media_type": MediaType.UNKNOWN, "auto_recommendation": Recommendation.NEUTRAL, **h.inserted[0]}
         item = self.store.put(MediaItem(id=h.new_id, created_at=test_actions.T0, external_links=[], **fields))
-        self.assertEqual(item.status, ItemStatus.PARSE_FAILED)
+        self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
         self.assertTrue(ingest.own_torrent(item.id))
         return item
 
@@ -101,9 +105,8 @@ class NeverDecidedTests(UnreadCase):
         for what, sent in cases.items():
             with self.subTest(what=what):
                 item = self.unread(**sent)
-                before = item.error_message
                 self.assertEqual(self.reparse(), 0)
-                self.assertEqual((item.status, item.error_message), (ItemStatus.PARSE_FAILED, before))
+                self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
 
     def test_reparse_still_takes_a_post_no_format_read(self) -> None:
         self.unread()
@@ -136,6 +139,38 @@ class NeverDecidedTests(UnreadCase):
         self.assertEqual(self.reparse(), 0)
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assert_seen(item)
+
+
+class RefusedWhileDecidingTests(unittest.TestCase):
+    """A linked torrent the post's own text named is first read when a rule asks for its files."""
+
+    def decide(self, *, when_missing: str = "approve", nodes: int = 10):
+        cfg = policy_fixture.config()
+        policy = Policy.model_validate({
+            "auto_approve": "on", "types": {"movie": {"when_data_missing": when_missing}},
+            "rules": [{"id": "no-exe", "check": "file_extensions", "any_of": ["exe"], "on_hit": "reject"}],
+        })
+        fetched = SimpleNamespace(data=sources.torrent("Some.Film.2024", ["a.mkv", "setup.exe"]))
+        item = SimpleNamespace(
+            id=7, media_type=MediaType.MOVIE, created_at=test_actions.T0, signals=None, raw_text="",
+            external_links=["https://tracker-a.example/details.php?id=1"], source_key=None, telegram_chat_id=1,
+        )
+        with (
+            mock.patch.object(gather.bencode, "MAX_NODES", nodes),
+            mock.patch("vettarr.searcher.search_service.fetch_linked_torrent", mock.AsyncMock(return_value=fetched)),
+        ):
+            signals = asyncio.run(gather._torrent_signals(item, cfg))
+        return evaluate(item, signals, policy, now=test_actions.T0)
+
+    def test_missing_data_that_approves_does_not_approve_it(self) -> None:
+        for when_missing in ("approve", "wait", "review"):
+            with self.subTest(when_missing=when_missing):
+                decision = self.decide(when_missing=when_missing)
+                self.assertEqual(decision.outcome, "review")
+                self.assertIn(WHY, unread_torrent([r.to_json() for r in decision.reasons]))
+
+    def test_one_that_is_read_is_decided_on_its_files(self) -> None:
+        self.assertEqual(self.decide(nodes=1000).outcome, "reject")
 
 
 class AlwaysSeenTests(UnreadCase):
