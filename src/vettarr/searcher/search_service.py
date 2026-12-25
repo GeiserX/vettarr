@@ -691,6 +691,8 @@ async def record_download(
     """
     from vettarr.models import OP_MANUAL_DOWNLOAD
 
+    # The item first, as a rejection locks them.
+    await session.get(MediaItem, item_id, with_for_update=True)
     dl_result = await session.execute(
         select(Download).where(Download.media_item_id == item_id)
     )

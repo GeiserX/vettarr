@@ -31,7 +31,7 @@ for name, value in {
 
 from vettarr.config import runtime
 from vettarr.config.schema import Config
-from vettarr.models import Download, DownloadStatus, MediaType
+from vettarr.models import OP_APPROVAL, Download, DownloadStatus, ItemStatus, MediaType
 from vettarr.searcher import search_service
 from vettarr.searcher.qbittorrent_client import AddOutcome
 
@@ -72,8 +72,9 @@ class _Session:
     async def execute(self, _statement):
         return _Result()
 
-    async def get(self, _model, _id):
-        return None
+    async def get(self, _model, _id, **_kwargs):
+        """The item, as the worker claimed it."""
+        return SimpleNamespace(status=ItemStatus.SEARCHING, error_message=OP_APPROVAL)
 
     def add(self, obj):
         self.added.append(obj)

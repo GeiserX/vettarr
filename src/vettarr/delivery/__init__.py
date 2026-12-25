@@ -349,6 +349,7 @@ async def _leave_target(item: Any, target: str) -> None:
     did confirm stays this item's to take back.
     """
     async with async_session() as session:
+        row = await session.get(MediaItem, item.id, with_for_update=True)
         dl = (
             await session.execute(select(Download).where(Download.media_item_id == item.id))
         ).scalar_one_or_none()
@@ -360,7 +361,6 @@ async def _leave_target(item: Any, target: str) -> None:
             note = f"{label} has it from an earlier try, and may still fetch it"
         await forget_marks(session, [item.id])
         dl.status = DownloadStatus.ERROR
-        row = await session.get(MediaItem, item.id)
         await session.execute(_claimed(item.id).values(reasons=_with_reasons(row, [note])))
         await session.commit()
 
@@ -805,7 +805,7 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
         notes.append(f"already in the library ({label})")
     if handed.asked_again:
         notes.append(_ASKED_AGAIN)
-    return await _record_handed(item, row, target, handed, notes, by_title=bool(own))
+    return await _record_handed(item, target, handed, notes, by_title=bool(own))
 
 
 async def _not_now(item: Any, target: str, exc: HandoverError) -> str:
@@ -814,12 +814,13 @@ async def _not_now(item: Any, target: str, exc: HandoverError) -> str:
 
 
 async def _record_handed(
-    item: Any, row: Any, target: str, handed: Handed, notes: list[str], *, by_title: bool = False,
+    item: Any, target: str, handed: Handed, notes: list[str], *, by_title: bool = False,
 ) -> str:
     """Write what a hand-over did: the download row a poll reads, the item's status, the event."""
     label = LABELS[target]
     now = datetime.now(timezone.utc)
     async with async_session() as session:
+        row = await session.get(MediaItem, item.id, with_for_update=True)
         values: dict[str, Any] = {"error_message": None, **(_asked_again(0) if handed.asked_again else retry.CLEARED)}
         if notes:
             values["reasons"] = _with_reasons(row, notes)
@@ -1174,7 +1175,7 @@ async def _answer_request(item: Any, request_id: int, config: Config) -> str:
     note = "its Seerr request was approved" if ours else _ASKED_AGAIN if asked_again else _APPROVED_IN_SEERR
     # Not this item's making: the request was there first, so a later
     # rejection takes nothing back from Seerr.
-    return await _record_handed(item, row, SEERR, Handed(remote_id=request_id, asked_again=asked_again), [note])
+    return await _record_handed(item, SEERR, Handed(remote_id=request_id, asked_again=asked_again), [note])
 
 
 _ASKED_AGAIN = "Seerr had failed to hand its request on, and was asked again"
@@ -1212,12 +1213,12 @@ async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
             "Look at the request in Seerr, then approve the item again"
         ))
     before, taken = {"retry_count": item.retry_count, "retry_after": after}, _asked_again(tries)
-    if not await _swap_try(item.id, before, taken):
+    if not await _swap_try(download, before, taken):
         return RemoteState()
     try:
         await client_for(SEERR).retry(state.failed_request)
     except DeliveryError as exc:
-        await _swap_try(item.id, taken, before)
+        await _swap_try(download, taken, before)
         if exc.maybe:
             await _rejected_meanwhile(item.id, state.failed_request, download.created_torrent)
         if exc.again:
@@ -1229,7 +1230,7 @@ async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
     async with async_session() as session:
         # None when it was deleted while Seerr answered.
         row = await session.get(MediaItem, item.id, with_for_update=True)
-        if row is not None and row.status == ItemStatus.DOWNLOADING:
+        if row is not None and row.status == ItemStatus.DOWNLOADING and await _is_live(session, download):
             row.reasons = _with_reasons(row, [_ASKED_AGAIN])
         await session.commit()
     await _rejected_meanwhile(item.id, state.failed_request, download.created_torrent)
@@ -1237,13 +1238,24 @@ async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
     return RemoteState()
 
 
-async def _swap_try(item_id: int, before: dict[str, Any], after: dict[str, Any]) -> bool:
-    """Write the retry columns, if the item still downloads and they are what was read."""
+async def _is_live(session: Any, download: Any) -> bool:
+    """Whether the row is still the live delivery it was read as (``same_delivery``)."""
+    found = await session.execute(
+        select(Download.id).where(*same_delivery(download), Download.status == DownloadStatus.DOWNLOADING)
+    )
+    return found.scalar_one_or_none() is not None
+
+
+async def _swap_try(download: Any, before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Write the retry columns, if this delivery is still the item's live one and they are what was read."""
     async with async_session() as session:
+        await session.get(MediaItem, download.media_item_id, with_for_update=True)
+        if not await _is_live(session, download):
+            return False
         moved = await session.execute(
             update(MediaItem)
             .where(
-                MediaItem.id == item_id, MediaItem.status == ItemStatus.DOWNLOADING,
+                MediaItem.id == download.media_item_id, MediaItem.status == ItemStatus.DOWNLOADING,
                 *(getattr(MediaItem, name).is_(None) if value is None else getattr(MediaItem, name) == value
                   for name, value in before.items()),
             )
@@ -1542,7 +1554,7 @@ async def _answer_abreq(item: Any, asin: str, config: Config) -> str:
         return await _failed(item, ABREQ, said[:200]) if said else NO_MATCH
     note = "AudioBookRequest started the download" if ours else _ABREQ_DOWNLOADED_THERE
     # Never this item's making to undo: AudioBookRequest cannot take a download back.
-    return await _record_handed(item, row, ABREQ, Handed(remote_id=asin), [note])
+    return await _record_handed(item, ABREQ, Handed(remote_id=asin), [note])
 
 
 #: ``decline_abreq``'s ``entry`` when the caller has not read the list.
@@ -1654,6 +1666,24 @@ def grab_refusal(
 
 
 # --- completion -------------------------------------------------------------
+
+
+def same_delivery(download: Any) -> tuple[Any, ...]:
+    """The conditions under which a row is still the delivery ``download`` was read as.
+
+    An item approved again reuses its row, so an answer that comes late finds
+    another entry, another torrent, or the same one handed over again, under
+    the id it asked about. What is written on a target's answer goes only to
+    a row that matches, and nothing else happens when none does.
+
+    Whoever writes both rows locks the item first, then its download, as a
+    rejection does: the other way round the two can deadlock.
+    """
+    return (
+        Download.id == download.id,
+        *(getattr(Download, name).is_not_distinct_from(getattr(download, name))
+          for name in ("delivery_target", "remote_id", "qbittorrent_hash", "started_at")),
+    )
 
 
 @dataclass
@@ -1835,13 +1865,13 @@ def still_waits_on(download: Any, error: str | None, origin_key: str | None, med
 async def stalled(download: Any, state: RemoteState) -> None:
     """A delivery the target will not finish: the item goes back to a person, with why.
 
-    Only while the item is still the live delivery it was: a rejection that
-    landed in the meantime stands.
+    Only while the item is still the live delivery it was: a rejection or
+    another hand-over that landed in the meantime stands.
     """
     target = download.delivery_target or QBITTORRENT
     message = f"{LABELS[target]}: {state.problem}"
     async with async_session() as session:
-        item = await session.get(MediaItem, download.media_item_id)
+        item = await session.get(MediaItem, download.media_item_id, with_for_update=True)
         # A Seerr request declined or removed in Seerr after it was approved:
         # somebody decided there, and the item says so. It is not an error
         # for a person to sort out, and nothing is sent back.
@@ -1854,11 +1884,14 @@ async def stalled(download: Any, state: RemoteState) -> None:
                 "status": ItemStatus.REJECTED, "error_message": reason[0].upper() + reason[1:],
                 "reviewed_at": datetime.now(timezone.utc), "reasons": _with_reasons(item, [reason]),
             }
-        await session.execute(
+        live = await session.execute(
             update(Download)
-            .where(Download.id == download.id, Download.status == DownloadStatus.DOWNLOADING)
+            .where(*same_delivery(download), Download.status == DownloadStatus.DOWNLOADING)
             .values(status=DownloadStatus.CANCELLED if elsewhere else DownloadStatus.ERROR)
+            .returning(Download.id)
         )
+        if live.scalar_one_or_none() is None:
+            return
         moved = await session.execute(
             update(MediaItem)
             .where(MediaItem.id == download.media_item_id, MediaItem.status == ItemStatus.DOWNLOADING)

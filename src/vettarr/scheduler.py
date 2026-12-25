@@ -114,17 +114,19 @@ async def _complete_item(
 
 
 async def _complete(dl: Download, *, reason: str | None = None) -> bool:
-    """Mark a live download and its item done. False when a rejection got there first.
+    """Mark a live download and its item done. False when a rejection or another hand-over got there first.
 
-    The row is completed only while it is still DOWNLOADING: one a rejection
-    cancelled during this poll stays cancelled, and nothing is reported as
-    completed for an item that was rejected. The row ends even when the item
+    The row is completed only while it is still this delivery and still
+    DOWNLOADING: one a rejection cancelled during this poll stays cancelled,
+    and nothing is reported as completed for an item that was rejected. The row ends even when the item
     moved on: left live, it would be asked about for ever.
     """
     async with async_session() as session:
+        # The item first, as a rejection locks them.
+        await session.get(MediaItem, dl.media_item_id, with_for_update=True)
         live = await session.execute(
             update(Download)
-            .where(Download.id == dl.id, Download.status == DownloadStatus.DOWNLOADING)
+            .where(*delivery.same_delivery(dl), Download.status == DownloadStatus.DOWNLOADING)
             .values(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
             .returning(Download.id)
         )
@@ -227,7 +229,11 @@ async def _check_torrent(dl: Download) -> None:
             await delivery.completed(dl)
         return
     async with async_session() as session:
-        await session.execute(update(Download).where(Download.id == dl.id).values(progress=progress))
+        await session.execute(
+            update(Download)
+            .where(*delivery.same_delivery(dl), Download.status == DownloadStatus.DOWNLOADING)
+            .values(progress=progress)
+        )
         await session.commit()
 
 
@@ -275,11 +281,7 @@ async def _recover_remote(posts, live: set[int], silent: dict[str, Exception]) -
             if state.done:
                 values.update(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
             moved = await session.execute(
-                update(Download).where(
-                    Download.id == dl.id, Download.status == DownloadStatus.ERROR,
-                    # The answer is about this entry, not one a retry put on the row since.
-                    Download.remote_id.is_not_distinct_from(dl.remote_id),
-                )
+                update(Download).where(*delivery.same_delivery(dl), Download.status == DownloadStatus.ERROR)
                 .values(**values).returning(Download.id)
             )
             if moved.scalar_one_or_none() is None:

@@ -1,0 +1,384 @@
+"""One delivery at a time: a late answer never acts on the item's next delivery, nor on a rejected item.
+
+A download row is used again when its item is approved again, and every call
+to a target takes time in which a person or a restart can move the item. Each
+test stops the app inside such a call, moves the item, and lets the call
+answer. It runs on a real PostgreSQL, because the locks are part of the rule.
+"""
+
+import asyncio
+import contextlib
+import itertools
+import pathlib
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+from test_delivery import TMDB_ID, config, drain
+from test_wiring import _throwaway_postgres
+
+import httpx
+from sqlalchemy import event, select, update
+
+from vettarr import actions, delivery, events, ingest, retry, review, scheduler, search_jobs
+from vettarr.config import settings
+from vettarr.models import (
+    OP_APPROVAL,
+    OP_MANUAL_DOWNLOAD,
+    ContentCheck,
+    Download,
+    ItemStatus as S,
+    DownloadStatus as D,
+    MediaItem,
+    MediaType,
+)
+from vettarr.searcher import search_service
+from vettarr.searcher.prowlarr_client import SearchResult
+from vettarr.searcher.qbittorrent_client import AddOutcome
+
+OLD = datetime(2026, 11, 1, tzinfo=timezone.utc)
+NEW = OLD + timedelta(hours=1)
+HASH, OTHER_HASH = "a" * 40, "b" * 40
+
+
+def said() -> list[str]:
+    return [kind for kind, _item, _payload in drain()]
+
+
+class Slow:
+    """A call to a target that has been sent and is not answered until the test says so."""
+
+    def __init__(self, answer=None) -> None:
+        self.answer = answer
+        self.sent, self.go = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, *_args, **_kwargs):
+        self.sent.set()
+        await self.go.wait()
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    async def during(self, call, meanwhile):
+        """Run ``call``, and ``meanwhile`` while the target has not answered it."""
+        task = asyncio.create_task(call)
+        waiting = asyncio.create_task(self.sent.wait())
+        await asyncio.wait({task, waiting}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+        assert self.sent.is_set(), "the target was never asked"
+        await meanwhile()
+        self.go.set()
+        return await asyncio.wait_for(task, 20)
+
+
+@unittest.skipUnless(_throwaway_postgres(), "no throwaway PostgreSQL offered (set MIGRATION_TEST_DSN)")
+class OneDeliveryCase(unittest.IsolatedAsyncioTestCase):
+    DATABASE = "one_delivery_probe"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import psycopg
+        from sqlalchemy import URL, create_engine
+
+        cls.admin = psycopg.connect(_throwaway_postgres(), autocommit=True)
+        cls.addClassCleanup(cls.admin.close)
+        cls._drop()
+        cls.admin.execute(f"CREATE DATABASE {cls.DATABASE}")
+        cls.addClassCleanup(cls._drop)
+        info = cls.admin.info
+        where = dict(
+            username=info.user, password=info.password or None, host=info.host, port=info.port, database=cls.DATABASE,
+        )
+        cls.url = URL.create(settings.database_url.split(":", 1)[0], **where)
+        engine = create_engine(URL.create("postgresql+psycopg", **where))
+        MediaItem.metadata.create_all(engine)
+        engine.dispose()
+
+    @classmethod
+    def _drop(cls) -> None:
+        cls.admin.execute(f"DROP DATABASE IF EXISTS {cls.DATABASE} WITH (FORCE)")
+
+    async def asyncSetUp(self) -> None:
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        self.engine = create_async_engine(self.url)
+        self.addAsyncCleanup(self.engine.dispose)
+        self.session = async_sessionmaker(self.engine, expire_on_commit=False)
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("TRUNCATE media_items RESTART IDENTITY CASCADE")
+        self.numbers = itertools.count(1)
+        self.posts = mock.AsyncMock()
+        self.qbt = SimpleNamespace(
+            confirm_torrent_healthy=mock.AsyncMock(return_value=True),
+            get_torrent_progress=mock.AsyncMock(return_value=0.5),
+            remove_torrent=mock.AsyncMock(return_value=True),
+            add_torrent=mock.AsyncMock(return_value=AddOutcome(HASH, True)),
+            holds=mock.AsyncMock(return_value=True),
+        )
+        self.radarr = SimpleNamespace(
+            get=mock.AsyncMock(side_effect=lambda i: {"id": int(i), "tmdbId": TMDB_ID, "monitored": True, "hasFile": False}),
+            set_monitored=mock.AsyncMock(), cancel_downloads=mock.AsyncMock(return_value=1),
+        )
+        self.seerr = SimpleNamespace(retry=mock.AsyncMock(), remove=mock.AsyncMock())
+        clients = {"radarr": self.radarr, "seerr": self.seerr}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for patcher in (
+            *(mock.patch.object(m, "async_session", self.session)
+              for m in (delivery, search_jobs, search_service, scheduler, review, actions, ingest)),
+            mock.patch.object(settings, "_config", config({"movie": "radarr"})),
+            mock.patch.object(delivery, "client_for", lambda target, _config=None: clients.get(target)),
+            mock.patch.object(scheduler, "qbt", self.qbt),
+            mock.patch.object(search_jobs, "qbittorrent", self.qbt),
+            mock.patch.object(search_service, "qbittorrent", self.qbt),
+            mock.patch.object(ingest, "TORRENTS_DIR", pathlib.Path(tmp.name)),
+            mock.patch.dict(scheduler._unanswered, clear=True),
+            mock.patch.dict(scheduler._missing, clear=True),
+            mock.patch.dict(retry._down, clear=True),
+        ):
+            stack.enter_context(patcher)
+        drain()
+        self.addCleanup(drain)
+
+    # --- rows ---
+
+    async def put(self, status=S.DOWNLOADING, download: dict | None = None, **values) -> int:
+        async with self.session() as session:
+            item = MediaItem(**{
+                "telegram_message_id": next(self.numbers), "telegram_chat_id": -1, "raw_text": "Some Film (2024)",
+                "title": "Some Film", "media_type": MediaType.MOVIE, "status": status, "reviewed_at": OLD, **values,
+            })
+            item.content_check = ContentCheck(tmdb_id=TMDB_ID)
+            if download is not None:
+                item.download = Download(**{"status": D.DOWNLOADING, "started_at": OLD, **download})
+            session.add(item)
+            await session.commit()
+            return item.id
+
+    def movie(self, remote_id="11", **values) -> dict:
+        return {"delivery_target": "radarr", "remote_id": remote_id, "created_torrent": True, **values}
+
+    async def item(self, item_id: int) -> MediaItem:
+        async with self.session() as session:
+            return await session.get(MediaItem, item_id)
+
+    async def download(self, item_id: int) -> Download | None:
+        async with self.session() as session:
+            return (await session.execute(select(Download).where(Download.media_item_id == item_id))).scalar_one_or_none()
+
+    async def set_item(self, item_id: int, **values) -> None:
+        async with self.session() as session:
+            await session.execute(update(MediaItem).where(MediaItem.id == item_id).values(**values))
+            await session.commit()
+
+    async def set_download(self, item_id: int, **values) -> None:
+        if not values:
+            return
+        async with self.session() as session:
+            await session.execute(update(Download).where(Download.media_item_id == item_id).values(**values))
+            await session.commit()
+
+    async def statuses(self, item_id: int) -> tuple:
+        dl = await self.download(item_id)
+        return (await self.item(item_id)).status, dl and dl.status
+
+    async def reasons(self, item_id: int) -> list[str]:
+        return [r["text"] for r in (await self.item(item_id)).reasons or []]
+
+    # --- what happens meanwhile ---
+
+    async def reject(self, item_id: int) -> None:
+        self.assertTrue((await actions.reject(item_id, None)).ok)
+
+    async def ref(self, item_id: int):
+        """The item as the worker claims it."""
+        await self.set_item(item_id, status=S.APPROVED, error_message=None)
+        [ref] = await search_jobs._claim_approved_items(1)
+        return ref
+
+    async def released(self, item_id: int) -> None:
+        """Another process took the worker's lock and gave the item back."""
+        await search_jobs._recover_interrupted_jobs()
+        self.assertEqual((await self.item(item_id)).status, S.APPROVED)
+
+    def release_and_reject(self, item_id: int):
+        async def go():
+            await self.released(item_id)
+            await self.reject(item_id)
+        return go
+
+
+# ---------------------------------------------------------------------------
+# A poll that answers late
+# ---------------------------------------------------------------------------
+
+
+class LatePollTests(OneDeliveryCase):
+    #: What the row says after a second approval: another entry, or the same one handed over again.
+    REPLACEMENTS = (
+        {"remote_id": "22", "started_at": NEW},
+        {"remote_id": "22"},
+        {"started_at": NEW},
+        {"remote_id": None, "delivery_target": None, "qbittorrent_hash": HASH, "started_at": NEW},
+    )
+
+    async def polled(self, state, replacement: dict) -> int:
+        """The item after a check whose answer is about the entry its row named before."""
+        item_id = await self.put(download=self.movie())
+        poll = Slow(state)
+        with mock.patch.object(delivery, "poll", poll):
+            await poll.during(
+                scheduler._check_downloads(self.posts), lambda: self.set_download(item_id, **replacement),
+            )
+        return item_id
+
+    async def test_it_neither_completes_nor_fails_the_replacement(self) -> None:
+        for state in (delivery.RemoteState(done=True), delivery.RemoteState(problem="gone")):
+            for replacement in self.REPLACEMENTS:
+                with self.subTest(state=state, replacement=replacement):
+                    item_id = await self.polled(state, replacement)
+                    self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+                    self.assertEqual(said(), [])
+                    self.posts.after.assert_not_awaited()
+                    await self.set_download(item_id, status=D.COMPLETED)
+
+    async def test_an_answer_about_the_same_delivery_still_counts(self) -> None:
+        item_id = await self.polled(delivery.RemoteState(done=True), {})
+        self.assertEqual(await self.statuses(item_id), (S.COMPLETED, D.COMPLETED))
+        self.assertEqual(said(), [events.COMPLETED])
+        self.posts.after.assert_awaited_once_with("download", item_id)
+
+    async def test_the_silence_of_the_old_entry_does_not_end_the_new_one(self) -> None:
+        item_id = await self.put(download=self.movie())
+        scheduler._unanswered[(await self.download(item_id)).id] = scheduler.UNANSWERED_LIMIT - 1
+        poll = Slow(delivery.DeliveryError("Radarr did not answer in time", unanswered=True))
+        with mock.patch.object(delivery, "poll", poll):
+            await poll.during(
+                scheduler._check_downloads(), lambda: self.set_download(item_id, remote_id="22", started_at=NEW),
+            )
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+        self.assertEqual(said(), [])
+
+    async def test_progress_and_the_end_of_a_torrent_stay_with_that_torrent(self) -> None:
+        for progress in (0.7, 1.0):
+            with self.subTest(progress=progress):
+                item_id = await self.put(download={"qbittorrent_hash": HASH, "progress": 0.1})
+                ask = Slow(progress)
+                with mock.patch.object(self.qbt, "get_torrent_progress", ask):
+                    await ask.during(scheduler._check_downloads(), lambda: self.set_download(
+                        item_id, qbittorrent_hash=OTHER_HASH, started_at=NEW, progress=0.0,
+                    ))
+                self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+                self.assertEqual((await self.download(item_id)).progress, 0.0)
+                self.assertEqual(said(), [])
+                await self.set_download(item_id, status=D.COMPLETED)
+
+    async def test_no_progress_is_written_on_a_cancelled_download(self) -> None:
+        item_id = await self.put(download={"qbittorrent_hash": HASH, "progress": 0.1})
+        ask = Slow(0.7)
+        with mock.patch.object(self.qbt, "get_torrent_progress", ask):
+            await ask.during(scheduler._check_downloads(), lambda: self.reject(item_id))
+        self.assertEqual((await self.download(item_id)).progress, 0.1)
+
+    async def test_no_seerr_try_is_charged_to_the_replacement(self) -> None:
+        failed = delivery.RemoteState(problem="Seerr could not hand it on", failed_request=11)
+        item_id = await self.put(download=self.movie(delivery_target="seerr"))
+        poll = Slow(failed)
+        with mock.patch.object(delivery, "poll", poll):
+            await poll.during(
+                scheduler._check_downloads(), lambda: self.set_download(item_id, remote_id="22", started_at=NEW),
+            )
+        self.seerr.retry.assert_not_awaited()
+        item = await self.item(item_id)
+        self.assertEqual((item.retry_count, item.retry_after, item.reasons), (None, None, None))
+
+    async def test_a_seerr_answer_is_not_written_on_the_replacement(self) -> None:
+        item_id = await self.put(download=self.movie(delivery_target="seerr"))
+        self.seerr.retry = Slow()
+        dl = await self.download(item_id)
+        await self.seerr.retry.during(
+            delivery.ask_seerr_again(dl, delivery.RemoteState(problem="no", failed_request=11)),
+            lambda: self.set_download(item_id, remote_id="22", started_at=NEW),
+        )
+        self.assertEqual(await self.reasons(item_id), [])
+
+    async def test_a_recovery_is_about_the_entry_that_failed(self) -> None:
+        for replacement in ({"remote_id": "22"}, {"started_at": NEW}):
+            with self.subTest(replacement=replacement):
+                item_id = await self.put(
+                    S.ERROR, self.movie(status=D.ERROR), error_message="Radarr: Radarr no longer has this movie",
+                )
+                poll = Slow(delivery.RemoteState(done=True))
+                with mock.patch.object(delivery, "poll", poll):
+                    await poll.during(
+                        scheduler._recover_remote(None, set(), {}), lambda: self.set_download(item_id, **replacement),
+                    )
+                self.assertEqual(await self.statuses(item_id), (S.ERROR, D.ERROR))
+                self.assertEqual(said(), [])
+                await self.set_item(item_id, status=S.REJECTED)
+
+
+class LockOrderTests(OneDeliveryCase):
+    """A rejection locks the item and then its download. A writer that does it the other way round deadlocks with it."""
+
+    async def assert_item_first(self, item_id: int, call) -> None:
+        """While somebody holds the item, ``call`` waits for it with no lock on the download."""
+        async with self.session() as session:
+            await session.get(MediaItem, item_id, with_for_update=True)
+            task = asyncio.create_task(call)
+
+            async def waits() -> bool:
+                return self.admin.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'",
+                    (self.DATABASE,),
+                ).fetchone()[0] > 0
+
+            for _ in range(1000):
+                if await waits():
+                    break
+                self.assertFalse(task.done(), "it never waited for the item")
+                await asyncio.sleep(0.01)
+            else:
+                self.fail("it never waited for the item")
+            try:
+                await session.execute(
+                    select(Download.id).where(Download.media_item_id == item_id).with_for_update(nowait=True)
+                )
+            finally:
+                await session.rollback()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 20)
+
+    async def test_completion_and_stall(self) -> None:
+        for call in (scheduler._complete, lambda dl: delivery.stalled(dl, delivery.RemoteState(problem="gone"))):
+            item_id = await self.put(download=self.movie())
+            await self.assert_item_first(item_id, call(await self.download(item_id)))
+
+    async def test_recording_a_hand_over(self) -> None:
+        item_id = await self.put(download=self.movie(status=D.PENDING))
+        ref = await self.ref(item_id)
+        await self.assert_item_first(item_id, delivery._record_handed(
+            ref, "radarr", delivery.Handed(remote_id=11, created=True), [],
+        ))
+
+    async def test_recording_a_torrent(self) -> None:
+        item_id = await self.put(download={"status": D.PENDING})
+        await self.ref(item_id)
+
+        async def record():
+            async with self.session() as session:
+                await search_service.record_download(
+                    session, item_id, AddOutcome(HASH, True), op=OP_APPROVAL, media_type=MediaType.MOVIE, download_url=None,
+                )
+        await self.assert_item_first(item_id, record())
+
+    async def test_leaving_a_target(self) -> None:
+        item_id = await self.put(download=self.movie(status=D.PENDING))
+        ref = await self.ref(item_id)
+        await self.assert_item_first(item_id, delivery._leave_target(ref, "sonarr"))
+
+
+if __name__ == "__main__":
+    unittest.main()
