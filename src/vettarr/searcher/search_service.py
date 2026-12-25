@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -22,7 +23,7 @@ from typing import Any
 
 from sqlalchemy import select, update
 
-from vettarr import dryrun
+from vettarr import bencode, dryrun
 from vettarr.config import settings
 from vettarr.config.schema import Config, Provider
 from vettarr.database import async_session
@@ -44,7 +45,7 @@ from vettarr.searcher.prowlarr_client import (
     TorrentResult,
     clean_title,
 )
-from vettarr.searcher.qbittorrent_client import QBittorrentClient, category_for
+from vettarr.searcher.qbittorrent_client import QBittorrentClient, category_for, torrent_info_hash
 from vettarr.searcher.tracker_guard import GuardedUnit3dClient, TrackerGuard
 from vettarr.searcher.unit3d_client import Unit3dClient
 
@@ -339,15 +340,18 @@ async def find_releases(
     season: str | None,
     media_type: MediaType,
     tmdb_title: str | None = None,
+    enough: Callable[[SearchResult], bool] = lambda result: bool(result.results),
 ) -> SearchResult:
     """Search Prowlarr for the post's title, then for TMDB's when that differs.
 
+    The second search runs when the first is not ``enough``. What both found
+    is then returned, unless the second is.
     `error` is set only when no search completed: a fallback that fails after
     a first search that answered with nothing is still a search that found
     nothing, not an outage.
     """
     result = await prowlarr.search(search_query(title, year, season, media_type), media_type)
-    if result.results or not tmdb_title:
+    if enough(result) or not tmdb_title:
         return result
     if clean_title(tmdb_title).lower() == clean_title(title).lower():
         return result
@@ -355,25 +359,40 @@ async def find_releases(
     fallback = await prowlarr.search(
         search_query(tmdb_title, year, season, media_type), media_type,
     )
-    if fallback.error is not None and result.error is None:
-        return result
-    return fallback
+    if enough(fallback) or not result.results and (fallback.error is None or result.error is not None):
+        return fallback
+    return _with_more(result, fallback.results)
+
+
+def _with_more(result: SearchResult, more: list[TorrentResult]) -> SearchResult:
+    """What was refused so far and what came after it, each release once."""
+    seen = {r.guid for r in result.results}
+    return replace(result, results=result.results + [r for r in more if not r.guid or r.guid not in seen])
 
 
 def why_not(release: TorrentResult, item: Any) -> str | None:
     """Why this release is not taken for the item unattended, or None when it is."""
-    ok, why = fits(release.title, item)
-    if ok and too_small(release.size, item.media_type):
-        return f"it is only {max(1, release.size // 1024 ** 2)} MB"
+    return _doubt(release.title, release.size, item)
+
+
+def _doubt(name: str | None, size: Any, item: Any) -> str | None:
+    ok, why = fits(name, item)
+    if ok and too_small(size, item.media_type):
+        return f"it is only {max(1, size // 1024 ** 2)} MB"
     return None if ok else why
+
+
+def first_that_fits(result: SearchResult, item: Any) -> TorrentResult | None:
+    return next((r for r in result.results if why_not(r, item) is None), None)
 
 
 def _best_first(result: SearchResult, item: Any) -> SearchResult:
     """The release that is taken comes first, wherever the list is read. The rest keep their order."""
     result.results.sort(key=lambda r: too_small(r.size, item.media_type))
-    best = next((n for n, r in enumerate(result.results) if why_not(r, item) is None), None)
-    if best:
-        result.results.insert(0, result.results.pop(best))
+    best = first_that_fits(result, item)
+    if best is not None:
+        result.results.remove(best)
+        result.results.insert(0, best)
     return result
 
 
@@ -381,10 +400,11 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
     """The one search for an item, for the worker, the web and the bot alike.
 
     Prowlarr first, when `integrations.prowlarr` is on, then TMDB's title when
-    that differs. When that finds nothing, each provider with a direct search
-    (`search` is not `none`), in file order, until one finds something. A
-    direct search filters by the item's IMDb and TMDB ids when it has them, so
-    `item` carries them whoever asks. The first release that is the item's
+    that differs. When nothing that was found is the item's title, each
+    provider with a direct search (`search` is not `none`), in file order,
+    until one has it. When none does, every release that was refused is
+    returned, for a person to pick from. A direct search filters by the item's
+    IMDb and TMDB ids when it has them, so `item` carries them whoever asks. The first release that is the item's
     title is moved to the front of what was found. `error` is set only when no
     search completed at all.
     """
@@ -392,20 +412,21 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
     if config.integrations.enabled("prowlarr"):
         result = await find_releases(
             item.title, item.year, item.season, item.media_type, getattr(item, "tmdb_title", None),
+            lambda found: first_that_fits(found, item) is not None,
         )
     else:
         # Nothing to ask: no request, and no failure to log either.
         result = SearchResult(
             query=search_query(item.title, item.year, item.season, item.media_type), error=NO_SEARCH,
         )
-    if result.results:
+    if first_that_fits(result, item) is not None:
         return _best_first(result, item)
     searchers = [p for p in config.providers if p.search != "none"]
     if not searchers:
-        return result
+        return _best_first(result, item)
 
     cleaned = clean_title(item.title)
-    log.info("Nothing from Prowlarr for '%s', trying direct tracker search", cleaned)
+    log.info("Nothing that fits from Prowlarr for '%s', trying direct tracker search", cleaned)
     completed = result.error is None
     for provider in searchers:
         client = await _with_session(provider)
@@ -425,7 +446,7 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
         completed = True
         if found:
             log.info("Found on %s: %s", provider.key, found[0].name)
-            return _best_first(SearchResult(
+            answer = SearchResult(
                 results=[
                     TorrentResult(
                         guid=r.detail_url or r.download_url, title=r.name, size=r.size_bytes,
@@ -436,19 +457,27 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
                     for r in found
                 ],
                 query=cleaned,
-            ), item)
+            )
+            if first_that_fits(answer, item) is not None:
+                return _best_first(answer, item)
+            result = _with_more(result, answer.results)
+    if result.results:
+        return _best_first(replace(result, error=None), item)
     return SearchResult(query=result.query, error=None if completed else ALL_UNAVAILABLE)
 
 
-def store_search(session, item_id: int, result: SearchResult) -> TorrentSearch:
-    """Add the search's releases to the session, best first. Flush for its id."""
+def store_search(session, item_id: int, result: SearchResult, best: TorrentResult | None) -> TorrentSearch:
+    """Add the search's releases to the session, best first. Flush for its id.
+
+    ``best`` is `first_that_fits`: with none, ``best_match_*`` stays empty and
+    nothing is offered as the best one, while the list is there to pick from.
+    """
     ts = TorrentSearch(
         media_item_id=item_id,
         prowlarr_results=[_stored(r) for r in result.results[:STORED_RELEASES]],
         result_count=len(result.results),
     )
-    if result.results:
-        best = result.results[0]
+    if best is not None:
         ts.best_match_guid = best.guid
         ts.best_match_title = best.title
         ts.best_match_size = best.size
@@ -623,6 +652,10 @@ async def record_download(
 #: What `search_and_download` answers when a person has to look first.
 HELD = "held"
 _HELD_REASON = "held: "
+_LINKED = f"{_HELD_REASON}the post links to "
+_LINK_FAILED = (
+    "The torrent the post links to could not be fetched, and it is the one you approved. "
+    "Approve the item again to try once more, or search for another release.")
 _APPROVE_AGAIN = "Approve the item again to download that torrent, or reject it"
 _NAMES_SHOWN = 3
 
@@ -635,26 +668,49 @@ def _quoted(name: str | None) -> str:
 async def _linked_doubt(item: ItemRef, data: bytes) -> str | None:
     """Why the torrent the post links to waits for a person, or None when it is added.
 
-    It is added when it is the title that was checked, or when a person
-    approved the item with this very reason on it.
+    It is added when every name it carries is the title that was checked, or
+    when a person approved the item with this very reason on it. The reason
+    has the torrent's hash, so that approval is for no other torrent.
     """
-    from vettarr import delivery, ingest
     from vettarr.checker.policy import unread_torrent
 
-    name, _files = await asyncio.to_thread(ingest.torrent_name, data)
-    ok, why = fits(name, item)
-    if ok:
+    names, size = await asyncio.to_thread(bencode.names_and_size, data)
+    doubts = [(name, why) for name in names or [None] if (why := _doubt(name, size, item))]
+    if not doubts:
         return None
-    named = f"the post links to a torrent, and {why}" if why == UNREADABLE else (
-        f"the post links to the torrent {_quoted(name)}, and {why}")
-    reason = f"{_HELD_REASON}{named}. {_APPROVE_AGAIN}"
+    name, why = doubts[0]
+    named = "a torrent" if why == UNREADABLE else f"the torrent {_quoted(name)}"
+    which = (torrent_info_hash(data) or "none")[:16]
+    reason = f"{_LINKED}{named} (hash {which}), and {why}. {_APPROVE_AGAIN}"
+    approved = await _approved_reasons(item)
+    if approved is not None and (
+        reason in (r["text"] for r in approved) or (not names and unread_torrent(approved))
+    ):
+        return None
+    return reason
+
+
+async def _approved_reasons(item: ItemRef) -> list[dict[str, Any]] | None:
+    """The reasons on the item when a person approved it with them in sight, else None."""
+    from vettarr import delivery
+
     async with async_session() as session:
         row = await session.get(MediaItem, item.id)
-    if row is not None and delivery._approved_by_a_person(row):
-        said = [r["text"] for r in delivery._with_reasons(row, []) if r["kind"] == delivery.REASON_KIND]
-        if reason in said or (name is None and unread_torrent(row.reasons)):
-            return None
-    return reason
+    return delivery._with_reasons(row, []) if row is not None and delivery._approved_by_a_person(row) else None
+
+
+async def _close(item: ItemRef, status: ItemStatus, message: str | None) -> None:
+    """End the approval with nothing added, unless somebody decided otherwise meanwhile."""
+    async with async_session() as session:
+        await session.execute(
+            update(MediaItem).where(
+                MediaItem.id == item.id,
+                MediaItem.status == ItemStatus.SEARCHING,
+                MediaItem.error_message == OP_APPROVAL,
+            )
+            .values(status=status, error_message=message)
+        )
+        await session.commit()
 
 
 def _nothing_fits(item: ItemRef, found: list[TorrentResult]) -> str:
@@ -729,13 +785,19 @@ async def search_and_download(item: ItemRef) -> str:
             await thank_after_download(linked.provider, linked.torrent_id)
         return "downloading" if add_result else "error"
 
+    if item.external_links and any(r["text"].startswith(_LINKED) for r in await _approved_reasons(item) or []):
+        # A person approved that one torrent, not whatever a search finds.
+        await _close(item, ItemStatus.ERROR, _LINK_FAILED)
+        log.error("The linked torrent approved for '%s' (id=%d) could not be fetched", item.title, item.id)
+        return "error"
+
     result = await search_for(item)
 
     async with async_session() as session:
-        ts = store_search(session, item.id, result)
+        best = first_that_fits(result, item)
+        ts = store_search(session, item.id, result, best)
         await session.flush()
 
-        best = next((r for r in result.results if why_not(r, item) is None), None)
         if best is not None:
             add_result = await add_release(best, item.media_type)
             await record_download(
@@ -753,17 +815,7 @@ async def search_and_download(item: ItemRef) -> str:
         return await _hold(item, _nothing_fits(item, result.results))
 
     message = search_failure(result)
-    status = ItemStatus.NO_MATCH if message is None else ItemStatus.ERROR
-    async with async_session() as session:
-        await session.execute(
-            update(MediaItem).where(
-                MediaItem.id == item.id,
-                MediaItem.status == ItemStatus.SEARCHING,
-                MediaItem.error_message == OP_APPROVAL,
-            )
-            .values(status=status, error_message=message)
-        )
-        await session.commit()
+    await _close(item, ItemStatus.NO_MATCH if message is None else ItemStatus.ERROR, message)
     if message:
         log.error("%s for '%s' (id=%d)", message, item.title, item.id)
         return "error"

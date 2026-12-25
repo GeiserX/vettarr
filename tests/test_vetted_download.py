@@ -9,6 +9,7 @@ import asyncio
 import pathlib
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -52,9 +53,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def torrent(name: str) -> bytes:
-    raw = name.encode()
-    return b"d4:infod6:lengthi1e4:name%d:%b12:piece lengthi1e6:pieces0:ee" % (len(raw), raw)
+def torrent(name: str, size: int = 4 * GIB, utf8: str | None = None) -> bytes:
+    raw, other = name.encode(), (utf8 or "").encode()
+    second = b"10:name.utf-8%d:%b" % (len(other), other) if other else b""
+    return b"d4:infod6:lengthi%de4:name%d:%b%b12:piece lengthi1e6:pieces0:ee" % (size, len(raw), raw, second)
 
 
 def hit(title: str, size: int = 4 * GIB, n: int = 1) -> TorrentResult:
@@ -187,6 +189,69 @@ class LinkedTorrentTests(WorkerCase):
         [reason] = self.held_reasons(item)
         self.assertIn("A.Third.Film", reason)
 
+    def test_a_changed_torrent_is_asked_about_though_it_reads_the_same(self) -> None:
+        """A name cut to fit, or the same name on other files, is not what the person approved."""
+        long = "Some.Other.Film.2019." + "1080p." * 25
+        for first, then in (
+            (torrent(long + "one"), torrent(long + "two")),
+            (torrent("Some.Other.Film.2019"), torrent("Some.Other.Film.2019", 5 * GIB)),
+        ):
+            with self.subTest(size=len(first)):
+                item = self.film(external_links=[LINK])
+                self.linked = first
+                self.approve(item)
+                self.linked = then
+                self.approve(item)
+                self.qbt.add_torrent_file.assert_not_awaited()
+                self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
+                self.approve(item)
+                self.qbt.add_torrent_file.assert_awaited_once()
+                self.qbt.add_torrent_file.reset_mock()
+
+    def test_every_name_a_torrent_carries_has_to_fit(self) -> None:
+        right, wrong = "Some.Film.2024.1080p", "Some.Other.Film.2019.1080p"
+        for plain, utf8 in ((right, wrong), (wrong, right)):
+            with self.subTest(plain=plain):
+                self.setUp()
+                self.linked = torrent(plain, utf8=utf8)
+                item = self.film(external_links=[LINK])
+                self.approve(item)
+                self.assert_held(item, wrong, "it is another title")
+
+    def test_a_linked_torrent_too_small_to_be_the_film_is_held(self) -> None:
+        name = b"20:Some.Film.2024.1080p"
+        files = b"5:filesl%se" % b"".join(b"d6:lengthi%de4:pathl1:%dee" % (MIB, n) for n in range(2))
+        tree = b"9:file treed5:a.mkvd0:d6:lengthi%deeee" % (2 * MIB)
+        for info in (b"6:lengthi%de4:name%b" % (2 * MIB, name), b"%b4:name%b" % (files, name), b"%b4:name%b" % (tree, name)):
+            with self.subTest(info=info):
+                self.setUp()
+                self.linked = b"d4:infod%bee" % info
+                item = self.film(external_links=[LINK])
+                self.approve(item)
+                self.assert_held(item, "Some.Film.2024.1080p", "it is only 2 MB")
+
+    def test_the_torrent_a_person_approved_is_never_swapped_for_a_search(self) -> None:
+        self.linked = body = torrent("Some.Other.Film.2019.1080p")
+        item = self.film(external_links=[LINK])
+        self.approve(item)
+        self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p")])
+        self.linked = None
+        for _ in range(2):
+            self.approve(item)
+            self.search.assert_not_awaited()
+            self.assertEqual(self.store.all(Download), [])
+            self.assertEqual(item.status, ItemStatus.ERROR)
+            self.assertIn("could not be fetched", item.error_message)
+        # The tracker is back: the approval still stands for that torrent.
+        self.linked = body
+        self.approve(item)
+        self.qbt.add_torrent_file.assert_awaited_once()
+
+    def test_a_link_nobody_was_asked_about_still_falls_back_to_the_search(self) -> None:
+        self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p")])
+        self.approve(self.film(external_links=[LINK]))
+        self.assertEqual(self.added(), "Some.Film.2024.1080p")
+
     def test_a_torrent_with_no_name_to_read_is_held(self) -> None:
         self.linked = b"d4:infod6:lengthi1eee"
         item = self.film(external_links=[LINK])
@@ -263,6 +328,41 @@ class SearchChoiceTests(WorkerCase):
         self.assert_held(item, "12 releases", names[0], "it is another title")
         [stored] = self.store.all(TorrentSearch)
         self.assertEqual([r["title"] for r in stored.prowlarr_results], names)
+        # So there is no best one to grab, and the list is still there to pick from.
+        self.assertEqual(
+            (stored.best_match_guid, stored.best_match_title, stored.best_match_size,
+             stored.best_match_seeders, stored.best_match_url), (None,) * 5)
+        self.assertTrue(run(actions.grab(item.id, stored.id, 2)).ok)
+        self.assertEqual(self.added(), names[2])
+
+    def test_a_release_that_does_not_fit_does_not_end_the_search(self) -> None:
+        """TMDB's title, then each provider, are asked once each as when nothing was found."""
+        wrong, right = hit("Some.Other.Film.2019.1080p"), hit("The.Invented.Lighthouse.2024.1080p")
+        item = search_service.SearchItem("Some Film", 2024, None, MediaType.MOVIE, tmdb_title="The Invented Lighthouse")
+        self.search.side_effect = [SearchResult(results=[wrong]), SearchResult(results=[right])]
+        self.assertEqual(run(search_service.search_for(item, CONFIG)).results, [right])
+
+        config = CONFIG.model_copy(update={"providers": [
+            CONFIG.providers[0].model_copy(update={"key": key, "search": "nexusphp"}) for key in ("a", "b", "c")]})
+
+        def tracker(*names):
+            return SimpleNamespace(search_with_status=mock.Mock(return_value=([SimpleNamespace(
+                name=n, size_bytes=4 * GIB, seeders=1, leechers=0, torrent_id=n, detail_url=n, download_url=n) for n in names], None)))
+
+        for last, expected in (
+            ("Some.Film.2024.720p", ["Some.Film.2024.720p"]),
+            ("Third.Film.2001", ["Some.Other.Film.2019.1080p", "Second.Film.2001", "Third.Film.2001"]),
+        ):
+            with self.subTest(last=last):
+                clients = {"a": tracker("Second.Film.2001"), "b": tracker(last), "c": tracker()}
+                self.search.reset_mock(side_effect=True)
+                self.search.side_effect = [SearchResult(results=[wrong]), SearchResult(results=[wrong])]
+                with mock.patch.object(search_service, "_with_session", mock.AsyncMock(side_effect=lambda p: clients[p.key])):
+                    result = run(search_service.search_for(item, config))
+                self.assertEqual(([r.title for r in result.results], result.error), (expected, None))
+                self.assertEqual(self.search.await_count, 2)
+                self.assertEqual([c.search_with_status.call_count for c in clients.values()],
+                                 [1, 1, 0 if len(expected) == 1 else 1])
 
     def test_approving_again_searches_again_and_says_only_the_last_answer(self) -> None:
         item = self.film(reasons=[{"kind": "rule", "rule": "r", "text": "a rule"}])
@@ -299,6 +399,45 @@ class SearchChoiceTests(WorkerCase):
         self.search.return_value = SearchResult(results=[wrong, right])
         found = run(gather._search_signals(self.store.session(), self.film(), None, {"seeders"}, CONFIG))
         self.assertEqual(found, {"seeders": 1})
+
+    def test_the_policy_never_judges_a_title_on_another_one_s_numbers(self) -> None:
+        needed = {"seeders", "size_gb"}
+        self.search.return_value = SearchResult(results=[hit("Some.Other.Film.2019")])
+        for stored in (
+            None,
+            TorrentSearch(id=1, media_item_id=1, result_count=1, prowlarr_results=[{"title": "Some.Other.Film.2019"}]),
+            # As an earlier version stored it.
+            TorrentSearch(id=1, media_item_id=1, result_count=1, prowlarr_results=[{"title": "Some.Other.Film.2019"}],
+                          best_match_title="Some.Other.Film.2019", best_match_size=GIB, best_match_seeders=9),
+        ):
+            with self.subTest(stored=stored and stored.best_match_title):
+                gather._kept.clear()
+                with mock.patch.object(gather, "_latest_search", mock.AsyncMock(return_value=stored)):
+                    found = run(gather._search_signals(self.store.session(), self.film(), None, needed, CONFIG))
+                self.assertEqual(found, dict.fromkeys(needed, {"missing": "no release the search found is this title"}))
+
+    def test_the_size_a_post_states_is_the_one_a_rule_reads(self) -> None:
+        self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p", 9 * GIB)])
+        for known, expected in ((True, {"seeders": 5}), (False, {"seeders": 5, "size_gb": 9.0})):
+            with self.subTest(known=known):
+                gather._kept.clear()
+                found = run(gather.costly_signals(
+                    self.store.session(), self.film(), CONFIG, {"seeders", "size_gb"}, tmdb=None,
+                    now=datetime.now(timezone.utc), size_known=known))
+                self.assertEqual(found, expected)
+
+    def test_whoever_searches_says_that_the_post_is_one_episode(self) -> None:
+        for name, act in (
+            ("a person's search", lambda item: run(actions.search(item.id))),
+            ("the policy", lambda item: run(gather._search_signals(self.store.session(), item, None, {"seeders"}, CONFIG))),
+        ):
+            with self.subTest(by=name):
+                gather._kept.clear()
+                item = self.show(raw_text="Some Show S02E05 1080p")
+                search_for = mock.AsyncMock(return_value=SearchResult())
+                with mock.patch.object(search_service, "search_for", search_for):
+                    act(item)
+                self.assertEqual(search_for.await_args.args[0].episode, "S02E05")
 
 
 class ProwlarrTests(unittest.TestCase):

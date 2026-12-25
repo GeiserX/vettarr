@@ -72,6 +72,9 @@ class _Session:
     async def execute(self, _statement):
         return _Result()
 
+    async def get(self, _model, _id):
+        return None
+
     def add(self, obj):
         self.added.append(obj)
 

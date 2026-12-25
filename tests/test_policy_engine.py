@@ -1245,7 +1245,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
         self.assertEqual(out["post_age_hours"], 30.0)
 
     def test_seeders_from_a_stored_search(self) -> None:
-        stored = TorrentSearch(best_match_title="x", best_match_seeders=12, best_match_size=2 * 1024 ** 3)
+        stored = TorrentSearch(best_match_title="Some.Film.1080p", best_match_seeders=12, best_match_size=2 * 1024 ** 3)
         out = _costly({"seeders", "size_gb"}, session=_Session(_Rows(first=stored)), size_known=False)
         self.assertEqual(out["seeders"], 12)
         self.assertEqual(out["size_gb"], 2.0)
@@ -1362,7 +1362,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
                 return _Rows([("Other Thing Entirely",)], scalar=4)
 
         resp = mock.Mock(json=lambda: {"server_state": {"free_space_on_disk": 2 * 1024 ** 3}})
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.1080p", seeders=3, size=1024 ** 3)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Show.S01.1080p", seeders=3, size=1024 ** 3)])
         jellyfin = mock.Mock(has_tmdb_id=mock.AsyncMock(return_value=False))
         fetched = LinkedFetch(TorrentFileTests().multi(), "u", provider=None, torrent_id="1")
         with (
