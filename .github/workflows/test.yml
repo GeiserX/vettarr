@@ -7,6 +7,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -48,9 +49,7 @@ jobs:
         run: uv python install ${{ matrix.python }}
 
       - name: Install the project
-        run: |
-          uv venv --python ${{ matrix.python }}
-          uv pip install -e .
+        run: uv sync --locked --python ${{ matrix.python }}
 
       - name: Tests
         env:
@@ -96,3 +95,79 @@ jobs:
       - name: Logs
         if: failure()
         run: docker compose logs --no-color
+
+  browser:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: vettarr
+          POSTGRES_PASSWORD: vettarr
+          POSTGRES_DB: vettarr
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U vettarr -d vettarr"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.15"
+          enable-cache: false
+
+      - name: Install Python and the project
+        run: |
+          uv python install 3.12
+          uv sync --locked --python 3.12
+
+      - name: Build stylesheet
+        run: scripts/build-css.sh
+
+      - name: Install Playwright and axe-core
+        run: |
+          TOOLS="$RUNNER_TEMP/browser-tools"
+          npm install --prefix "$TOOLS" --save-exact playwright@1.64.0 axe-core@4.14.0
+          PLAYWRIGHT_BROWSERS_PATH="$TOOLS/browsers" "$TOOLS/node_modules/.bin/playwright" install --with-deps chromium
+
+      - name: Run browser and accessibility checks
+        env:
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: vettarr
+          POSTGRES_PASSWORD: vettarr
+          POSTGRES_DB: vettarr
+          WEB_PORT: "4861"
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/browser-tools"
+          export PLAYWRIGHT_BROWSERS_PATH="$TOOLS/browsers" NODE_PATH="$TOOLS/node_modules"
+          export CONFIG_PATH="$PWD/config.yaml"
+
+          .venv/bin/vettarr demo-seed
+          .venv/bin/vettarr demo-seed --config > config.yaml
+
+          password="$(openssl rand -hex 12)"
+          WEB_PASSWORD_HASH="$(printf '%s\n' "$password" | .venv/bin/vettarr web hash-password)"
+          export WEB_PASSWORD_HASH
+          export VETTARR_PASSWORD="$password"
+
+          .venv/bin/vettarr web serve > "$RUNNER_TEMP/web.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          status() { curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$WEB_PORT$1" || true; }
+          until [ "$(status /login)" = 200 ] || [ "$SECONDS" -ge 30 ]; do sleep 1; done
+          [ "$(status /login)" = 200 ]
+
+          node scripts/checks.js --base "http://127.0.0.1:$WEB_PORT"
+          node scripts/axe.js --base "http://127.0.0.1:$WEB_PORT" \
+            /login / /item/5 /review /policy /setup /stats /activity
+
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/web.log" || true

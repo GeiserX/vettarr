@@ -1802,5 +1802,28 @@ class SenderMigrationTests(unittest.TestCase):
         self.assertEqual(len(ScriptDirectory.from_config(cfg).get_heads()), 1)
 
 
+class TelegramStartLogTests(unittest.TestCase):
+    def test_start_logs_connected_with_nothing_personal_at_any_level(self) -> None:
+        import logging
+
+        with mock.patch.object(telegram_reader, "TelegramClient", mock.MagicMock()):
+            ingester = telegram_reader.TelegramIngester([])
+        ingester.client = SimpleNamespace(
+            start=mock.AsyncMock(),
+            get_me=mock.AsyncMock(return_value=SimpleNamespace(first_name="AccountOwner", id=987654321)),
+        )
+        self.addCleanup(ingest.set_resolved_chats, None)
+        previous = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, previous)
+        with mock.patch.object(telegram_reader.settings, "_config", config()), \
+                self.assertLogs(telegram_reader.log, level="DEBUG") as logs:
+            asyncio.run(ingester.start())
+        self.assertEqual(logs.output, ["INFO:vettarr.ingester.telegram_reader:Telethon connected"])
+        for line in logs.output:
+            self.assertNotIn("AccountOwner", line)
+            self.assertNotIn("987654321", line)
+
+
 if __name__ == "__main__":
     unittest.main()
