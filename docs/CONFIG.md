@@ -577,7 +577,7 @@ Every decision made under a scope ends with a reason of kind `scope` naming it. 
 Value shapes:
 
 - severity: `none` < `mild` < `moderate` < `severe` (case-insensitive)
-- certification: `COUNTRY:rating`, e.g. `US:NC-17`, `GB:18`. `at_least` orders the ratings of one country; a title with no rating in that country is missing data, not a pass
+- certification: `COUNTRY:rating`, e.g. `US:NC-17`, `GB:18`. `at_least` orders the ratings of one country; a title with no rating in that country is missing data, not a pass. `config check` warns about a threshold the app cannot order. When TMDB lists several ratings for a country, the rules read all of them: `at_least` takes the strictest one it can order, `any_of` hits when any is listed, and `none_of` hits only when none is. The item page and the bot show the strictest
 - resolution: `480p`, `576p`, `720p`, `1080p`, `2160p`
 - time: `HH:MM`; `between` may cross midnight (`['23:00', '06:00']`)
 - number: int or float
@@ -661,7 +661,7 @@ Each decided item keeps, beside the 0.11 columns (`auto_decision`, `auto_reasons
 - `reasons`: a list of `{kind, rule, text}`. Kinds: `rule` (a rule hit; `rule` is its id), `missing` and `unavailable` (a rule that could not be checked), `notify`, `duplicate`, `identity`, `type`, `setting`, `shadow`, `expired` (waited `max_wait_hours`), `clear` (what an approval rested on), `scope` (the scope the decision was made under, last among the decision's reasons, with `delivery` reasons added later after it; `rule` is the scope's id), `delivery` (added after the decision: `not delivered`, `already in the library`, `delivered by title`, `sent on a person's approval`, and `rejected:` with what the rejection did at the target).
 - `policy_version`: the first 12 hex characters of a SHA-256 over the `policy` block.
 - `policy_outcome`: what the policy decided (`approve`, `review`, `reject`, `wait`), which under `shadow` or `off` is not what was done.
-- `signals`: the snapshot the decision read, including the per-severity vote breakdown, genre ids, certifications by country and the book verdict.
+- `signals`: the snapshot the decision read, including the per-severity vote breakdown, genre ids, certifications by country (the strictest in `certification`, every one in `_certifications`) and the book verdict.
 
 Rows decided before this have none of these. Their `auto_reasons` read as reasons of kind `legacy`, which the re-run never takes. Two of them it does take, the two reviews 0.11 made for a setting alone: "auto-approval is switched off" reads as `setting`, and "<type> is not in the auto-approve list" as `type`.
 

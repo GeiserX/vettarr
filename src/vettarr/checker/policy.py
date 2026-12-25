@@ -54,10 +54,12 @@ A signal snapshot is a JSON-ready mapping, signal name to value:
 - ``{"missing": "why"}`` or no key at all: the data is not in
 - ``{"unavailable": "<integration>"}``: the integration that feeds it is off
 
-plus four keys starting with ``_`` that are not signals: ``_duplicate``
+plus five keys starting with ``_`` that are not signals: ``_duplicate``
 (what this item duplicates), ``_identity`` (``{"ok": bool, "text": str}``,
-whether the TMDB match is the title), ``_no_title`` and ``_released_on``
-(the first day anyone could watch it).
+whether the TMDB match is the title), ``_no_title``, ``_released_on``
+(the first day anyone could watch it) and ``_certifications``
+(``{"US": ["R", "PG-13"], ...}``, every rating a country lists, where
+``certification`` holds the strictest; the rules read them all).
 """
 
 from __future__ import annotations
@@ -73,7 +75,7 @@ from typing import Any
 
 from vettarr.checker.content_rules import IDENTITY_UNCONFIRMED
 from vettarr.config.schema import Condition, Policy, Rule, Scope, TypePolicy
-from vettarr.config.signals import MEDIA_TYPES, RESOLUTIONS, SEVERITIES, SIGNALS
+from vettarr.config.signals import MEDIA_TYPES, RESOLUTIONS, SEVERITIES, SIGNALS, certification_rank
 
 APPROVE = "approve"
 REVIEW = "review"
@@ -108,6 +110,8 @@ META_IDENTITY = "_identity"
 META_NO_TITLE = "_no_title"
 #: The first day anyone could watch the title, ``YYYY-MM-DD`` (TMDB).
 META_RELEASED_ON = "_released_on"
+#: Country -> every distinct rating TMDB lists for it.
+META_CERTIFICATIONS = "_certifications"
 
 AUTO_APPROVE_OFF = "auto-approval is switched off"
 # How the reason of a decision made under a scope starts; the scope's id follows.
@@ -124,22 +128,6 @@ _FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY})
 
 _SEVERITY_RANK = {name: n for n, name in enumerate(SEVERITIES)}
 _RESOLUTION_RANK = {name: n for n, name in enumerate(RESOLUTIONS)}
-
-# Rating scales, mildest first, for `certification: {at_least: CC:rating}`.
-# A country not here, or a rating not on its scale, cannot be ordered, and
-# the rule then counts as missing data for that item.
-CERTIFICATION_SCALES: dict[str, tuple[str, ...]] = {
-    "US": ("G", "TV-Y", "TV-Y7", "TV-G", "PG", "TV-PG", "PG-13", "TV-14", "R", "TV-MA", "NC-17", "X"),
-    "GB": ("U", "PG", "12A", "12", "15", "18", "R18"),
-    "ES": ("A", "APTA", "TP", "7", "10", "12", "13", "16", "18", "X"),
-    "DE": ("0", "6", "12", "16", "18"),
-    "FR": ("U", "TP", "10", "12", "16", "18"),
-    "IT": ("T", "6+", "14+", "18+"),
-    "NL": ("AL", "6", "9", "12", "14", "16", "18"),
-    "BR": ("L", "10", "12", "14", "16", "18"),
-    "CA": ("G", "PG", "14A", "18A", "R", "A"),
-    "AU": ("G", "PG", "M", "MA15+", "R18+", "X18+"),
-}
 
 
 @dataclass(frozen=True)
@@ -263,15 +251,6 @@ def _share(breakdown: Mapping[str, Any] | None, threshold: str, above: bool) -> 
     return inside / total if total > 0 else None
 
 
-def _cert_rank(country: str, rating: str) -> int | None:
-    scale = CERTIFICATION_SCALES.get(country.upper())
-    if scale is not None:
-        folded = [s.upper() for s in scale]
-        if rating.upper() in folded:
-            return folded.index(rating.upper())
-    return None
-
-
 def _split_cert(value: str) -> tuple[str, str]:
     country, _, rating = value.partition(":")
     return country.strip().upper(), rating.strip()
@@ -356,7 +335,8 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
 def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]]) -> Outcome:
     if not isinstance(value, Mapping):
         return None, "certification: no data"
-    certs = {str(k).upper(): str(v) for k, v in value.items() if v}
+    # Country -> its ratings: one as stored, or every one TMDB lists.
+    certs = {str(k).upper(): [str(r) for r in (v if isinstance(v, list) else [v])] for k, v in value.items() if v}
     op = rule.operator
     if op == "at_least":
         country, rating = _split_cert(rule.value)
@@ -364,14 +344,16 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
         if have is None:
             # No rating in the rule's country says nothing about the title.
             return None, f"certification: none for {country}"
-        rank, line = _cert_rank(country, have), _cert_rank(country, rating)
-        if rank is None or line is None:
-            return None, f"certification: {country}:{have} cannot be ordered against {rating}"
-        return rank >= line, f"certification: {country}:{have}"
+        line = certification_rank(country, rating)
+        ranked = [(rank, r) for r in have if (rank := certification_rank(country, r)) is not None]
+        if not ranked or line is None:
+            return None, f"certification: {country}:{have[-1]} cannot be ordered against {rating}"
+        rank, strictest = max(ranked)
+        return rank >= line, f"certification: {country}:{strictest}"
     wanted = [_split_cert(v) for v in _words(rule.value, lists)]
     if not wanted:
         return False, ""
-    found = [f"{c}:{certs[c]}" for c, r in wanted if c in certs and certs[c].upper() == r.upper()]
+    found = [f"{c}:{have}" for c, r in wanted for have in certs.get(c, ()) if have.upper() == r.upper()]
     if op == "any_of":
         return (True, f"certification: {', '.join(found)}") if found else (False, "")
     named = {c for c, _ in wanted}
@@ -379,7 +361,7 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
         return None, f"certification: none for {', '.join(sorted(named))}"
     if found:
         return False, ""
-    shown = ", ".join(f"{c}:{certs[c]}" for c in sorted(named & set(certs)))
+    shown = ", ".join(f"{c}:{have}" for c in sorted(named & set(certs)) for have in certs[c])
     return True, f"certification: {shown} is none of the listed"
 
 
@@ -438,13 +420,22 @@ def check_rule(rule: Condition, value: Any, lists: Mapping[str, list[str]], min_
     return _check_terms(rule, value, lists)
 
 
+def _signal(name: str, signals: Mapping[str, Any]) -> Any:
+    """What a check reads: the signal, and for ``certification`` every rating kept beside it."""
+    value = signals.get(name)
+    every = signals.get(META_CERTIFICATIONS)
+    if name != "certification" or not isinstance(value, Mapping) or not isinstance(every, Mapping):
+        return value
+    return value if "missing" in value or "unavailable" in value else {**value, **every}
+
+
 def _condition(
     cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int
 ) -> tuple[bool | None, str, Condition | None]:
     """``check_condition``, plus the leaf whose missing data a missing outcome names."""
     if not cond.is_group:
         min_votes = cond.min_votes if cond.min_votes is not None else min_votes_default
-        hit, text = check_rule(cond, signals.get(cond.check), lists, min_votes)
+        hit, text = check_rule(cond, _signal(cond.check, signals), lists, min_votes)
         return hit, text, cond if hit is None else None
     # Every child is checked, none skipped: False settles `all` and True
     # settles `any` whatever a missing child would say, and the text needs

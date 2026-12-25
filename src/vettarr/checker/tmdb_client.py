@@ -10,6 +10,7 @@ from functools import cached_property
 import httpx
 
 from vettarr.config import settings
+from vettarr.config.signals import certification_rank
 from vettarr.models import MediaType
 from vettarr.searcher.tracker_guard import parse_retry_after
 
@@ -65,7 +66,10 @@ class TMDBResult:
     genres: list[str] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     plot: str | None = None
+    #: Country -> its strictest rating.
     certifications: dict[str, str] = field(default_factory=dict)
+    #: Country -> every distinct rating TMDB lists for it.
+    all_certifications: dict[str, list[str]] = field(default_factory=dict)
     #: TMDB genre ids, beside the localised names in `genres`. A rule names a
     #: genre by id so it reads the same whatever the language.
     genre_ids: list[int] = field(default_factory=list)
@@ -139,6 +143,22 @@ def _year_of(date_text: object) -> int | None:
 def _rating(value: object) -> str:
     """A rating without the spaces around it; "" when there is none."""
     return value.strip() if isinstance(value, str) else ""
+
+
+def _add_rating(ratings: dict[str, list[str]], country: str, value: object) -> None:
+    """Note one rating of a country. A blank one is skipped, a repeated one moves last."""
+    rating = _rating(value)
+    if rating:
+        ratings[country] = [r for r in ratings.get(country, []) if r != rating] + [rating]
+
+
+def _strictest(ratings: dict[str, list[str]]) -> dict[str, str]:
+    """Country -> the strictest rating its scale orders, or the last one when it orders none."""
+    out = {}
+    for country, listed in ratings.items():
+        ranked = [r for r in listed if certification_rank(country, r) is not None]
+        out[country] = max(ranked, key=lambda r: certification_rank(country, r)) if ranked else listed[-1]
+    return out
 
 
 def _status_of(exc: httpx.HTTPError) -> int | None:
@@ -333,14 +353,12 @@ class TMDBClient:
         genres = [g["name"] for g in data.get("genres", [])]
         keywords = [k["name"] for k in data.get("keywords", {}).get("keywords", [])]
 
-        certs: dict[str, str] = {}
+        ratings: dict[str, list[str]] = {}
         released: list[str] = []
         for rd in data.get("release_dates", {}).get("results", []):
             country = rd.get("iso_3166_1", "")
             for rel in rd.get("release_dates", []):
-                cert = _rating(rel.get("certification"))
-                if cert:
-                    certs[country] = cert
+                _add_rating(ratings, country, rel.get("certification"))
                 day = _day_of(rel.get("release_date"))
                 if day and rel.get("type") in _VIEWABLE_RELEASE_TYPES:
                     released.append(day)
@@ -356,7 +374,8 @@ class TMDBClient:
             genres=genres,
             keywords=keywords,
             plot=data.get("overview"),
-            certifications=certs,
+            certifications=_strictest(ratings),
+            all_certifications=ratings,
             countries=[
                 c.get("iso_3166_1") for c in data.get("production_countries", [])
                 if isinstance(c, dict) and c.get("iso_3166_1")
@@ -394,12 +413,9 @@ class TMDBClient:
         genres = [g["name"] for g in data.get("genres", [])]
         keywords = [k["name"] for k in data.get("keywords", {}).get("results", [])]
 
-        certs: dict[str, str] = {}
+        ratings: dict[str, list[str]] = {}
         for cr in data.get("content_ratings", {}).get("results", []):
-            country = cr.get("iso_3166_1", "")
-            rating = _rating(cr.get("rating"))
-            if rating:
-                certs[country] = rating
+            _add_rating(ratings, cr.get("iso_3166_1", ""), cr.get("rating"))
 
         result = TMDBResult(
             tmdb_id=tmdb_id,
@@ -412,7 +428,8 @@ class TMDBClient:
             genres=genres,
             keywords=keywords,
             plot=data.get("overview"),
-            certifications=certs,
+            certifications=_strictest(ratings),
+            all_certifications=ratings,
             countries=[c for c in data.get("origin_country", []) if isinstance(c, str)],
             runtime=_int(next(iter(data.get("episode_run_time") or []), None)),
             adult=data.get("adult") if isinstance(data.get("adult"), bool) else None,
