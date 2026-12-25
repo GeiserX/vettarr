@@ -180,13 +180,15 @@ async def _run(cfg: Config, started: list[tuple[str, str]]) -> list[str]:
     from vettarr import ingest
     from vettarr.bot.handlers import create_bot_app
     from vettarr.ingester.telegram_reader import TelegramIngester
-    from vettarr.pipeline import process_queue
+    from vettarr.pipeline import process_queue, requeue_unfinished
     from vettarr.scheduler import Scheduler
     from vettarr.search_jobs import run_search_jobs
     from vettarr.web.app import create_web_app
 
     pipeline_queue: asyncio.Queue[int] = asyncio.Queue()
     ingest.set_queue(pipeline_queue)
+    # Before anything new arrives: the last process's queue is gone.
+    await requeue_unfinished()
 
     ingester: TelegramIngester | None = None
     if "userbot" in names:

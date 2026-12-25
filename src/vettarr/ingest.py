@@ -670,8 +670,9 @@ async def read(
 # ---------------------------------------------------------------------------
 
 _queue: asyncio.Queue[int] | None = None
-# The items `add` put on the queue in this process. The queue is in memory, so
-# an item that is not here and still waits for the pipeline is in no queue.
+# The items this process has in hand: on the queue, being worked on, or between
+# two tries. The queue is in memory, so an item that is not here and still waits
+# for the pipeline is in no queue.
 _added: set[int] = set()
 
 
@@ -680,6 +681,18 @@ def set_queue(queue: asyncio.Queue[int] | None) -> None:
     global _queue
     _queue = queue
     _added.clear()
+
+
+def enqueue(item_id: int) -> None:
+    """Hand an item to the pipeline, unless this process has it in hand already."""
+    if _queue is not None and item_id not in _added:
+        _added.add(item_id)
+        _queue.put_nowait(item_id)
+
+
+def release(item_id: int) -> None:
+    """The pipeline is done with the item: a poll may queue it again if it is still undecided."""
+    _added.discard(item_id)
 
 
 async def _existing(message: Incoming) -> int | None:
@@ -724,9 +737,8 @@ async def add(values: dict) -> int | None:
     item exists already, by its message or by its ``origin_key``.
     """
     item_id = await _insert(values)
-    if item_id is not None and _queue is not None:
-        _added.add(item_id)
-        _queue.put_nowait(item_id)
+    if item_id is not None:
+        enqueue(item_id)
     return item_id
 
 
@@ -741,7 +753,7 @@ async def add_again(item_id: int, status: ItemStatus) -> bool:
     this process did not queue was left by a process that is gone, or was
     written by one that has no pipeline (the web UI on its own). It starts
     again from the top, while it is still in ``status`` and no operation
-    holds it. An item this process queued itself is the pipeline's already,
+    holds it. An item this process has in hand is the pipeline's already,
     and is left alone; so is every item where there is no queue.
     """
     if _queue is None or item_id in _added:
@@ -756,8 +768,7 @@ async def add_again(item_id: int, status: ItemStatus) -> bool:
         found = moved.scalar_one_or_none() is not None
         await session.commit()
     if found:
-        _added.add(item_id)
-        _queue.put_nowait(item_id)
+        enqueue(item_id)
     return found
 
 
@@ -906,8 +917,8 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         _save_torrent(item_id, torrent)
     if unread is not None:
         await held_for_review(item_id)
-    elif problem is None and _queue is not None:
-        _queue.put_nowait(item_id)
+    elif problem is None:
+        enqueue(item_id)
     if source.kind == "bot":
         # What the message was read as and where from; never its text.
         events.emit(events.BOT_ADDED, item_id, title=values.get("title"), source=source.key, read_as=kind)

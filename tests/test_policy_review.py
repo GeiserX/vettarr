@@ -407,6 +407,7 @@ class EventsSurviveTests(unittest.TestCase):
             mock.patch.object(cli, "init_db", mock.AsyncMock()),
             mock.patch("vettarr.search_jobs.run_search_jobs", boom),
             mock.patch("vettarr.pipeline.process_queue", idle),
+            mock.patch("vettarr.pipeline.requeue_unfinished", mock.AsyncMock(return_value=0)),
             mock.patch("vettarr.scheduler.Scheduler", mock.Mock()),
             mock.patch("vettarr.searcher.search_service.init_trackers", mock.Mock()),
             mock.patch.object(events, "flush_all", flushed, create=True),
