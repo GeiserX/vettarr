@@ -27,7 +27,7 @@ Kinds:
 - ``declined``: a Seerr request was declined or removed there, or an
   AudioBookRequest request was removed there
 - ``match_set``: a person set the TMDB title of an item (payload: tmdb_id and
-  old_tmdb_id, the title and year of the one set, post_title); its ``decision`` follows
+  old_tmdb_id, title and year, old_title, post_title); its ``decision`` follows
 - ``webhook_test``: Seerr's or AudioBookRequest's test notification reached a
   ``seerr`` or ``abreq`` source's webhook (payload: source, and app for
   AudioBookRequest)

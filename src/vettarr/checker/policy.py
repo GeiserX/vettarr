@@ -12,7 +12,10 @@ How a decision is reached, in order:
    the item's source, sender and clock gives the type policies and rules
    below; otherwise the base policy. Every reason list ends with the scope
    that decided.
-2. A duplicate of something already settled goes to a person.
+2. A TMDB match a person set goes to a person when what would download is
+   the post's own torrent and the post seems to name another title: in every
+   mode, because the type, the rules and the ratings all speak of the title
+   that was set. Then a duplicate of something already settled goes to a person.
 3. The type policy: ``always`` approves, ``never`` goes to a person. So
    does a type in mode ``rules`` that no rule applies to: nothing was
    checked, and nothing unchecked is approved.
@@ -54,9 +57,10 @@ A signal snapshot is a JSON-ready mapping, signal name to value:
 - ``{"missing": "why"}`` or no key at all: the data is not in
 - ``{"unavailable": "<integration>"}``: the integration that feeds it is off
 
-plus five keys starting with ``_`` that are not signals: ``_duplicate``
+plus six keys starting with ``_`` that are not signals: ``_duplicate``
 (what this item duplicates), ``_identity`` (``{"ok": bool, "text": str}``,
-whether the TMDB match is the title), ``_no_title``, ``_released_on``
+whether the TMDB match is the title), ``_match_set`` (the title a person set
+as the match), ``_no_title``, ``_released_on``
 (the first day anyone could watch it) and ``_certifications``
 (``{"US": ["R", "PG-13"], ...}``, every rating a country lists, where
 ``certification`` holds the strictest; the rules read them all).
@@ -698,8 +702,16 @@ def evaluate(
         return Decision(outcome, (*reasons, *under), version)
 
     duplicate = signals.get(META_DUPLICATE)
-    if duplicate:
-        return done(REVIEW, Reason(DUPLICATE, None, str(duplicate)))
+    copy = (Reason(DUPLICATE, None, str(duplicate)),) if duplicate else ()
+    identity = signals.get(META_IDENTITY)
+    doubted = isinstance(identity, Mapping) and not identity.get("ok")
+    another = (
+        Reason(IDENTITY, None, IDENTITY_UNCONFIRMED), Reason(IDENTITY, None, str(identity.get("text") or "")),
+    ) if doubted else ()
+    if doubted and signals.get(META_MATCH_SET):
+        return done(REVIEW, *another, *copy)
+    if copy:
+        return done(REVIEW, *copy)
 
     tp = type_policy(policy, media_type, scope)
     if tp.mode == "always":
@@ -719,13 +731,8 @@ def evaluate(
         SIGNALS[leaf.check].group in ("title", "parents_guide") or leaf.check in _TMDB_RECORD_SIGNALS
         for rule in rules for leaf in rule.leaves()
     )
-    identity = signals.get(META_IDENTITY)
-    if reads_title and isinstance(identity, Mapping) and not identity.get("ok"):
-        return done(
-            REVIEW,
-            Reason(IDENTITY, None, IDENTITY_UNCONFIRMED),
-            Reason(IDENTITY, None, str(identity.get("text") or "")),
-        )
+    if reads_title and doubted:
+        return done(REVIEW, *another)
 
     min_votes_default = policy.min_votes if policy.min_votes is not None else default_min_votes
     raw_signals = signals

@@ -85,7 +85,8 @@ REACTIONS = {"download": "\U0001f44d", "reject": "\U0001f44e"}
 _MAGNET = re.compile(r"magnet:\?[^\s<>\"']+", re.IGNORECASE)
 _URL = re.compile(r"https?://\S+")
 _IMDB = re.compile(r"imdb\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?title/(tt\d{5,})", re.IGNORECASE)
-_TMDB = re.compile(r"themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
+# The whole host: one that only ends in it, or has it in its path, names no title.
+_TMDB = re.compile(r"(?:(?<![\w.@/-])|(?<=://))(?:www\.)?themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
 _TVDB_ID = re.compile(
     r"thetvdb\.com/(?:\?\S*?\bid=(\d+)|(?:dereferrer/)?series/(\d+)(?:[/?#\s]|$))", re.IGNORECASE
 )

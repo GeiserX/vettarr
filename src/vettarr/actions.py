@@ -16,17 +16,18 @@ same rows the same way.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 from sqlalchemy import and_, or_, select, update
 
 from vettarr import delivery, dryrun, ingest, retry
-from vettarr.checker.policy import unread_torrent
+from vettarr.checker.policy import META_MATCH_SET, unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
@@ -256,16 +257,32 @@ async def _without_title(item_ids: list[int]) -> dict[int, str]:
     }
 
 
-async def approve(item_id: int) -> ActionResult:
-    """Queue the item for the worker, which hands it to its `deliver` target."""
+CARD_CHANGED = "This item has changed. Open it again."
+#: What `approve` takes for "nobody was shown a card that is kept".
+_ANY = object()
+
+
+async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
+    """Queue the item for the worker, which hands it to its `deliver` target.
+
+    ``card_match`` is for a card that stays in a chat: the TMDB id a person
+    had set when it was sent, or None. It approves the title it showed, so
+    nothing is approved once a person set another one.
+    """
     if message := (await _without_title([item_id])).get(item_id):
         return ActionResult(item_id=item_id, status=Status.BUSY, message=message)
     async with async_session() as session:
-        row = (await session.execute(_approve_statement([item_id]))).one_or_none()
+        statement = _approve_statement([item_id])
+        if card_match is not _ANY:
+            shown = MediaItem.signals[META_MATCH_SET]["id"].as_integer().is_not_distinct_from(card_match)
+            statement = statement.where(shown)
+        row = (await session.execute(statement)).one_or_none()
         if row is None:
             item = await session.get(MediaItem, item_id)
             if item is None:
                 return _not_found(item_id)
+            if card_match is not _ANY and (item.status in REVIEWABLE_STATUSES or _may_match(item)):
+                return ActionResult(item_id=item_id, status=Status.BUSY, message=CARD_CHANGED)
             return ActionResult(item_id=item_id, status=Status.BUSY, message=_not_approvable(item))
         await delivery.forget_marks(session, [item_id])
         await session.commit()
@@ -758,6 +775,13 @@ async def rerun(item_id: int) -> ActionResult:
 
 _KIND = {MediaType.MOVIE: ("movie", "film"), MediaType.SERIES: ("tv", "series")}
 _BARE_ID = re.compile(r"[0-9]+")
+#: A title's page on TMDB and nothing around it: this field names one title.
+_TITLE_PAGE = re.compile(
+    r"(?:https?://)?(?:www\.)?themoviedb\.org/(?:[a-z]{2}(?:-[a-z]{2})?/)?"
+    r"(?:(?P<movie>movie)|tv)/(?P<id>[0-9]+)(?:-[\w%.~-]*)?(?(movie)|(?:/season/[0-9]+)?)/?"
+    r"(?:\?[\w%&=.~-]*)?(?:#[\w%.~-]*)?",
+    re.IGNORECASE,
+)
 _LINK_MAX_CHARS = 500
 #: The id column is an int4: TMDB has no title past it, and the database no room.
 _TMDB_ID_MAX = 2**31 - 1
@@ -772,6 +796,10 @@ MATCH_TMDB_SILENT = "TMDB did not answer, so nothing was changed. Try again in a
 MATCH_NOT_WAITING = "A match can only be set while the item waits for a decision. Nothing was changed."
 MATCH_MOVED = "This item changed in the meantime, so the match was not set. Look at it again."
 MATCH_NOT_RUN = "The item could not be checked on that title just now. Nothing was changed."
+MATCH_NOT_PUT_BACK = (
+    "The item could not be checked on that title, and the database did not answer to put it back. "
+    "That is done within the hour, before the next re-check."
+)
 
 
 def match_refusal(item: MediaItem) -> str | None:
@@ -795,13 +823,15 @@ def _asked_id(text: str, media_type: MediaType) -> tuple[int | None, str]:
     if len(text) > _LINK_MAX_CHARS:
         return None, MATCH_NOT_READ
     kind, called = _KIND[media_type]
-    link = ingest.tmdb_link(text)
-    if link is not None and link[0] != kind:
-        other = "series" if link[0] == "tv" else "film"
-        return None, f"That link is a {other} on TMDB, and this item is a {called}. Nothing was changed."
-    if link is None and not _BARE_ID.fullmatch(text):
+    if _BARE_ID.fullmatch(text):
+        return int(text), ""
+    page = _TITLE_PAGE.fullmatch(text)
+    if page is None:
         return None, MATCH_NOT_READ
-    return (link[1] if link is not None else int(text)), ""
+    if (kind == "movie") != bool(page["movie"]):
+        other = "film" if page["movie"] else "series"
+        return None, f"That link is a {other} on TMDB, and this item is a {called}. Nothing was changed."
+    return int(page["id"]), ""
 
 
 def _not_matchable(item: MediaItem) -> str:
@@ -829,7 +859,7 @@ async def set_match(item_id: int, text: str) -> ActionResult:
     the item exactly as it was. The claim then holds only for the status and
     the named id that were read first, so of two clicks one acts. What the
     title brings and the decision are written together (`decide_with_match`),
-    and a run that breaks off puts the item back.
+    and a run that breaks off, or whose request is cancelled, puts the item back.
     """
     from vettarr import pipeline
 
@@ -860,41 +890,52 @@ async def set_match(item_id: int, text: str) -> ActionResult:
     if not match.tmdb_id or not (match.title or match.original_title):
         return refused(unknown)
 
-    async with async_session() as session:
-        claimed = (
-            await session.execute(
-                update(MediaItem)
-                .where(
-                    MediaItem.id == item_id,
-                    MediaItem.status == before,
-                    MediaItem.named_tmdb_id.is_not_distinct_from(named_before),
-                    _undecided(),
-                )
-                .values(status=ItemStatus.CHECKING, error_message=OP_RECHECK)
-                .returning(MediaItem.id)
-            )
-        ).one_or_none()
-        if claimed is None:
-            now = await session.get(MediaItem, item_id, populate_existing=True)
-            if now is None:
-                return _not_found(item_id)
-            return refused(MATCH_MOVED if _may_match(now) else _not_matchable(now), Status.BUSY)
-        await session.commit()
-
-    outcome = None
-    try:
-        outcome = await pipeline.decide_with_match(item_id, match)
-    except Exception:
-        log.exception("Item %d could not be decided on the match a person set", item_id)
-    if outcome is None:
+    async def put_back() -> bool:
         try:
             await _put_back(
                 item_id, before, error_before,
                 MediaItem.status == ItemStatus.CHECKING, MediaItem.error_message == OP_RECHECK,
             )
+            return True
         except Exception:
             log.exception("Item %d could not be put back; the next re-check does", item_id)
-            pipeline.give_back_later(item_id)
+            pipeline.give_back_later(item_id, before, error_before)
+            return False
+
+    outcome = None
+    try:
+        async with async_session() as session:
+            claimed = (
+                await session.execute(
+                    update(MediaItem)
+                    .where(
+                        MediaItem.id == item_id,
+                        MediaItem.status == before,
+                        MediaItem.named_tmdb_id.is_not_distinct_from(named_before),
+                        _undecided(),
+                    )
+                    .values(status=ItemStatus.CHECKING, error_message=OP_RECHECK)
+                    .returning(MediaItem.id)
+                )
+            ).one_or_none()
+            if claimed is None:
+                now = await session.get(MediaItem, item_id, populate_existing=True)
+                if now is None:
+                    return _not_found(item_id)
+                return refused(MATCH_MOVED if _may_match(now) else _not_matchable(now), Status.BUSY)
+            await session.commit()
+        outcome = await pipeline.decide_with_match(
+            item_id, match, was_held=before is ItemStatus.PENDING_REVIEW,
+        )
+    except asyncio.CancelledError:
+        # Shielded: a second cancellation must not leave it half way either.
+        await asyncio.shield(put_back())
+        raise
+    except Exception:
+        log.exception("Item %d could not be decided on the match a person set", item_id)
+    if outcome is None:
+        if not await asyncio.shield(put_back()):
+            return refused(MATCH_NOT_PUT_BACK)
         async with async_session() as session:
             now = await session.get(MediaItem, item_id)
         if now is None:

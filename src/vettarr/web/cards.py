@@ -364,6 +364,13 @@ class Card:
         )
 
     @property
+    def title_from(self) -> str:
+        """Whose word the title is, beside a torrent the post carried and approving adds as it is."""
+        if self.match_set:
+            return "the title is the one a person set, not what the post calls it"
+        return "the title is the name its sender gave it"
+
+    @property
     def can_set_match(self) -> bool:
         return self.can_rerun and actions.match_refusal(self.item) is None
 
@@ -710,11 +717,12 @@ def delivery_line(kind: str, payload: Mapping[str, Any]) -> str | None:
 
 
 def match_line(payload: Mapping[str, Any]) -> str:
-    """A ``match_set`` event as one line, with the old id and the new one."""
-    old = payload.get("old_tmdb_id")
+    """A ``match_set`` event as one line, with the old title and id and the new ones."""
+    old, old_title = payload.get("old_tmdb_id"), payload.get("old_title")
+    before = f"{_titled(old_title, None)}, TMDB {old}" if old_title else f"TMDB {old}"
     return (
-        f"A person set the TMDB match to {_titled(payload.get('title') or 'a title', payload.get('year'))}: "
-        f"TMDB {payload.get('tmdb_id')}, before {f'TMDB {old}' if old else 'none'}"
+        f"A person set the TMDB match to {_titled(payload.get('title') or 'a title', payload.get('year'))}, "
+        f"TMDB {payload.get('tmdb_id')}; before, {before if old else 'none'}"
     )
 
 

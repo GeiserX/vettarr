@@ -9,10 +9,9 @@ Every action answers with the panel as it is now and a toast, and announces
 from __future__ import annotations
 
 import json
-from html import escape
 
 from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from vettarr import actions
 from vettarr.web import cards
@@ -98,5 +97,5 @@ async def set_match(request: Request, item_id: ItemId, tmdb: str = Form("")):
     result = await actions.set_match(item_id, tmdb)
     if result.status is actions.Status.FAILED:
         # Nothing changed: the panel stays as it is, with what was typed still in the field.
-        return HTMLResponse(escape(result.message), status_code=422)
+        return PlainTextResponse(result.message, status_code=422)
     return await _answer(request, item_id, result)

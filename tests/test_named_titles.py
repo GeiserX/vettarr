@@ -43,6 +43,10 @@ from vettarr.web import cards
 logging.disable(logging.CRITICAL)
 
 NAMED, NAMESAKE, SHOW = 22, 11, 33
+WRONG_HOSTS = (
+    "https://evil.example/themoviedb.org/movie/%d", "https://notthemoviedb.org/movie/%d",
+    "https://not-themoviedb.org/movie/%d", "https://user@themoviedb.org/movie/%d",
+)
 FILM_LINK = f"https://www.themoviedb.org/movie/{NAMED}-harbour-light"
 SHOW_LINK = f"https://www.themoviedb.org/tv/{SHOW}"
 IMDB_LINK = "https://www.imdb.com/title/tt7654321/"
@@ -559,6 +563,21 @@ class MagnetTextTests(unittest.TestCase):
         )
         card = "Some Film (2024)\nDetails"
         self.assertEqual(self.read(card, entities[:2]), markdown.unparse(card, entities[:2]))
+
+
+class WrongHostTests(unittest.TestCase):
+    def test_only_tmdb_s_own_address_names_a_title(self) -> None:
+        """An address that only ends in the name, or has it in its path, is somebody else's page."""
+        for link in WRONG_HOSTS:
+            with self.subTest(link=link):
+                self.assertIsNone(ingest._id_link(link % NAMED))
+                self.assertIsNone(ingest.tmdb_link(link % NAMED))
+        for text in (
+            FILM_LINK, f"themoviedb.org/movie/{NAMED}", f"TMDB:themoviedb.org/movie/{NAMED}", f"(www.themoviedb.org/movie/{NAMED})",
+            f"Harbour Light\nhttp://themoviedb.org/movie/{NAMED}?language=en",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(ingest._id_link(text), ("movie", str(NAMED)))
 
 
 if __name__ == "__main__":

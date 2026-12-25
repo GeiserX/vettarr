@@ -20,8 +20,8 @@ import test_no_request_lost as lost
 import test_web_foundation as web
 from sqlalchemy import select, update
 
-from vettarr import actions, delivery, events, ingest, pipeline, review, search_jobs
-from vettarr.checker import gather
+from vettarr import actions, delivery, events, ingest, notify, pipeline, review, search_jobs
+from vettarr.checker import gather, policy
 from vettarr.checker.content_rules import SET_BY_A_PERSON
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
@@ -30,10 +30,13 @@ from vettarr.config.schema import Config
 from vettarr.models import (
     OP_RECHECK,
     ContentCheck,
+    Download,
+    DownloadStatus,
     Event,
     ItemStatus,
     MediaItem,
     MediaType,
+    Recommendation,
     SeverityRating,
     TorrentSearch,
 )
@@ -42,9 +45,11 @@ from vettarr.web import cards
 from vettarr.web.routes import stats
 
 S = ItemStatus
+REJECT, NEUTRAL = Recommendation.REJECT, Recommendation.NEUTRAL
 REAL_CHECK = pipeline._run_content_check
 WRONG, RIGHT, FLAGGED, SHOW = 11, 22, 44, 33
 POST = "Harbour Light (2024) 1080p WEB-DL x264-GRP\n4.2 GB"
+LINKED = {"external_links": ["https://tracker-a.example/details.php?id=5"]}
 MAGNET = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Harbour.Light.2024.1080p.WEB-DL.x264-GRP"
 
 
@@ -65,9 +70,16 @@ RECORDS = {
 }
 
 
-def config(outcome: str = "review", *, deliver: str = "qbittorrent", auto: str = "on") -> Config:
+def config(
+    outcome: str = "review", *, deliver: str = "qbittorrent", auto: str = "on", mode: str = "rules", notify: bool = False,
+) -> Config:
     return Config.model_validate({
-        "sources": [{"key": "club", "kind": "userbot", "chat": -1, "direct_adds": "anyone"}],
+        "sources": [{"key": "club", "kind": "userbot", "chat": -1, "direct_adds": "anyone", "notify_on_review": notify}],
+        "providers": [{
+            "key": "tracker-a", "base_url": "https://tracker-a.example", "auth": {"from": "cookie_file", "cookie_file": "/nonexistent/cookies.txt"},
+            "links": [{"pattern": r"details\.php\?id=(?P<id>\d+)", "download_url": "{base}/download.php?id={id}",
+                       "examples": [{"url": "https://tracker-a.example/details.php?id=5", "id": "5"}]}],
+        }],
         "integrations": {
             "tmdb": {"api_key": "k"},
             "prowlarr": {"enabled": "on", "url": "http://prowlarr.invalid", "api_key": "k"},
@@ -75,7 +87,7 @@ def config(outcome: str = "review", *, deliver: str = "qbittorrent", auto: str =
         "deliver": {"movie": deliver, "series": deliver},
         "policy": {
             "auto_approve": auto,
-            "types": {t: {"mode": "rules", "when_data_missing": "review"} for t in ("movie", "series")},
+            "types": {t: {"mode": mode, "when_data_missing": "review"} for t in ("movie", "series")},
             "rules": [{"id": "words", "check": "keyword", "matches_any": ["list-a-word"], "on_hit": outcome}],
         },
     })
@@ -145,8 +157,8 @@ class SetMatchCase(lost.DatabaseCase):
             session.add(TorrentSearch(
                 media_item_id=item_id, best_match_title="Harbour.Lights.Forever.1999.1080p-GRP", result_count=1,
                 prowlarr_results=[{"title": "Harbour.Lights.Forever.1999.1080p-GRP"}],
-                # Not the database's clock, which may be ahead of this one.
-                searched_at=datetime.now(timezone.utc) - timedelta(hours=1),
+                # The database's clock may be ahead of this one.
+                searched_at=datetime.now(timezone.utc) + timedelta(minutes=1),
             ))
             await session.commit()
         return item_id
@@ -191,6 +203,7 @@ class RefusalTests(SetMatchCase):
             ("", "not a TMDB link"), ("Copper Moon", "not a TMDB link"), ("-22", "not a TMDB link"), ("22.5", "not a TMDB link"),
             ("https://www.imdb.com/title/tt0000022/", "not a TMDB link"), ("\u0662\u0662", "not a TMDB link"),
             ("https://www.themoviedb.org/movie/" + "9" * 5000, "not a TMDB link"),
+            ("https://evil.example/themoviedb.org/movie/22", "not a TMDB link"),
             (f"https://www.themoviedb.org/tv/{SHOW}", "That link is a series on TMDB, and this item is a film"),
             ("999", "TMDB knows no film with the id 999"), ("0", "TMDB knows no film"), (str(2**31), "TMDB knows no film"),
         ):
@@ -231,6 +244,39 @@ class RefusalTests(SetMatchCase):
             with self.subTest(said=said, **{k: str(v) for k, v in values.items()}):
                 await self.assert_refused(await self.mismatched(**values), str(RIGHT), said)
         self.assertEqual(self.paths, [])
+
+    async def test_every_way_tmdb_writes_a_title_s_address_is_read(self) -> None:
+        for media_type, wanted, texts in (
+            (MediaType.MOVIE, RIGHT, (
+                "22", " 22 ", "themoviedb.org/movie/22", "http://themoviedb.org/movie/22", "HTTPS://WWW.TheMovieDB.org/movie/22/",
+                "https://www.themoviedb.org/es/movie/22", "https://www.themoviedb.org/en-US/movie/22-copper-moon",
+                "https://www.themoviedb.org/movie/22-luna-de-%C3%B1?language=es-ES", "https://www.themoviedb.org/movie/22#facts",
+            )),
+            (MediaType.SERIES, SHOW, (
+                "https://www.themoviedb.org/tv/33", "www.themoviedb.org/pt-BR/tv/33-harbour-watch/season/2",
+                "https://www.themoviedb.org/tv/33/season/0?language=en",
+            )),
+        ):
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(actions._asked_id(text, media_type), (wanted, ""))
+
+    async def test_an_address_that_is_not_a_title_s_page_there_is_refused(self) -> None:
+        for text in (
+            "https://evil.example/themoviedb.org/movie/22", "https://notthemoviedb.org/movie/22",
+            "javascript:themoviedb.org/movie/22", "ftp://themoviedb.org/movie/22", "https://themoviedb.org@evil.example/movie/22",
+            "https://themoviedb.org.evil.example/movie/22", "https://m.themoviedb.org/movie/22", "see themoviedb.org/movie/22",
+            "https://www.themoviedb.org/movie/22 https://www.themoviedb.org/movie/44",
+            "https://www.themoviedb.org/movie/22?next=https://www.themoviedb.org/movie/44",
+            "https://www.themoviedb.org/movie/22/season/1", "https://www.themoviedb.org/movie/22x",
+            "https://www.themoviedb.org/person/22", "https://www.themoviedb.org/movie/\u0662\u0662",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(actions._asked_id(text, MediaType.MOVIE), (None, actions.MATCH_NOT_READ))
+
+    async def test_a_record_with_no_name_is_no_title(self) -> None:
+        with mock.patch.dict(RECORDS, {"/movie/77": {"id": 77, "title": "", "original_title": None}}):
+            await self.assert_refused(await self.mismatched(), "77", "TMDB knows no film with the id 77")
 
     async def test_the_match_it_was_already_given(self) -> None:
         item_id = await self.mismatched()
@@ -288,6 +334,7 @@ class ChosenTests(SetMatchCase):
     async def test_nothing_of_the_old_title_is_left(self) -> None:
         self.use(config("review"))
         item_id = await self.mismatched()
+        old_search = (await actions.latest_search(item_id)).id
         await actions.set_match(item_id, str(FLAGGED))
         item, check = await self.row(item_id), await self.check(item_id)
         self.assertEqual((item.title, item.year, item.named_tmdb_id), ("Amber Lantern", 2020, FLAGGED))
@@ -303,6 +350,8 @@ class ChosenTests(SetMatchCase):
         self.assertEqual([r["kind"] for r in item.reasons], ["rule"])
         self.assertNotIn("qBittorrent", item.error_message)
         self.assertEqual(len(await self.everything(item_id)), 2, "the search for the old title is gone")
+        # So is what a release list still in a chat offers.
+        self.assertFalse((await actions.grab(item_id, old_search, 0)).ok)
         left = json.dumps([item.reasons, item.auto_reasons, item.signals, item.error_message])
         self.assertNotIn("Harbour Lights Forever", left)
 
@@ -353,10 +402,16 @@ class ChosenTests(SetMatchCase):
         )
         self.assertEqual(
             cards.describe(events.MATCH_SET, payload),
-            "A person set the TMDB match to \u201cCopper Moon\u201d (2019): TMDB 22, before TMDB 11",
+            "A person set the TMDB match to \u201cCopper Moon\u201d (2019), TMDB 22; before, "
+            "\u201cHarbour Lights Forever\u201d, TMDB 11",
+        )
+        sent = notify.message({"kind": events.MATCH_SET, "payload": payload})
+        self.assertEqual(
+            (sent["title"], sent["body"]),
+            ("vettarr: TMDB match set", "Copper Moon (2019), TMDB 22, instead of Harbour Lights Forever, TMDB 11"),
         )
         row = Event(kind=events.MATCH_SET, at=lost.LONG_AGO, item_id=item_id, payload=payload)
-        self.assertIn("TMDB 22, before TMDB 11.", stats.log_row(row).text)
+        self.assertIn("\u201cHarbour Lights Forever\u201d, TMDB 11.", stats.log_row(row).text)
 
     async def test_the_item_says_who_set_it_and_what_the_post_says(self) -> None:
         self.use(config(auto="shadow"))
@@ -429,6 +484,102 @@ class ChosenTests(SetMatchCase):
         item_id = await self.mismatched(raw_text=MAGNET)
         await actions.set_match(item_id, str(RIGHT))
         self.assertEqual((await self.row(item_id)).status, S.APPROVED)
+
+    async def test_the_posts_own_torrent_holds_it_in_every_mode(self) -> None:
+        """No rule reads the title, or none is asked at all: what downloads is still the post's."""
+        no_title_rule = config()
+        no_title_rule.policy.rules = no_title_rule.policy.model_validate({
+            "rules": [{"id": "big", "check": "size_gb", "at_least": 500, "on_hit": "review"}],
+        }).rules
+        for name, cfg in (("always", config(mode="always")), ("rules", config()), ("no title rule", no_title_rule)):
+            for own, values in (("magnet this post carries", {"raw_text": MAGNET}), ("torrent this post links to", LINKED)):
+                with self.subTest(mode=name, own=own):
+                    self.use(cfg)
+                    item_id = await self.mismatched(**values)
+                    await actions.set_match(item_id, str(RIGHT))
+                    item = await self.row(item_id)
+                    await self.delete(item_id)
+                    self.assertEqual(item.status, S.PENDING_REVIEW)
+                    self.assertIn(f"the {own} is downloaded as it is", " ".join(item.auto_reasons))
+
+    async def test_it_stays_held_when_a_recheck_finds_tmdb_down(self) -> None:
+        self.use(config(mode="always"))
+        item_id = await self.mismatched(raw_text=MAGNET)
+        await actions.set_match(item_id, str(RIGHT))
+        await self.set(item_id, status=S.AWAITING_DATA)
+        self.down = 503
+        with mock.patch("vettarr.checker.tmdb_client._RETRY_PAUSE", 0.0):
+            await pipeline.recheck_waiting_items()
+        self.assertEqual((await self.row(item_id)).status, S.PENDING_REVIEW)
+
+    async def test_a_torrent_left_from_an_earlier_try_is_not_taken_up_for_the_new_title(self) -> None:
+        """An add that was never answered, then a search by hand: the item is held with that add still noted."""
+        item_id = await self.mismatched(reviewed_at=lost.LONG_AGO)
+        async with self.session() as session:
+            session.add(Download(
+                media_item_id=item_id, status=DownloadStatus.PENDING, qbittorrent_hash="a" * 40, created_torrent=True,
+            ))
+            await session.commit()
+        await actions.set_match(item_id, str(RIGHT))
+        [ref] = await search_jobs._claim_approved_items(5)
+        with mock.patch.object(search_jobs.qbittorrent, "holds", mock.AsyncMock(return_value=True)):
+            self.assertFalse(await search_jobs._attach(ref))
+        self.assertEqual((await self.row(item_id)).status, S.SEARCHING)
+
+    async def test_the_flag_the_bot_reads_is_the_new_decision_s(self) -> None:
+        self.use(config(auto="shadow"))
+        for tmdb_id, before, after in ((RIGHT, REJECT, NEUTRAL), (FLAGGED, NEUTRAL, REJECT)):
+            with self.subTest(tmdb_id=tmdb_id):
+                item_id = await self.mismatched(auto_recommendation=before)
+                await actions.set_match(item_id, str(tmdb_id))
+                self.assertEqual((await self.row(item_id)).auto_recommendation, after)
+                # Rerun policy writes through the same place.
+                await self.set(item_id, auto_recommendation=before)
+                self.assertTrue((await actions.rerun(item_id)).ok)
+                self.assertEqual((await self.row(item_id)).auto_recommendation, after)
+                await self.delete(item_id)
+
+    async def test_the_reviewers_are_told_of_an_item_that_is_held_only_now(self) -> None:
+        for status, values, told in (
+            (S.PENDING_REVIEW, {}, False), (S.AWAITING_DATA, {}, True), (S.REJECTED, {"policy_outcome": "reject"}, True),
+        ):
+            with self.subTest(status=status.value):
+                item_id = await self.mismatched(status, **values)
+                self.held.reset_mock()
+                lost.drain()
+                await actions.set_match(item_id, str(FLAGGED))
+                self.assertEqual((await self.row(item_id)).status, S.PENDING_REVIEW)
+                self.assertEqual([c.args for c in self.held.await_args_list], [(item_id,)] if told else [])
+                self.assertEqual(events.NEEDS_YOU in [k for k, _ in lost.drain()], told)
+
+    async def test_a_card_approves_only_the_title_it_showed(self) -> None:
+        self.use(config(auto="shadow"))
+        item_id = await self.mismatched()
+        await actions.set_match(item_id, str(RIGHT))
+        for shown in (None, FLAGGED):
+            result = await actions.approve(item_id, card_match=shown)
+            self.assertEqual((result.status, result.message), (actions.Status.BUSY, "This item has changed. Open it again."))
+            self.assertEqual((await self.row(item_id)).status, S.PENDING_REVIEW)
+        self.assertTrue((await actions.approve(item_id, card_match=RIGHT)).ok)
+        # Approved since: that is what the old card is told, not to open it again.
+        self.assertEqual((await actions.approve(item_id, card_match=None)).message, "This item is already approved.")
+        untouched = await self.mismatched()
+        self.assertTrue((await actions.approve(untouched, card_match=None)).ok)
+
+    async def test_a_match_tmdb_had_found_too_is_said_so(self) -> None:
+        self.use(config(auto="shadow"))
+        item_id = await self.mismatched()
+        await actions.set_match(item_id, str(WRONG))
+        card = cards.Card(await self.row(item_id), await self.check(item_id))
+        self.assertIn("TMDB 11, which TMDB had found too.", card.match_set)
+        self.assertNotIn("instead of", card.match_set)
+
+    async def test_a_match_a_person_set_is_not_said_to_be_tmdb_s(self) -> None:
+        item_id = await self.mismatched(raw_text=MAGNET)
+        await actions.set_match(item_id, str(RIGHT))
+        item = await self.row(item_id)
+        self.assertFalse(item.signals["_identity"]["ok"])
+        self.assertIsNone(cards.Card(item, await self.check(item_id)).doubted_match)
 
     async def test_the_words_of_the_post_are_read_without_its_own_title(self) -> None:
         self.use(config(auto="shadow"))
@@ -558,11 +709,51 @@ class RaceTests(SetMatchCase):
         self.assertTrue((await actions.set_match(item_id, str(RIGHT))).ok)
         self.assertEqual(self.paths, [f"/movie/{RIGHT}"])
 
+    async def test_a_cancelled_request_puts_the_item_back(self) -> None:
+        for status, values in ((S.PENDING_REVIEW, {}), (S.REJECTED, {"policy_outcome": "reject"})):
+            for step in ("_check_duplicate", "_last_look"):
+                with self.subTest(status=status.value, step=step):
+                    item_id = await self.mismatched(status, **values)
+                    before, stop = await self.everything(item_id), lost.Stop()
+                    with mock.patch.object(pipeline, step, lambda *_a, stop=stop, **_k: stop()):
+                        running = asyncio.create_task(actions.set_match(item_id, str(RIGHT)))
+                        await asyncio.wait_for(stop.reached.wait(), 10)
+                        self.assertEqual((await self.row(item_id)).status, S.CHECKING)
+                        running.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await running
+                    self.assertEqual(await self.everything(item_id), before)
+
+    async def test_an_item_that_cannot_be_put_back_is_answered_and_put_back_by_the_next_recheck(self) -> None:
+        for status, values in ((S.PENDING_REVIEW, {}), (S.REJECTED, {"policy_outcome": "reject"})):
+            with self.subTest(status=status.value):
+                item_id = await self.mismatched(status, **values)
+                before = await self.everything(item_id)
+                gone = False
+
+                def sessions():
+                    if gone:
+                        raise ConnectionError("the database went away")
+                    return self.session()
+
+                async def breaks(*_args, **_kwargs):
+                    nonlocal gone
+                    gone = True
+                    raise ConnectionError("the database went away")
+
+                with mock.patch.object(actions, "async_session", sessions), mock.patch.object(pipeline, "_decide", breaks):
+                    result = await actions.set_match(item_id, str(RIGHT))
+                self.assertEqual((result.status, result.message), (actions.Status.FAILED, actions.MATCH_NOT_PUT_BACK))
+                self.assertEqual((await self.row(item_id)).status, S.CHECKING)
+                await pipeline.recheck_waiting_items()
+                self.assertEqual(await self.everything(item_id), before)
+
     async def test_a_restart_in_the_middle_leaves_the_old_title_whole(self) -> None:
         item_id = await self.mismatched()
         before = await self.everything(item_id)
         with (
             mock.patch.object(pipeline, "_check_duplicate", mock.AsyncMock(side_effect=asyncio.CancelledError)),
+            mock.patch.object(actions, "_put_back", mock.AsyncMock()),  # Nothing runs after the process is gone.
             self.assertRaises(asyncio.CancelledError),
         ):
             await actions.set_match(item_id, str(RIGHT))
@@ -573,6 +764,50 @@ class RaceTests(SetMatchCase):
         self.assertEqual(after[1:], before[1:])
         self.assertEqual((after[0]["title"], after[0]["named_tmdb_id"], after[0]["signals"]),
                          (before[0]["title"], None, before[0]["signals"]))
+
+
+class PolicyOrderTests(unittest.TestCase):
+    """Where the hold stands among the policy's branches, on signals alone."""
+
+    ANOTHER = {"_identity": {"ok": False, "text": "the magnet is downloaded as it is"}}
+    SET = {"_match_set": {"id": RIGHT}}
+
+    def decide(self, cfg: Config, **signals) -> policy.Decision:
+        return policy.evaluate(SimpleNamespace(media_type=MediaType.MOVIE, created_at=None), signals, cfg.policy)
+
+    def test_a_match_a_person_set_is_held_before_every_other_branch(self) -> None:
+        for mode in ("always", "never", "rules"):
+            for signals in ({}, {"_no_title": True}, {"keyword": ["list-a-word"]}, {"_duplicate": "Already here: x"}):
+                with self.subTest(mode=mode, signals=signals):
+                    decided = self.decide(config("reject", mode=mode), **self.ANOTHER, **self.SET, **signals)
+                    self.assertEqual(decided.outcome, policy.REVIEW)
+                    self.assertEqual([r.kind for r in decided.reasons[:2]], [policy.IDENTITY] * 2)
+                    # A copy is still said, after it.
+                    self.assertEqual([r.text for r in decided.reasons[2:]], list(signals.get("_duplicate", ()) and ["Already here: x"]))
+
+    def test_without_one_the_order_is_what_it_was(self) -> None:
+        for mode, signals, outcome, kind in (
+            ("always", {}, policy.APPROVE, policy.TYPE), ("never", {}, policy.REVIEW, policy.TYPE),
+            ("rules", {}, policy.REVIEW, policy.IDENTITY), ("always", {"_duplicate": "x"}, policy.REVIEW, policy.DUPLICATE),
+        ):
+            with self.subTest(mode=mode, signals=signals):
+                decided = self.decide(config(mode=mode), **self.ANOTHER, **signals)
+                self.assertEqual((decided.outcome, decided.reasons[0].kind), (outcome, kind))
+        agreed = self.decide(config(mode="always"), **self.SET, _identity={"ok": True, "text": "x"})
+        self.assertEqual(agreed.outcome, policy.APPROVE)
+
+
+class NotifyTests(unittest.TestCase):
+    def test_the_message_names_what_the_title_was_before(self) -> None:
+        new = {"title": "Copper Moon", "year": 2019, "tmdb_id": 22, "post_title": "Harbour Light"}
+        for old, said in (
+            ({"old_tmdb_id": 11, "old_title": None}, "instead of a title with no name, TMDB 11"),
+            ({"old_tmdb_id": None}, "for a post read as Harbour Light"),
+            ({"old_tmdb_id": 22, "old_title": "Copper Moon"}, "which TMDB had found too"),
+        ):
+            with self.subTest(old=old):
+                body = notify.message({"kind": "match_set", "payload": {**new, **old}})["body"]
+                self.assertEqual(body, f"Copper Moon (2019), TMDB 22, {said}")
 
 
 class PageTests(web.WebCase):
@@ -613,10 +848,23 @@ class PageTests(web.WebCase):
             with self.subTest(**{k: str(v) for k, v in values.items()}):
                 self.assertNotIn(offered, self.page(**values))
 
+    def test_the_title_beside_a_post_s_own_torrent_is_the_person_s(self) -> None:
+        chosen = {"id": RIGHT, "title": "Copper Moon", "year": 2019, "was": WRONG, "post_title": "Harbour Light", "post_year": 2024}
+        for signals, said in (
+            ({}, "the title is the name its sender gave it"), ({"_match_set": chosen}, "the title is the one a person set"),
+        ):
+            with self.subTest(said=said), mock.patch.object(runtime, "_config", config()):
+                self.sign_in()
+                shown = self.load_detail.return_value = self.detail(signals=signals)
+                shown.card.direct_add = "magnet"
+                self.assertIn(f"Nothing is searched, and {said}", self.get("/item/1").text)
+
     def test_a_refusal_is_a_sentence_and_leaves_the_field_as_typed(self) -> None:
         self.sign_in()
-        answer, _ = self.send(actions.ActionResult(1, actions.Status.FAILED, "TMDB <b>did not answer"))
-        self.assertEqual((answer.status_code, answer.text), (422, "TMDB &lt;b&gt;did not answer"))
+        # The toast shows the answer's text as it is: plain text, so an apostrophe stays one and a tag is no tag.
+        answer, _ = self.send(actions.ActionResult(1, actions.Status.FAILED, "The title's <b>page"))
+        self.assertEqual((answer.status_code, answer.text), (422, "The title's <b>page"))
+        self.assertTrue(answer.headers["content-type"].startswith("text/plain"))
         answer, _ = self.send(actions.ActionResult(1, actions.Status.BUSY, "Moved."))
         self.assertEqual(answer.status_code, 409)
 
