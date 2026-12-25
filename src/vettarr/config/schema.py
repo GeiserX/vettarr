@@ -781,6 +781,16 @@ class ReleaseWords(Block):
     format_tags: list[ReleaseWord] = Field(
         default_factory=lambda: ["mp3", "m4a", "m4b", "epub", "pdf", "mobi", "azw", "azw3", "cbr", "cbz"],
     )
+    # The words a bracket that names an edition is made of: "(2nd Edition)".
+    # When Open Library has nothing under the whole title, it is asked once
+    # more without such a bracket.
+    edition_tags: list[ReleaseWord] = Field(
+        default_factory=lambda: [
+            r"/(?:english|spanish|french|german|italian|portuguese|japanese|korean|catalan)\s+edition/",
+            r"/(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth)\s+edition/",
+            r"/(?:revised|updated|expanded|unabridged)(?:\s+edition)?/",
+        ],
+    )
 
 
 # --- notify, web, telegram -------------------------------------------------
@@ -1038,6 +1048,12 @@ def warnings(cfg: Config) -> list[tuple[Loc, str]]:
                 (("providers", n, "keep_alive"), "jitter_minutes is not below every_minutes, so many waits are "
                  "cut to the 1-minute floor and the visits come back to back; keep the jitter below the interval")
             )
+    google = cfg.integrations.google_books
+    if google is not None and google.enabled and not google.api_key:
+        out.append(
+            (("integrations", "google_books"), "google_books has no api_key, and the quota shared by requests "
+             "without one is usually spent, so its lookups fail with http 429; add a free API key")
+        )
     delivered = {target for target in cfg.deliver.values() if target != "none"}
     takers = [name for name in ("qbittorrent", "radarr", "sonarr") if cfg.integrations.enabled(name)]
     if takers and not cfg.deliver:

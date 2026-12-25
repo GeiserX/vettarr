@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 
 from vettarr.config.schema import ReleaseWords
@@ -49,6 +49,9 @@ _RESULT_LIMIT = 5
 # punctuation and an article, while a different book by the same author lands
 # far below it. Anything under the line is handed to a human, not guessed at.
 MATCH_THRESHOLD = 0.85
+# Comparing long texts is slow. A longer full title than this is matched only
+# when it is exactly the one asked for.
+_LONGEST_COMPARED = 300
 
 # One request every two seconds to any single host, across every worker thread.
 _MIN_INTERVAL = 2.0
@@ -72,13 +75,15 @@ _MULTI_SPACE = re.compile(r"\s{2,}")
 _AUTHOR_SEP = re.compile(r"\s+[-–—]\s+")
 
 # A parenthetical or bracket that holds nothing but file formats, like
-# "(MP3)" or "[EPUB, PDF]". Left in the title, it gives Open Library zero
-# records even for a book it holds. A parenthetical with any other word in it
-# ("(1871)", "(Revised edition)") is part of the title. The words are
-# `release_words.format_tags`, so a group's own tag ("(MP3-Narrated)") is a
+# "(MP3)" or "[EPUB, PDF]", or nothing but an edition, like "(2nd Edition)".
+# Left in the title, it gives Open Library zero records even for a book it
+# holds. A parenthetical with any other word in it ("(1871)", "(Study Guide)")
+# is part of the title. The words are `release_words.format_tags` and
+# `release_words.edition_tags`, so a group's own tag ("(MP3-Narrated)") is a
 # line of its config, not of this file.
 DEFAULT_FORMAT_TAGS: tuple[str, ...] = tuple(ReleaseWords().format_tags)
-_FORMAT_JOIN = r"(?:\s*[-,/+&]\s*|\s+(?:y|and)\s+|\s+)"
+DEFAULT_EDITION_TAGS: tuple[str, ...] = tuple(ReleaseWords().edition_tags)
+_TAG_JOIN = r"(?:\s*[-,/+&]\s*|\s+(?:y|and)\s+|\s+)"
 
 
 def _word_source(word: str) -> str:
@@ -89,12 +94,18 @@ def _word_source(word: str) -> str:
 
 
 @functools.lru_cache(maxsize=8)
-def _format_tag(words: tuple[str, ...]) -> re.Pattern[str] | None:
+def _bracket_of(words: tuple[str, ...]) -> re.Pattern[str] | None:
     sources = [_word_source(word) for word in words if word.strip()]
     if not sources:
         return None
     one = "(?:" + "|".join(sources) + ")"
-    return re.compile(rf"[(\[]\s*{one}(?:{_FORMAT_JOIN}{one})*\s*[)\]]", re.IGNORECASE)
+    return re.compile(rf"[(\[]\s*{one}(?:{_TAG_JOIN}{one})*\s*[)\]]", re.IGNORECASE)
+
+
+def _without(words: Iterable[str], text: str) -> str:
+    """The text without the brackets made only of these words."""
+    tag = _bracket_of(tuple(words))
+    return _MULTI_SPACE.sub(" ", tag.sub(" ", text) if tag else text).strip()
 
 
 def fold(text: str) -> str:
@@ -117,6 +128,112 @@ def similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
+# What ``similarity`` cannot see: letters of other scripts, numbers, and what a
+# bracket says. Each has to agree on its own, and a doubt is no match.
+
+_LATIN_ACCENT = re.compile(r"([a-z])[\u0300-\u036f]+")
+_NOT_WORD = re.compile(r"[\W_]")
+_TOKEN = re.compile(r"[^\W_]+|[^\w\s'’]")
+_BRACKET = re.compile(r"[(\[].*", re.DOTALL)
+_MARKERS = tuple("part parte pt volume volumen vol tome tomo book libro number numero no".split())
+_NUMBER_WORDS = tuple(frozenset(words.split()) for words in (
+    "one uno first primer primero primera", "two dos second segundo segunda",
+    "three tres third tercer tercero tercera", "four cuatro fourth cuarto cuarta",
+    "five cinco fifth quinto quinta", "six seis sixth sexto sexta",
+    "seven siete seventh septimo septima", "eight ocho eighth octavo octava",
+    "nine nueve ninth noveno novena", "ten diez tenth decimo decima",
+    "eleven once eleventh undecimo undecima", "twelve doce twelfth duodecimo duodecima",
+    "thirteen trece thirteenth", "fourteen catorce fourteenth", "fifteen quince fifteenth",
+    "sixteen dieciseis sixteenth", "seventeen diecisiete seventeenth", "eighteen dieciocho eighteenth",
+    "nineteen diecinueve nineteenth", "twenty veinte twentieth",
+))
+_ROMAN = re.compile(r"m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})")
+_YEAR = re.compile(r"[12]\d{3}")
+
+
+def _letters(text: str) -> str:
+    """Lowercase, and accent-free where the letter is Latin."""
+    text = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text).lower())
+    return unicodedata.normalize("NFC", _LATIN_ACCENT.sub(r"\1", text))
+
+
+def _plain(text: str) -> str:
+    """``fold``, with the letters and vowel signs of every script kept."""
+    text = _NOT_WORD.sub(lambda m: m[0] if unicodedata.category(m[0])[0] == "M" else " ", _letters(text))
+    return " ".join(text.split())
+
+
+def _value(word: str) -> str | None:
+    """The number a word is, as digits: "2nd", "two", "segunda" and "ii" are "2"."""
+    if digits := re.search(r"\d+", word):
+        return digits[0].lstrip("0") or "0"
+    for n, names in enumerate(_NUMBER_WORDS, 1):
+        if word in names:
+            return str(n)
+    if not _ROMAN.fullmatch(word):
+        return None
+    values = [{"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}[c] for c in word]
+    return str(sum(-v if v < after else v for v, after in zip(values, [*values[1:], 0], strict=True)))
+
+
+def _numbers(title: str) -> tuple[str, ...]:
+    """The numbers a full title states, in order."""
+    found, before = [], ""
+    tokens = _TOKEN.findall(_letters(title))
+    for token, after in zip(tokens, [*tokens[1:], "."], strict=True):
+        if not token[0].isalnum():
+            continue
+        # One letter is a number in "Vol. V", "Part B", "Title V" and "Title V: More".
+        letter, marked = len(token) == 1 and token.isalpha(), before in _MARKERS
+        value = None if letter and not marked and after[0].isalnum() else _value(token)
+        if value or (letter and marked):
+            found.append(value or token)
+        before = token
+    return tuple(found)
+
+
+def _same_numbers(a: str, b: str) -> bool:
+    """A year counts only when both sides state one: it is often the edition's."""
+    na, nb = _numbers(a), _numbers(b)
+    if not (any(map(_YEAR.fullmatch, na)) and any(map(_YEAR.fullmatch, nb))):
+        na, nb = (tuple(n for n in side if not _YEAR.fullmatch(n)) for side in (na, nb))
+    return na == nb
+
+
+def _bracket_fits(title: str, other: str) -> bool:
+    """The other title has every word this one puts in a bracket, numbers apart."""
+    bracket = _BRACKET.search(title)
+    words = _plain(bracket[0]).split() if bracket else []
+    return {w for w in words if w not in _MARKERS and not _value(w)} <= set(_plain(other).split())
+
+
+def _main(title: str) -> str:
+    return _plain(_SUBTITLE_CUT.sub(" ", title))
+
+
+def _dropped(title: str) -> list[str]:
+    """The letters of the main title that ``fold`` drops."""
+    return [c for c in _main(title) if not c.isascii()]
+
+
+def _same_book(asked: str, listed: str) -> bool:
+    return (
+        similarity(asked, listed) >= MATCH_THRESHOLD
+        and _dropped(asked) == _dropped(listed)
+        and _same_numbers(asked, listed)
+        and _bracket_fits(asked, listed)
+        and _bracket_fits(listed, asked)
+    )
+
+
+def _joins(record: BookRecord, asked: str) -> bool:
+    """ "One book / Another book", "Título = Title": one whole part is the title asked."""
+    if record.subtitle or _SUBTITLE_CUT.search(record.title):
+        return False
+    parts = re.split(r" [/=] ", " ".join(record.title.split()))
+    return _plain(asked) in map(_plain, parts) and _same_numbers(asked, record.title)
+
+
 @dataclass(frozen=True)
 class BookQuery:
     """What we think the post is about.
@@ -128,28 +245,34 @@ class BookQuery:
     raw: str
     title: str
     author: str | None = None
+    #: The title without its edition brackets, when it has one.
+    bare: str | None = None
 
 
-def build_query(raw_title: str, format_tags: Iterable[str] | None = None) -> BookQuery:
+def build_query(
+    raw_title: str, format_tags: Iterable[str] | None = None, edition_tags: Iterable[str] | None = None,
+) -> BookQuery:
     """Split "Title - Author", which is the order the group writes.
 
     Backwards for a long time, which put the author in the title field and
-    searched catalogues for a person's name. ``format_tags`` are the words a
-    bracket of file formats is made of; ``None`` is the English default.
+    searched catalogues for a person's name. ``format_tags`` and
+    ``edition_tags`` are the words a bracket of file formats or of an edition
+    is made of; ``None`` is the English default.
     """
     raw = (raw_title or "").strip()
-    tag = _format_tag(DEFAULT_FORMAT_TAGS if format_tags is None else tuple(format_tags))
-    text = _MULTI_SPACE.sub(" ", tag.sub(" ", raw) if tag else raw).strip()
+    text = _without(DEFAULT_FORMAT_TAGS if format_tags is None else format_tags, raw)
     # The *last* separator, because a title may carry one of its own
     # ("Sobrevivi. El gran incendio, 1871 - Nombre Ejemplo") while the author
     # is always what comes after the final one.
+    title, author = text, None
     separators = list(_AUTHOR_SEP.finditer(text))
     if separators:
         cut = separators[-1]
-        title, author = text[: cut.start()].strip(), text[cut.end():].strip()
-        if title and author:
-            return BookQuery(raw=raw, title=title, author=author)
-    return BookQuery(raw=raw, title=text, author=None)
+        left, right = text[: cut.start()].strip(), text[cut.end():].strip()
+        if left and right:
+            title, author = left, right
+    bare = _without(DEFAULT_EDITION_TAGS if edition_tags is None else edition_tags, title)
+    return BookQuery(raw=raw, title=title, author=author, bare=bare if bare != title else None)
 
 
 @dataclass
@@ -161,6 +284,11 @@ class BookRecord:
     languages: list[str] = field(default_factory=list)
     publishers: list[str] = field(default_factory=list)
     pages: int | None = None
+    subtitle: str = ""
+
+    @property
+    def full_title(self) -> str:
+        return f"{self.title}: {self.subtitle}" if self.subtitle else self.title
 
 
 @dataclass
@@ -173,7 +301,8 @@ class BookVerdict:
     languages: list[str] = field(default_factory=list)
     publishers: list[str] = field(default_factory=list)
     pages: int | None = None
-    #: Short reason when the lookup itself failed ("http 429", "timeout", ...).
+    #: Short reason when the lookup itself failed, with the catalogue
+    #: ("http 429 from Open Library", "timeout from Google Books", ...).
     error: str | None = None
 
 
@@ -203,17 +332,30 @@ def _authors_agree(query: BookQuery, record: BookRecord) -> bool:
     return False
 
 
+def _pick(records: list[BookRecord], asked: str) -> BookRecord | None:
+    key = _plain(asked)
+    if not key:
+        return None
+    exact = [r for r in records if _plain(r.full_title) == key]
+    rest = [r for r in records if r not in exact and max(len(asked), len(r.full_title)) <= _LONGEST_COMPARED]
+    others = [r for r in rest if _same_book(asked, r.full_title)]
+    one_other = len({_plain(r.full_title) for r in others}) == 1
+
+    if exact:
+        # An exact record without subjects is often a bare duplicate of the one
+        # other record, which has the title as asked and its subtitle apart.
+        apart = [r for r in others if one_other and _main(r.full_title) == key]
+        return next((r for r in (*exact, *apart) if r.subjects), exact[0])
+    if joined := [r for r in rest if _joins(r, asked)]:
+        return joined[0]
+    # With two titles left, nothing says which one was meant.
+    return next((r for r in others if r.subjects), others[0]) if one_other else None
+
+
 def best_match(records: list[BookRecord], query: BookQuery) -> BookRecord | None:
-    """The closest record above the threshold, or None."""
-    best: BookRecord | None = None
-    best_score = 0.0
-    for record in records:
-        if not _authors_agree(query, record):
-            continue
-        score = similarity(record.title, query.title)
-        if score >= MATCH_THRESHOLD and score > best_score:
-            best, best_score = record, score
-    return best
+    """The one record that can be told to be the book asked for, or None."""
+    records = [r for r in records if _authors_agree(query, r)]
+    return _pick(records, query.title) or (_pick(records, query.bare) if query.bare else None)
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +417,10 @@ def _strings(value: object) -> list[str]:
     return [v.strip() for v in value if isinstance(v, str) and v.strip()]
 
 
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _pages(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
@@ -286,7 +432,7 @@ def _openlibrary_params(title: str, author: str | None) -> dict[str, str]:
     "Author - Title" string that the group posts returns zero results.
     """
     params = {"title": title,
-              "fields": "title,author_name,subject,language,publisher,number_of_pages_median",
+              "fields": "title,subtitle,author_name,subject,language,publisher,number_of_pages_median",
               "limit": str(_RESULT_LIMIT)}
     if author:
         params["author"] = author
@@ -317,6 +463,7 @@ def search_openlibrary(query: BookQuery) -> tuple[list[BookRecord], str | None]:
             languages=_strings(doc.get("language")),
             publishers=_strings(doc.get("publisher")),
             pages=_pages(doc.get("number_of_pages_median")),
+            subtitle=_text(doc.get("subtitle")),
         ))
     return records, None
 
@@ -353,8 +500,20 @@ def search_google_books(
             languages=_strings([info.get("language")]),
             publishers=_strings([info.get("publisher")]),
             pages=_pages(info.get("pageCount")),
+            subtitle=_text(info.get("subtitle")),
         ))
     return records, None
+
+
+def _failure(error: str | None, catalogue: str) -> str | None:
+    return f"{error} from {catalogue}" if error else None
+
+
+def _google_failure(error: str | None, api_key: str | None) -> str | None:
+    reason = _failure(error, "Google Books")
+    if error == "http 429" and not api_key:
+        return f"{reason}, whose shared quota is spent; set a free key in integrations.google_books.api_key"
+    return reason
 
 
 def _verdict_from(record: BookRecord) -> BookVerdict:
@@ -371,14 +530,17 @@ def _verdict_from(record: BookRecord) -> BookVerdict:
 
 def check_book_sync(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
+    edition_tags: Iterable[str] | None = None,
 ) -> BookVerdict:
-    query = build_query(raw_title, format_tags)
+    query = build_query(raw_title, format_tags, edition_tags)
     if not query.raw:
         return BookVerdict()
 
     records, error = search_openlibrary(query)
+    if query.bare and not records and error is None:
+        records, error = search_openlibrary(replace(query, title=query.bare))
     if _backs_off(error):
-        return BookVerdict(error=error)
+        return BookVerdict(error=_failure(error, "Open Library"))
 
     match = best_match(records, query)
     if match is not None and match.subjects:
@@ -388,7 +550,8 @@ def check_book_sync(
     google_records, google_error = search_google_books(query, google_api_key)
     if _backs_off(google_error):
         # A match we already hold beats an empty back-off report.
-        return _verdict_from(match) if match is not None else BookVerdict(error=google_error)
+        return _verdict_from(match) if match is not None else BookVerdict(
+            error=_google_failure(google_error, google_api_key))
 
     google_match = best_match(google_records, query)
     if google_match is not None and google_match.subjects:
@@ -398,11 +561,12 @@ def check_book_sync(
         return _verdict_from(match)
     if google_match is not None:
         return _verdict_from(google_match)
-    return BookVerdict(error=error or google_error)
+    return BookVerdict(error=_failure(error, "Open Library") or _google_failure(google_error, google_api_key))
 
 
 async def check_book(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
+    edition_tags: Iterable[str] | None = None,
 ) -> BookVerdict:
     """Classify a book by its catalogue subjects. Never raises."""
     try:
@@ -410,6 +574,7 @@ async def check_book(
         return await loop.run_in_executor(
             _executor, check_book_sync, raw_title, google_api_key,
             None if format_tags is None else tuple(format_tags),
+            None if edition_tags is None else tuple(edition_tags),
         )
     except Exception:
         log.exception("Book lookup failed for '%s'", raw_title)

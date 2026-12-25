@@ -422,7 +422,8 @@ class ProcessItemTests(unittest.TestCase):
         item = make_item(EBOOK_POST)
         lookup = mock.AsyncMock(return_value=BookVerdict())
         stub = settings_stub()
-        words = stub.config.release_words.model_copy(update={"format_tags": ["mp3", "narrated"]})
+        words = stub.config.release_words.model_copy(
+            update={"format_tags": ["mp3", "narrated"], "edition_tags": ["tapa dura"]})
         stub = Settings(stub.config.model_copy(update={"release_words": words}))
         session = FakeSession(item)
         with (
@@ -437,6 +438,7 @@ class ProcessItemTests(unittest.TestCase):
             asyncio.run(pipeline.process_item(item.id))
         lookup.assert_awaited_once()
         self.assertEqual(list(lookup.await_args.args[2]), ["mp3", "narrated"])
+        self.assertEqual(list(lookup.await_args.args[3]), ["tapa dura"])
 
 
 class NonMediaTests(unittest.TestCase):
