@@ -55,7 +55,7 @@ def create_web_app(ingester: PostActions | None, config: Config | None = None) -
     # Under /data/sessions, which the image declares a volume, so an upgrade keeps people signed in.
     gate = Gate(web, secret_file=Path("/data/sessions/web-session.key"))
     if gate.mode == NONE:
-        log.warning("The web UI has no auth: anyone who reaches the port can approve and reject")
+        log.warning("The web UI has no auth: anyone who reaches the port can approve, reject and change the settings")
     static = WEB_DIR / "static"
     if not (static / "app.css").exists():
         log.warning("%s is missing: the pages have no styles until scripts/build-css.sh runs", static / "app.css")

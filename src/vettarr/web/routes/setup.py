@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -33,8 +34,8 @@ from ruamel.yaml.comments import CommentedSeq
 from sqlalchemy import func, select
 from starlette.datastructures import FormData
 
-from vettarr import dryrun, events
-from vettarr.config.loader import ConfigError
+from vettarr import dryrun, events, private_file
+from vettarr.config.loader import ConfigError, has_reference, resolve
 from vettarr.config.schema import REQUEST_KINDS, Config, FormatProfile
 from vettarr.config.signals import MEDIA_TYPES
 from vettarr.config.writer import ConfigReadOnly
@@ -54,6 +55,9 @@ router = APIRouter()
 _WHOLE = re.compile(r"^-?\d+$")
 _SLUG = re.compile(r"[^a-z0-9]+")
 _INDEXED = re.compile(r"\[\d+\]$")
+# Several times the longest message Telegram sends, so no real post meets it.
+POST_LIMIT = 20_000
+_TOO_LONG = f"That is longer than any post: {POST_LIMIT} characters at most."
 
 
 # --- the simple blocks -----------------------------------------------------------
@@ -218,6 +222,7 @@ def card(
         }
         if item["kind"] == "secret":
             item["state"] = configfile.secret_state(raw)
+            item["clearing"] = posted is not None and f"{f.name}-clear" in posted
         elif f.kind != "bool" and configfile.reference(raw):
             # Written as ${VAR}: the environment decides it, and the page says so instead of a field.
             item["env"] = configfile.reference(raw)
@@ -242,7 +247,7 @@ def card(
     if block.path == "web":
         auth = state.config.web.auth if state.config.web is not None else None
         if auth is None:
-            facts.append(("Sign-in", "none: anyone who reaches the port can approve and reject", "bad"))
+            facts.append(("Sign-in", "none: anyone who reaches the port can approve, reject and change the settings", "bad"))
         elif auth.password_hash is not None:
             facts.append(("Sign-in", "a password", "ok"))
         else:
@@ -302,6 +307,53 @@ def apply_block(state: configfile.State, doc: Any, block: Block, data: FormData)
     if block.removable and not node:
         parent, _, key = block.path.rpartition(".")
         del (configfile.block(doc, parent) if parent else doc)[key]
+
+
+def _origin(url: Any) -> tuple[str, str, int | None] | None:
+    """Scheme, host and port of an address; None when there is none, or when two readers could disagree on it."""
+    text = str(url or "").strip()
+    if re.search(r"[\\\s\x00-\x1f]", text):
+        return None
+    try:
+        parts = urlsplit(text)
+        scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+        port = {"http": 80, "https": 443}.get(scheme) if parts.port is None else parts.port
+    except ValueError:
+        return None
+    return (scheme, host, port) if host else None
+
+
+def _moved_secrets(state: configfile.State, doc: Any, block: Block, data: FormData) -> dict[str, str]:
+    """An error for each stored secret ``doc`` would send to another address than the one it was entered for.
+
+    Anyone who reaches the page could otherwise point an integration at a
+    server of their own and have the app hand over the key. A typed ``${VAR}``
+    does not count as entering the secret: it takes no knowledge of it.
+    """
+    node = configfile.block(doc, block.path)
+    if node is None or not any(f.kind == "url" for f in block.fields):
+        return {}
+    url = str(node.get("url") or "")
+    if not url or url == str(state.raw(f"{block.path}.url") or ""):
+        return {}
+    # From the file, not the loaded config: that leaves out a ${VAR} address of an integration that is off.
+    was = _origin(resolve(state.raw(f"{block.path}.url")))
+    # An address with a variable in it is not known here, so it counts as another one.
+    if was is not None and was == _origin(url) and not has_reference(url):
+        return {}
+    errors = {}
+    for f in block.fields:
+        path = f"{block.path}.{f.name}"
+        if f.kind != "secret" or not configfile.secret_state(state.raw(path)) or node.get(f.name) is None:
+            continue
+        secret = str(node.get(f.name))
+        if has_reference(secret):
+            name = configfile.reference(secret)
+            source = f"${{{name}}}" if name else "the environment"
+            errors[path] = f"Address changed: edit config.yaml to move an integration whose secret comes from {source}."
+        elif not str(data.get(f.name) or "").strip():
+            errors[path] = "Address changed: enter this again to send it to the new address, or clear it."
+    return errors
 
 
 # --- sources -----------------------------------------------------------------------
@@ -659,7 +711,7 @@ def checklist(config: Config) -> list[dict[str, Any]]:
             (bool(config.policy.rules), "A rule",
              "No rule, so every item of a type decided by the rules is held for you.", "/policy"),
             (config.web is not None and config.web.auth is not None, "A sign-in for these pages",
-             "No web.auth, so anyone who reaches the port can approve and reject.", "#web"),
+             "No web.auth, so anyone who reaches the port can approve, reject and change the settings.", "#web"),
         )
     ]
 
@@ -760,7 +812,7 @@ def _done(request: Request, state: configfile.State, section: str):
 
 def _commit(state: configfile.State, doc: Any) -> dict[str, str]:
     """Validate ``doc`` and write it. The errors by path; empty when it was written."""
-    text, _, errors = configfile.validate(doc)
+    text, _, errors = configfile.validate(state, doc)
     if errors:
         return errors
     try:
@@ -799,8 +851,9 @@ async def save_block(request: Request, path: str):
     data = await request.form()
     doc = state.candidate()
     apply_block(state, doc, block, data)
+    moved = _moved_secrets(state, doc, block, data)
     try:
-        errors = _commit(state, doc)
+        errors = (configfile.validate(state, doc)[2] or moved) if moved else _commit(state, doc)
     except ConfigReadOnly as exc:
         return HTMLResponse(escape(str(exc)), status_code=409)
     if not errors:
@@ -897,6 +950,8 @@ async def test_parse(request: Request):
     text = str(data.get("text") or "")
     if not text.strip():
         return _line("Paste a post first.")
+    if len(text) > POST_LIMIT:
+        return _line(_TOO_LONG, False)
     source = str(data.get("source") or "") or None
     parsed = read_post(formats_for(config, source), text, config)
     return templates.TemplateResponse(request, "setup/_parsed.html", {"parsed": parsed})
@@ -993,7 +1048,7 @@ async def update_cookies(key: str, cookies_json: str = Form(...)):
         return _line(f"Dry run: the cookie file was not written. It would have held {held} cookies.")
     try:
         Path(cookie_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(cookie_path).write_text("\n".join(lines) + "\n")
+        private_file.write(cookie_path, lambda target: Path(target).write_text("\n".join(lines) + "\n"))
     except OSError as exc:
         return _line(f"The cookie file could not be written: {exc.strerror or type(exc).__name__}.", False)
     log.info("Cookies updated for %s (%d cookies written to %s)", name, len(cookies), cookie_path)
@@ -1061,7 +1116,9 @@ async def save_format(request: Request, key: str):
         except FormatCompileError as exc:
             form["problems"] = [str(exc)]
         else:
-            if values["sample"].strip():
+            if len(values["sample"]) > POST_LIMIT:
+                form["problems"] = [_TOO_LONG]
+            elif values["sample"].strip():
                 form["parsed"] = read_post([compiled], values["sample"], state.config)
             else:
                 form["problems"] = ["Paste a post to read first."]
