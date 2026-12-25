@@ -2195,6 +2195,20 @@ class MovedAddressTests(ConfigCase):
             self.assert_refused(self.save("integrations.radarr", url="http://elsewhere.example"), "radarr", MOVED)
             self.assertIn("HX-Redirect", self.save("integrations.radarr", url="http://service.example/x").headers)
 
+    def test_an_integration_that_is_off_is_turned_on_at_the_address_its_variable_names(self) -> None:
+        self.rewrite("  radarr:\n    enabled: false\n    url: http://service.example/${RADARR_BASE}\n    api_key: "
+                     + PROWLARR_VALUE + "\n")
+        with mock.patch.dict(os.environ, {"RADARR_BASE": "radarr"}):
+            self.assert_refused(self.save("integrations.radarr", enabled="1", url="http://elsewhere.example"), "radarr", MOVED)
+            resp = self.save("integrations.radarr", enabled="1", url="http://service.example/radarr")
+        self.assertIn("HX-Redirect", resp.headers)
+        self.assertEqual(self.written("integrations.radarr")["api_key"], PROWLARR_VALUE)
+
+    def test_an_address_whose_variable_is_not_set_is_no_address(self) -> None:
+        self.rewrite("  radarr:\n    enabled: false\n    url: http://service.example/${NO_SUCH_VARIABLE}\n    api_key: "
+                     + PROWLARR_VALUE + "\n")
+        self.assert_refused(self.save("integrations.radarr", enabled="1", url="http://service.example/"), "radarr", MOVED)
+
     def test_test_connection_ignores_what_the_form_holds(self) -> None:
         result = connections.Result(True, "Connected.")
         with mock.patch.object(connections, "test", mock.AsyncMock(return_value=result)) as test:

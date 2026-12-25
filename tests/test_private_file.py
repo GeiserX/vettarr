@@ -1,6 +1,8 @@
 """Files that hold a session: the owner's alone from the first byte, and replaced whole."""
 
+import contextlib
 import errno
+import logging
 import os
 import tempfile
 import unittest
@@ -88,6 +90,41 @@ class PrivateFileTests(unittest.TestCase):
                     mock.patch.object(private_file.tempfile, "mkstemp", side_effect=OSError(code, "no")):
                 self.write()
                 self.assertEqual((self.path.read_text(), self.mode()), ("new", 0o600))
+
+    @contextlib.contextmanager
+    def someone_else_s_mount(self):
+        """The file can be neither replaced nor tightened, only written."""
+        with mock.patch.object(private_file.os, "replace", side_effect=OSError(errno.EBUSY, "no")), \
+                mock.patch.object(private_file.os, "chmod", side_effect=OSError(errno.EPERM, "no")):
+            yield
+
+    def test_a_file_others_can_read_and_that_cannot_be_tightened_takes_no_session(self) -> None:
+        self.path.write_text("old")
+        for mode in (0o606, 0o660, 0o666):
+            with self.subTest(mode=oct(mode)):
+                self.path.chmod(mode)
+                with self.someone_else_s_mount(), self.assertRaises(OSError):
+                    self.write()
+                self.assertEqual((self.path.read_text(), os.listdir(self.dir)), ("old", ["cookies.txt"]))
+
+    def test_a_file_that_is_private_already_needs_no_chmod(self) -> None:
+        self.path.write_text("old")
+        self.path.chmod(0o600)
+        with self.someone_else_s_mount():
+            self.write()
+        self.assertEqual(self.path.read_text(), "new")
+
+    def test_a_session_that_cannot_be_saved_still_works_from_memory(self) -> None:
+        self.path.write_text("# Netscape HTTP Cookie File\n")
+        self.path.chmod(0o666)
+        client = Unit3dClient("https://tracker-a.example", str(self.path))
+        client.session.cookies.set("sid", "invented", domain="tracker-a.example")
+        self.addCleanup(logging.disable, logging.root.manager.disable)
+        logging.disable(logging.NOTSET)  # other test modules turn it off for the whole process
+        with self.someone_else_s_mount(), self.assertLogs("vettarr.searcher.unit3d_client", "WARNING") as logs:
+            client._save_cookies()
+        self.assertNotIn("invented", self.path.read_text() + "".join(logs.output))
+        self.assertEqual(client.session.cookies.get("sid"), "invented")
 
     def test_a_new_file_where_none_can_be_made_is_an_error(self) -> None:
         with mock.patch.object(private_file.tempfile, "mkstemp", side_effect=OSError(errno.EACCES, "no")):

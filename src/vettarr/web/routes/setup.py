@@ -35,7 +35,7 @@ from sqlalchemy import func, select
 from starlette.datastructures import FormData
 
 from vettarr import dryrun, events, private_file
-from vettarr.config.loader import ConfigError, has_reference
+from vettarr.config.loader import ConfigError, has_reference, resolve
 from vettarr.config.schema import REQUEST_KINDS, Config, FormatProfile
 from vettarr.config.signals import MEDIA_TYPES
 from vettarr.config.writer import ConfigReadOnly
@@ -336,7 +336,8 @@ def _moved_secrets(state: configfile.State, doc: Any, block: Block, data: FormDa
     url = str(node.get("url") or "")
     if not url or url == str(state.raw(f"{block.path}.url") or ""):
         return {}
-    was = _origin(getattr(_model(state.config, block.path), "url", None))
+    # From the file, not the loaded config: that leaves out a ${VAR} address of an integration that is off.
+    was = _origin(resolve(state.raw(f"{block.path}.url")))
     # An address with a variable in it is not known here, so it counts as another one.
     if was is not None and was == _origin(url) and not has_reference(url):
         return {}

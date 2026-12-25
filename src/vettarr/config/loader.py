@@ -168,6 +168,13 @@ def _expand(node: Any, loc: Loc, env: Mapping[str, str], missing: list[tuple[Loc
     return plain(node)
 
 
+def resolve(text: Any, env: Mapping[str, str] | None = None) -> str | None:
+    """One written value with ${VAR} replaced; None when a variable is not set."""
+    missing: list[tuple[Loc, str]] = []
+    value = _expand(text, (), os.environ if env is None else env, missing)
+    return None if missing or value is None else str(value)
+
+
 def has_reference(node: Any) -> bool:
     """Whether loading ``node`` reads the environment."""
     if isinstance(node, Mapping):

@@ -347,7 +347,7 @@ A list of trackers the operator has an account on. Each entry starts the provide
 | `base_url` | http(s) URL | required | |
 | `aliases` | list of hosts | `[]` | Other hosts of the same site, as `host` or `host:port`. Credentials and cookies are only ever sent to `base_url`'s host and these. |
 | `auth.from` | `prowlarr` \| `cookie_file` \| `login` | `prowlarr` | `prowlarr`: use the cookie in the matching Prowlarr indexer (needs `integrations.prowlarr`). `cookie_file`: a Netscape cookie file. `login`: log in with username and password, keeping the session in `cookie_file` when given, and in memory until the next restart when not. One login serves every later request until the session dies. |
-| `auth.cookie_file` | path | none | Required for `cookie_file`. |
+| `auth.cookie_file` | path | none | Required for `cookie_file`. The app saves it readable by its own user only, and replaces the file when it saves. A tool of yours that writes new cookies into this file must run as the same user as the app, or as root. |
 | `auth.username` / `auth.password` | string / secret | none | Required for `login`. |
 | `links` | list | `[]` | Turns a details link in a post into the exact torrent, with no search. |
 | `links[].pattern` | regex | required | Must compile and have a named group `(?P<id>...)`. An id is letters, digits, `-` and `_`. The id goes into the download URL and the thank request as it is, so a link whose `id` reads as anything else (a slash, a dot, a `?`) is ignored. Write the group as narrowly as the tracker's ids are (`\d+`, `[0-9a-f]{40}`). |
