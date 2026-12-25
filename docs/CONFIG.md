@@ -713,7 +713,7 @@ A book's signals come from a catalogue record, so the record must be the same bo
 - The author must agree, and so must the numbers in both full titles, subtitle included: `Part Two` is not `Part One`, and it is not a title with no number. `2`, `two`, `second` and `II` are one number, in English and Spanish. A year counts only when both titles state one.
 - A bracket that only one title has makes it another book: `(Study Guide)`, `(Graphic Novel)`. The exceptions are a number, which the rule above reads, and an edition in the title that was asked for.
 - The exact title comes first. Next comes a record that joins several titles with ` / ` or ` = `, when one of them is the exact title. Last comes a similar title, and only when no other similar title is left.
-- When the exact record has no subjects and one other record has the same title plus a subtitle, that record is used.
+- An exact record without subjects never takes those of a record with a subtitle, which can be a study guide. Google Books is asked instead, and without subjects there the book cannot be cleared.
 
 ### `notify`
 

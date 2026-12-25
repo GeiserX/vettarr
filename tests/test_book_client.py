@@ -514,19 +514,13 @@ class ChoiceTests(unittest.TestCase):
         self.assertIsNone(_pick(fire(""), fire("la "), fire("su ")))
         self.assertEqual(_pick(fire(""), fire("la "), fire("")), 1)
 
-    def test_an_exact_record_without_subjects_gives_way_to_one_other(self) -> None:
-        """A catalogue often lists a bare duplicate beside the full record."""
+    def test_an_exact_record_without_subjects_never_takes_another_record_s(self) -> None:
+        """One with a subtitle can be a study guide, whose subjects would clear the book."""
         bare = _listed("Crónica", ())
-        self.assertEqual(_pick("Crónica", bare, ("Crónica", "Las noches")), 1)
-        self.assertEqual(_pick("Crónica", ("Crónica", "Las noches"), bare), 0)
-        self.assertEqual(_pick("Crónica", bare, _listed("Crónica: Las noches", ())), 0)
-        self.assertEqual(_pick("Crónica", bare, "Crónica: Las noches", "Crónica: Los días"), 0)
-        self.assertEqual(_pick("Crónica", ("Crónica", "Part Two"), bare), 1)
-        self.assertEqual(_pick("Crónica", bare, ("Crónica", "Part Two"), ("Crónica", "Las noches")), 2)
-
-    def test_the_one_other_needs_the_main_title_asked(self) -> None:
-        self.assertEqual(_pick("Crónica: Los años", "Crónica: Las noches", _listed("Crónica: Los años", ())), 1)
-        self.assertEqual(_pick("Cronicas largas", "Crónica larga: Las noches", _listed("Cronicas largas", ())), 1)
+        for other in (("Crónica", "A Study Guide"), "Crónica: Las noches", ("Crónica", "Part Two")):
+            with self.subTest(other=other):
+                self.assertEqual(_pick("Crónica", bare, other), 0)
+                self.assertEqual(_pick("Crónica", other, bare), 1)
 
 
 class JoinedTitleTests(unittest.TestCase):

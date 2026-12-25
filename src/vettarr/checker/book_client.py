@@ -342,10 +342,8 @@ def _pick(records: list[BookRecord], asked: str) -> BookRecord | None:
     one_other = len({_plain(r.full_title) for r in others}) == 1
 
     if exact:
-        # An exact record without subjects is often a bare duplicate of the one
-        # other record, which has the title as asked and its subtitle apart.
-        apart = [r for r in others if one_other and _main(r.full_title) == key]
-        return next((r for r in (*exact, *apart) if r.subjects), exact[0])
+        # Never the subjects of a record with a subtitle: it can be a study guide.
+        return next((r for r in exact if r.subjects), exact[0])
     if joined := [r for r in rest if _joins(r, asked)]:
         return joined[0]
     # With two titles left, nothing says which one was meant.
