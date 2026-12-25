@@ -1023,6 +1023,19 @@ class QbtNameCacheTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(results, [["Some Torrent"]] * 3)
 
+    def test_an_empty_client_is_asked_once_and_one_that_fails_is_asked_again(self) -> None:
+        async def _three_in_a_row() -> list[list[str]]:
+            return [await pipeline._get_qbt_names() for _ in range(3)]
+
+        for answer, calls in (({"return_value": []}, 1), ({"side_effect": ConnectionError}, 3)):
+            with self.subTest(answer=answer), \
+                    mock.patch.object(pipeline, "_qbt_name_cache", []), \
+                    mock.patch.object(pipeline, "_qbt_cache_ts", float("-inf")), \
+                    mock.patch.object(pipeline, "_qbt_cache_lock", asyncio.Lock()), \
+                    mock.patch.object(pipeline._qbt, "list_all_names", mock.AsyncMock(**answer)) as asked:
+                self.assertEqual(asyncio.run(_three_in_a_row()), [[]] * 3)
+                self.assertEqual(asked.await_count, calls)
+
 
 class ScopeLookupTests(unittest.TestCase):
     """The scope is settled from the item before any lookup, and decides what is fetched."""

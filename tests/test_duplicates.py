@@ -252,6 +252,21 @@ class SameWorkTests(unittest.TestCase):
         self.both_ways(self.let_through, [
             (media_item(name, M), both[0]) for name in ("Dino", "海岸の物語", "Lumo 海岸の物語", "Lumo 2 架空の灯台", "架空の灯台 2")])
 
+    def test_a_number_or_an_article_is_not_a_name_two_scripts_share(self) -> None:
+        self.both_ways(self.let_through, [(media_item(a, M), media_item(b, M)) for a, b in (
+            ("Movie 2", "Кино 2"), ("Film 3", "映画 3"), ("A (日本語)", "A (한국어)"), ("The (海岸)", "The (등대)"))])
+        self.both_ways(self.held, [(media_item(a, M), media_item(b, M)) for a, b in (
+            ("Lumo (海岸)", "Lumo (등대)"), ("300", "300 (海岸)"), ("It (海岸)", "It"))])
+
+    def test_a_release_under_one_of_the_two_names_is_held(self) -> None:
+        for title in ("Up (架空の灯台)", "架空の灯台 (Up)"):
+            for name in ("Up.2024.1080p.WEB-DL-KITE", "架空の灯台.2024.1080p.WEB-DL-KITE"):
+                with self.subTest(title=title, name=name):
+                    self.assertIsNotNone(found(media_item(title, M, 2024), name))
+            self.assertIsNone(found(media_item(title, M, 2024), "Upward.2024.1080p.WEB-DL-KITE"))
+        # Brackets in the title's own script say something else about it.
+        self.assertIsNone(found(media_item("Up (Harbor)", M, 2024), "Up.2024.1080p.WEB-DL-KITE"))
+
     def test_what_was_held_before_still_is(self) -> None:
         self.held([
             (media_item("Harbor's Light", M, 2019), "Harbors.Light.2019.1080p.BluRay-KITE"),

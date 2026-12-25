@@ -575,12 +575,17 @@ async def film_of(title: str | None, media_type: MediaType, text: str | None) ->
     return None
 
 
+# What a link cannot hold, so the address before it has ended there: "<https://a>", "[IMDb](https://b".
+_ADDRESS_ENDS = re.compile(r"""[<>"|]|\]\(""")
+
+
 def _links(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
-    """Every link of one site in a text, but none that is only part of another address."""
+    """Every link of one site in a text, but none that is only part of another address, whole or not."""
     for m in pattern.finditer(text):
         before = text[:m.start()]
         run = "" if not before or before[-1].isspace() else before.rsplit(None, 1)[-1]
-        if run.endswith("://") or not ("/" in run or "?" in run):
+        lead = re.sub(r"https?://$", "", _ADDRESS_ENDS.split(run)[-1], flags=re.IGNORECASE)
+        if not ("://" in lead or "?" in lead or "#" in lead or "/" in lead.partition(".")[2]):
             yield m
 
 
@@ -1034,11 +1039,12 @@ async def add_direct(ref: ItemRef) -> str | None:
     """Add the item's own torrent, skipping the search.
 
     The ``.torrent`` it was sent with, or the magnet in its post. Returns
-    'downloading' or 'error' like the search does, and None when the item
+    'downloading' or 'error' like the search does, `HELD` when it is not the
+    torrent whose files the rules were read against, and None when the item
     carries no torrent of its own that it may use (``direct_add_of``), so the
     caller searches as before.
     """
-    from vettarr.searcher.search_service import qbittorrent, record_download
+    from vettarr.searcher.search_service import own_torrent_doubt, qbittorrent, record_download
 
     async with async_session() as session:
         item = await session.get(MediaItem, ref.id)
@@ -1053,6 +1059,8 @@ async def add_direct(ref: ItemRef) -> str | None:
             return None
         magnet = m.group(0)
 
+    if held := await own_torrent_doubt(ref, item, data, magnet):
+        return held
     if data is not None:
         add_result = await qbittorrent.add_torrent_file(data, ref.media_type)
     else:

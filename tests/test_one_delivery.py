@@ -490,7 +490,11 @@ class NoReleaseTests(OneDeliveryCase):
             "from before the daily asking": ({}, False),
             "waiting for its day": ({"retry_count": 100, "retry_after": retry.now() + timedelta(hours=5)}, False),
         }
-        ids = {name: await self.put(S.NO_MATCH, **values) for name, (values, _again) in cases.items()}
+        # A title of its own each: one that another post was approved for is not asked for.
+        ids = {
+            name: await self.put(S.NO_MATCH, **{"title": f"Film of {name}", "raw_text": f"Film of {name}", **values})
+            for name, (values, _again) in cases.items()
+        }
         await search_jobs._recover_interrupted_jobs()
         await delivery.ask_for_releases()
         for name, (values, again) in cases.items():
@@ -498,6 +502,8 @@ class NoReleaseTests(OneDeliveryCase):
                 item = await self.item(ids[name])
                 self.assertEqual(item.status, S.APPROVED if again else S.NO_MATCH)
                 self.assertEqual(item.retry_count, values.get("retry_count"))
+                if not again:
+                    self.assertEqual(item.retry_after, values.get("retry_after"))
 
 
 # ---------------------------------------------------------------------------

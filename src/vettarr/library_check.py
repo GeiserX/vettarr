@@ -135,13 +135,18 @@ def _is_the_title(record: TMDBResult, title: LibraryTitle) -> bool:
 
 
 async def _check(
-    title: LibraryTitle, cfg: Config, scope: Scope | None, tmdb_client: TMDBClient, with_guide: bool
+    title: LibraryTitle, cfg: Config, scope: Scope | None, tmdb_client: TMDBClient, with_guide: bool, asks: bool
 ) -> tuple[Checked, str | None]:
-    """The title's group and reasons, and who did not answer about it, if anyone."""
+    """The title's group and reasons, and who did not answer about it, if anyone.
+
+    ``asks`` is off when no rule reads what TMDB knows: then the reason is the type's alone.
+    """
     now = datetime.now(timezone.utc)
     record: TMDBResult | None = None
     guide: ParentsGuide | None = None
     silent = problem = None
+    if not asks:
+        return Checked(title, *check_title(title.media_type, {}, cfg.policy, scope, now=now)), None
     if title.tmdb_id is None:
         problem = "Jellyfin has no TMDB id for it"
     else:
@@ -213,6 +218,9 @@ async def run(
     report = _plan(cfg, scope, media_types, with_guide)
     # IMDb is asked only about a type whose rules read it.
     guide_types = {t for t in media_types if with_guide and any(map(_reads_guide, title_rules(cfg.policy, t, scope)[0]))}
+    asked_types = {
+        t for t in media_types if cfg.policy.type_policy(t, scope).mode == "rules" and title_rules(cfg.policy, t, scope)[0]
+    }
     block = cfg.integrations.jellyfin
     jellyfin = JellyfinClient(block.url, block.api_key.get_secret_value())
     tmdb_client = TMDBClient()
@@ -226,7 +234,8 @@ async def run(
             return report
         report.total = len(titles)
         for title in titles:
-            checked, silent = await _check(title, cfg, scope, tmdb_client, title.media_type in guide_types)
+            asks = title.media_type in asked_types
+            checked, silent = await _check(title, cfg, scope, tmdb_client, title.media_type in guide_types, asks)
             report.checked.append(checked)
             progress(f"Checked {len(report.checked)} of {report.total}")
             if silent:
@@ -235,7 +244,7 @@ async def run(
                 if in_a_row == _GIVE_UP_AFTER:
                     report.stopped = f"{silent} did not answer {in_a_row} times in a row"
                     break
-            elif title.tmdb_id is not None:
+            elif asks and title.tmdb_id is not None:
                 in_a_row = 0
         return report
     finally:
@@ -353,7 +362,9 @@ def main(argv: list[str] | None = None, load_config: Callable[[], Config] = get_
         scope = _scope_named(cfg.policy, args.scope)
         if scope is None:
             known = ", ".join(f"{s.id} ({s.name})" if s.name else s.id for s in cfg.policy.scopes)
-            return _fail(f"no scope is called {args.scope!r}; scopes: {known or 'none in the config'}", 2)
+            shared = any(s.name == args.scope for s in cfg.policy.scopes)
+            problem = f"more than one scope is called {args.scope!r}, so use its id" if shared else f"no scope is called {args.scope!r}"
+            return _fail(f"{problem}; scopes: {known or 'none in the config'}", 2)
     for name, label in (("jellyfin", "Jellyfin"), ("tmdb", "TMDB")):
         if not cfg.integrations.enabled(name):
             return _fail(f"{label} is not configured; it needs integrations.{name} in the config", 1)

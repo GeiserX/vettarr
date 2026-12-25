@@ -719,7 +719,9 @@ class ManyWaitTests(EveryTargetCase):
 
     def test_the_daily_asks_come_a_few_at_a_time_the_oldest_first(self) -> None:
         items = [
-            self.approved(item_id=n, status=ItemStatus.NO_MATCH, retry_count=100, retry_after=kt.now() - timedelta(hours=n))
+            # Each another film: of two copies only one is asked for.
+            self.approved(item_id=n, year=1900 + 3 * n, status=ItemStatus.NO_MATCH, retry_count=100,
+                          retry_after=kt.now() - timedelta(hours=n))
             for n in range(1, 26)
         ]
         run(scheduler._ask_for_releases())
@@ -847,7 +849,7 @@ class DoubtAgainstPostgresTests(unittest.TestCase):
         async def go():
             for n in range(12):
                 await self.put(
-                    telegram_message_id=n, status=ItemStatus.NO_MATCH, retry_count=100,
+                    telegram_message_id=n, year=1900 + 3 * n, status=ItemStatus.NO_MATCH, retry_count=100,
                     retry_after=kt.now() - timedelta(hours=n + 1),
                 )
             both = await asyncio.gather(delivery.ask_for_releases(), delivery.ask_for_releases())

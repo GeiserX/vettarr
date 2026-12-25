@@ -557,6 +557,34 @@ class SearchTests(ActionTestCase):
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assertEqual(item.error_message, "Prowlarr search unavailable")
 
+    def test_a_long_address_is_stored_whole_in_the_list_and_not_as_the_best_one(self) -> None:
+        """Its column takes 1000 characters. The write failed and the item stayed "searching" until a restart."""
+        long = release(1)
+        long.download_url, long.guid = "http://indexer.invalid/" + "a" * 1003, "g" * 600
+        self.prowlarr.search.return_value = SearchResult(results=[long])
+        make_item(self.store, 1)
+        result = self.run_(actions.search(1))
+        self.assertTrue(result.ok)
+        [ts] = self.store.all(TorrentSearch)
+        self.assertEqual((ts.best_match_url, len(ts.best_match_guid)), (None, 500))
+        self.assertEqual(ts.prowlarr_results[0]["download_url"], long.download_url)
+
+    def test_a_search_that_breaks_off_leaves_the_item_as_it_was(self) -> None:
+        for broken, target in (
+            (ValueError("no room"), "store_search"), (asyncio.CancelledError(), "store_search"),
+            (asyncio.CancelledError(), "search_for"),
+        ):
+            with self.subTest(broken=broken, target=target):
+                item = make_item(self.store, 1, status=ItemStatus.ERROR, error_message="as before", reviewed_at=T0)
+                with mock.patch.object(search_service, target, mock.Mock(side_effect=broken)):
+                    if isinstance(broken, ValueError):
+                        result = self.run_(actions.search(1))
+                        self.assertEqual((result.status, result.message), (actions.Status.FAILED, actions.SEARCH_NOT_STORED))
+                    else:
+                        with self.assertRaises(asyncio.CancelledError):
+                            self.run_(actions.search(1))
+                self.assertEqual((item.status, item.error_message), (ItemStatus.ERROR, "as before"))
+
     def test_a_search_that_did_not_complete_stores_nothing(self) -> None:
         """An empty row stored for an outage became the item's latest search:
         it said "the last search found nothing" and folded the releases of the
@@ -693,6 +721,15 @@ class GrabTests(ActionTestCase):
             self.run_(actions.grab(1, 50, 0))
         [dl] = self.store.all(Download)
         self.assertEqual(dl.category, "tv-shows")
+
+    def test_a_cancelled_grab_says_that_nobody_knows_whether_it_was_added(self) -> None:
+        item, _ts = self._searched()
+        with (
+            mock.patch.object(search_service, "add_release", mock.AsyncMock(side_effect=asyncio.CancelledError)),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            self.run_(actions.grab(1, 50, 0))
+        self.assertEqual((item.status, item.error_message), (ItemStatus.ERROR, actions.PICK_UNKNOWN))
 
     def test_qbittorrent_refusing_is_a_failure_the_item_shows(self) -> None:
         self.qbittorrent.add_torrent.return_value = None

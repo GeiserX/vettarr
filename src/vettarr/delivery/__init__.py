@@ -855,12 +855,16 @@ async def _record_handed(
     item: Any, target: str, handed: Handed, notes: list[str], *, by_title: bool = False,
 ) -> str:
     """Write what a hand-over did: the download row a poll reads, the item's status, the event."""
+    from vettarr.searcher import search_service
+
     label = LABELS[target]
     now = datetime.now(timezone.utc)
     # A dry run's delivery is marked: the poll finds it done (`poll`).
     remote = dryrun.mark(handed.remote_id) if dryrun.active() else handed.remote_id
     async with async_session() as session:
         row = await session.get(MediaItem, item.id, with_for_update=True)
+        if not handed.in_library and (unchecked := search_service.unchecked_files(row, by_title=True)):
+            notes = [*notes, unchecked]
         values: dict[str, Any] = {"error_message": None, **(_asked_again(0) if handed.asked_again else retry.CLEARED)}
         if notes:
             values["reasons"] = _with_reasons(row, notes)
@@ -1055,6 +1059,10 @@ async def _retry_later(item: Any, exc: HandoverError, target: str, *, unlimited:
         message = f"{label} could not be told yet ({problem}). Its request is still pending there; this is tried again"
     elif left:
         message = f"Not delivered yet: {problem}. This waits until it answers"
+    elif tries >= retry.TRIES and exc.hold:
+        from vettarr.searcher import search_service
+
+        return await search_service.hold(item, f"{problem}, and it was asked {tries} times. {exc.hold}")
     elif tries >= retry.TRIES:
         return await _failed(item, target, f"{problem}. It was tried {tries} times; approve the item to try again")
     else:
@@ -1130,8 +1138,11 @@ async def ask_for_releases() -> int:
     """Hand the worker the items whose day is over and that still have no release, a few at a time. How many.
 
     Only what a decision approved (``reviewed_at``): a person's own search
-    leaves items in ``NO_MATCH`` that nobody approved.
+    leaves items in ``NO_MATCH`` that nobody approved. One whose title another
+    post was approved for since is not asked for beside it (``pipeline.ask_or_leave``).
     """
+    from vettarr import pipeline
+
     async with async_session() as session:
         due = (await session.execute(
             select(MediaItem)
@@ -1144,10 +1155,10 @@ async def ask_for_releases() -> int:
             .limit(_ASKS_AN_HOUR)
             .with_for_update(skip_locked=True)
         )).scalars().all()
-        for item in due:
-            item.status, item.error_message, item.retry_after = ItemStatus.APPROVED, None, None
+        asked, tell = await pipeline.ask_or_leave(session, due)
         await session.commit()
-    return len(due)
+    await tell()
+    return asked
 
 
 _APPROVED_IN_SEERR = f"{DECIDED_IN_SEERR}: its request was approved there"

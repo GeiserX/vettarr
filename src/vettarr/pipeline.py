@@ -5,17 +5,17 @@ import functools
 import logging
 import re
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm.attributes import set_committed_value
 
-from vettarr import delivery, dryrun, events, ingest, language
+from vettarr import delivery, dryrun, events, ingest, language, retry
 from vettarr.checker.book_client import BookVerdict, check_book
 from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
-from vettarr.checker.folding import fold, normalise, only_scripts_of, written_names
+from vettarr.checker.folding import by_script, fold, normalise, only_scripts_of, written_names
 from vettarr.checker.gather import (
     context_signals,
     gather_signals,
@@ -120,6 +120,8 @@ _UNCLEAR_SEASONS = re.compile(
     rf"|(?<!\w)(?:{releases._WHOLE_SERIES.pattern}|(?:integral|collection|coleccion)(?!\w))")
 # "T01" is a season in Spanish.
 _SEASON_T = re.compile(r"(?<![^\W\d_])t(?=\d{1,2}(?!\d))", re.IGNORECASE)
+# "Name (other name)".
+_SECOND_NAME = re.compile(r"([^()\[\]]*[^()\[\]\s])\s*[(\[]([^()\[\]]+)[)\]]\s*")
 _NUMBER_MARKERS = frozenset("part parte vol volume volumen tomo book libro chapter capitulo no".split())
 # A month in a film or series title is part of its name, not an edition.
 _NO_EDITIONS = {MediaType.MOVIE, MediaType.SERIES}
@@ -270,6 +272,14 @@ class Work:
         return frozenset(range(min(span), max(span) + 1) if named else column) or None
 
     @functools.cached_property
+    def episodes(self) -> frozenset[tuple[int, int]] | None:
+        """The single episodes its text names, or None for one of a season nobody knows."""
+        read = [releases._seasons(releases._ascii_dashes(line)) for line in self.text.splitlines()]
+        if any(r.piece and not r.episodes for r in read):
+            return None
+        return frozenset(e for r in read for e in r.episodes)
+
+    @functools.cached_property
     def squeezed(self) -> str:
         """The name without spaces, with ü as u and as ue: where to look for a word cheaply."""
         name = releases._prepared(self.title)
@@ -285,6 +295,13 @@ class Work:
         """The ways to read its title: a book is posted as "Title - Author" and as "Author - Title"."""
         title, author = releases._title_and_author(self) if self.media_type in _BOOK_TYPES else (None, None)
         return [self, replace(self, title=f"{author} - {title}")] if author else [self]
+
+    @functools.cached_property
+    def either_name(self) -> list[Work]:
+        """The two names in "Up (架空の灯台)", each in its own script: a release carries one of them."""
+        names = m.groups() if (m := _SECOND_NAME.fullmatch(self.title)) else ()
+        scripts = [set(by_script(normalise(name))) for name in names]
+        return [replace(self, title=name) for name in names] if names and all(scripts) and not scripts[0] & scripts[1] else []
 
     @functools.cached_property
     def telling_words(self) -> list[list[str]]:
@@ -384,6 +401,19 @@ def same_work(ours: Work, theirs: Work) -> bool:
     )
 
 
+def all_of_it(ours: Work, theirs: Work) -> bool:
+    """Whether `theirs` is a copy of `ours` with nothing of it left out: an episode is a copy of its season, not all of it."""
+    if not same_work(ours, theirs):
+        return False
+    if ours.media_type != MediaType.SERIES:
+        return True
+    if ours.episodes is None or theirs.episodes is None:
+        return False
+    if theirs.episodes and not (ours.episodes and ours.episodes <= theirs.episodes):
+        return False
+    return ours.seasons == theirs.seasons or bool(ours.seasons and theirs.seasons and ours.seasons <= theirs.seasons)
+
+
 def _named_alike(ours: Work, theirs: Work) -> bool:
     """What `titles_match` cannot see: a short title, 2 for II, a dropped article, a release under the original title."""
     if ours.squeezed and ours.squeezed == theirs.squeezed:
@@ -391,9 +421,14 @@ def _named_alike(ours: Work, theirs: Work) -> bool:
     # "Lumo" and "Lumo (架空の灯台)": what one says in a script the other does not use is no difference.
     a, b = ours.spelled_out, theirs.spelled_out
     if not (a.isascii() and b.isascii()) and (shared := only_scripts_of(a, [b])) and shared == only_scripts_of(b, [a]):
-        return True
+        # When each says more in a script of its own, a number or an article is not a name they share.
+        if shared in (a, b) or any(sum(map(str.isalpha, w)) > 1 for w in shared.split() if w not in _STOPWORDS):
+            return True
     # Either book may be the one that leaves out its author.
-    return _reads_as(theirs, ours) or (ours.media_type in _BOOK_TYPES and _reads_as(ours, theirs))
+    return (
+        _reads_as(theirs, ours) or (ours.media_type in _BOOK_TYPES and _reads_as(ours, theirs))
+        or (theirs.from_client and any(_reads_as(theirs, name) for name in ours.either_name))
+    )
 
 
 def _reads_as(name: Work, title: Work) -> bool:
@@ -432,13 +467,13 @@ def _stored_work(
     )
 
 
-async def _first_copy(ours: Work, others: list[tuple]) -> str | None:
+async def _first_copy(ours: Work, others: list[tuple], is_copy: Callable[[Work, Work], bool] | None = None) -> str | None:
     """The first of these (title, reader, its arguments) that may be the same work.
 
     In a thread: comparing thousands of them would hold up everything else.
     """
     return await asyncio.to_thread(
-        lambda: next((title for title, read, args in others if same_work(ours, read(*args))), None))
+        lambda: next((title for title, read, args in others if (is_copy or same_work)(ours, read(*args))), None))
 
 
 async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
@@ -448,7 +483,7 @@ async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) 
 
 
 _qbt_name_cache: list[tuple[str, str]] = []
-_qbt_cache_ts: float = 0
+_qbt_cache_ts: float = float("-inf")  # Never read. An empty client is an answer too.
 _qbt_cache_lock = asyncio.Lock()
 
 
@@ -464,7 +499,7 @@ async def _get_qbt_names(category: str | None = None) -> list[str]:
     # without the lock each of them fetched the whole list when the cache aged.
     async with _qbt_cache_lock:
         now = time.monotonic()
-        if now - _qbt_cache_ts > 300 or not _qbt_name_cache:
+        if now - _qbt_cache_ts > 300:
             try:
                 _qbt_name_cache = await _qbt.list_all_names()
                 _qbt_cache_ts = now
@@ -523,9 +558,10 @@ def _dup_title(item: MediaItem) -> str:
 
 async def _matching_title(
     session, item: MediaItem, statuses, earlier_only=False, also=None, *, tmdb: TMDBResult | None = None,
+    ours: Work | None = None, is_copy: Callable[[Work, Work], bool] | None = None,
 ):
     """The title of another item in one of `statuses` (or matching `also`) that is this one, or None."""
-    ours = _item_work(item, tmdb)
+    ours = ours or _item_work(item, tmdb)
     in_status = MediaItem.status.in_(list(statuses))
     conditions = [
         MediaItem.id != item.id,
@@ -547,7 +583,7 @@ async def _matching_title(
         .outerjoin(ContentCheck, ContentCheck.media_item_id == MediaItem.id)
         .where(*conditions)
     )
-    return await _first_copy(ours, [(row[0], _stored_work, (item.media_type, *row)) for row in existing if row[0]])
+    return await _first_copy(ours, [(row[0], _stored_work, (item.media_type, *row)) for row in existing if row[0]], is_copy)
 
 
 async def _check_settled_copy(session, item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
@@ -777,6 +813,107 @@ async def _last_look(
     return _judge(item, signals, now), settled
 
 
+# What a copy of an approved item that still waits for a release means for it.
+_HERE, _COMING, _PART = "here", "coming", "part"
+
+
+async def copy_of_waiting(session, item: MediaItem) -> tuple[str, str] | None:
+    """The copy that is settled of an item with no release, and what it means for it: `_HERE`, `_COMING` or `_PART`.
+
+    A copy is what every duplicate check calls one. Not for a person who
+    approved the item with a settled copy in sight: they want both.
+    """
+    known = (item.signals or {}).get(META_DUPLICATE)
+    if not _comparable(item) or (
+        known and known != CONCURRENT_DUPLICATE and delivery._approved_by_a_person(item)
+    ):
+        return None
+    check = (
+        await session.execute(select(ContentCheck).where(ContentCheck.media_item_id == item.id))
+    ).scalar_one_or_none()
+    sure = check is not None and ((item.signals or {}).get(META_IDENTITY) or {}).get("ok") is True
+    ours = replace(
+        _stored_work(
+            item.media_type, item.title, item.year, item.season, item.raw_text, item.named_tmdb_id, item.origin_key,
+            check.tmdb_id if sure else None, sure,
+        ),
+        dated=_dup_title(item),
+        **({"tmdb_title": check.tmdb_title, "tmdb_original_title": check.tmdb_original_title} if sure else {}),
+    )
+    for what, statuses, also, is_copy in (
+        (_HERE, (ItemStatus.COMPLETED,), None, all_of_it),
+        (_COMING, _SETTLED_STATUSES, _FETCHING, all_of_it),
+        (_PART, _SETTLED_STATUSES, _FETCHING, same_work),
+    ):
+        if title := await _matching_title(session, item, statuses, also=also, ours=ours, is_copy=is_copy):
+            return title, what
+    return None
+
+
+async def ask_or_leave(session, due: list[MediaItem]) -> tuple[int, Callable[[], Awaitable[None]]]:
+    """Hand the worker each of these items with no release, but one a copy was approved of since. How many.
+
+    A title downloads once. While its copy is on the way the item is left for
+    another day, which counts as one it was asked for, so that it neither
+    downloads beside a copy that arrives nor is lost with one that fails.
+    When all of it is here, it is not asked for again. When only a part is,
+    an episode of the season it asks for, a person is asked, as for any
+    duplicate. Under the lock of `_last_look`, so a copy that is being
+    approved at this moment is seen, or sees this one.
+
+    The caller holds the rows and commits, and then awaits what is returned
+    beside the number: the events and the reviewers' push.
+    """
+    now, asked = _now(), 0
+    held: list[tuple[MediaItem, Verdict]] = []
+    left: list[tuple[MediaItem, str]] = []
+    for media_type in sorted({item.media_type for item in due if _comparable(item)}, key=list(MediaType).index):
+        await _approve_alone(session, media_type)
+    for item in due:
+        copy = await copy_of_waiting(session, item)
+        if copy is None:
+            if not delivery._approved_by_a_person(item) and META_DUPLICATE in (item.signals or {}):
+                item.signals = {k: v for k, v in item.signals.items() if k != META_DUPLICATE}
+            item.status, item.error_message, item.retry_after = ItemStatus.APPROVED, None, None
+            asked += 1
+            continue
+        title, what = copy
+        settled = f"Already approved in vettarr: {title}"
+        # A person who approves it from here on has seen that there is a copy.
+        first = (item.signals or {}).get(META_DUPLICATE) != settled
+        signals = {**(item.signals or {}), META_DUPLICATE: settled}
+        if what == _PART:
+            verdict = _judge(item, signals, now)
+            values = {**outcome_values(verdict, now, duplicate_of=settled), **retry.CLEARED}
+            held.append((item, verdict))
+        else:
+            values = dict(retry.CLEARED) if what == _HERE else retry.ask_tomorrow(item)
+            last = values["retry_after"] is None
+            why = f'another post of it, "{title}", is {"downloaded" if what == _HERE else "approved or on its way"}; ' + (
+                "this one is not asked for again by itself. Approve the item to ask for it as well" if last
+                else "this one is looked at again in a day"
+            )
+            values |= {"error_message": f"{why[0].upper()}{why[1:]}", "signals": signals}
+            if first or last:
+                left.append((item, why))
+        for column, value in values.items():
+            setattr(item, column, value)
+
+    async def tell() -> None:
+        for item, why in left:
+            # `retrying` keeps it from the reviewers: nothing failed, and nobody has to do anything.
+            events.emit(
+                events.DELIVERY_FAILED, item.id, title=item.title, media_type=item.media_type.value,
+                target=delivery.request_kind(item.origin_key) or delivery.QBITTORRENT,
+                reason=why, retrying=True, no_release=True,
+            )
+        for item, verdict in held:
+            emit_decision(item, verdict)
+            await held_for_review(item.id)
+
+    return asked, tell
+
+
 def _needed(item: MediaItem) -> set[str]:
     """What the decision about this item reads, under the scope its source, sender and clock pick."""
     cfg = settings.config
@@ -869,12 +1006,13 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
         # A post is read with the formats of the source it came from.
         source = _source_key(item)
         if link_again:
-            for column, value in (await read_link_again(item.raw_text, source=source)).items():
-                setattr(item, column, value)
-            if item.status != ItemStatus.PENDING_PARSE:
-                await session.commit()
-                if item.status == ItemStatus.PENDING_REVIEW:
-                    await held_for_review(item.id)
+            linked = await read_link_again(item.raw_text, source=source)
+            if linked and not await _write_if_still(session, item, ItemStatus.PENDING_PARSE, linked):
+                log.info("Item %d is another run's already; leaving it alone", item_id)
+                return
+            if (status := linked.get("status")) is not None:
+                if status == ItemStatus.PENDING_REVIEW:
+                    await held_for_review(item_id)
                 return
         parsed = parse_message(item.raw_text, source=source)
         if item.title and item.media_type != MediaType.UNKNOWN:
@@ -1376,6 +1514,7 @@ async def recheck_waiting_items(
 
     count = 0
     for item_id in ids:
+        item = None
         try:
             async with async_session() as session:
                 item = await _claim_waiting_item(session, item_id)
@@ -1416,6 +1555,10 @@ async def recheck_waiting_items(
             await _give_back(item_id)
             if missed is not None:
                 missed.append(item_id)
+        except asyncio.CancelledError:
+            if item is not None:
+                await asyncio.shield(_give_back(item_id))
+            raise
         except Exception:
             log.exception("Re-check failed for waiting item %d", item_id)
             await _give_back(item_id)

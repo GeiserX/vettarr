@@ -138,6 +138,8 @@ META_IDENTITY = "_identity"
 META_NO_TITLE = "_no_title"
 #: Why the .torrent this item downloads was not read, when it is over a limit.
 META_UNREAD = "_unread"
+#: The info hash of the torrent ``file_count`` and ``file_extensions`` were read from.
+META_TORRENT_HASH = "_torrent_hash"
 #: Why delivering this one episode would order a whole series, when it would.
 META_EPISODE = "_episode"
 #: Why it is not known whether the item is a film or a series, while it is not.
@@ -1208,6 +1210,8 @@ def _describe_found_leaf(
         countries = " or ".join(named) if len(named) <= 2 else _short_list(named)
         return f"No {countries} rating"
     if sig.kind == "resolution":
+        if cond.operator in ("any_of", "none_of") and not _words(cond.value, lists):
+            return "The list in this rule is empty"
         if value not in _RESOLUTION_RANK:
             return "No resolution data"
         return f"Found {value}"

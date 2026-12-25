@@ -43,15 +43,17 @@ _no_error_text = patch.object(delivery, "_error_of", AsyncMock(return_value=None
 _no_earlier_target = patch.object(delivery, "_leave_target", AsyncMock())
 # Nobody moves these items during the health check: test_one_delivery.py does.
 _not_moved = patch.object(delivery, "_spare", AsyncMock(return_value=True))
+# What an item says of files nobody checked is in test_judged_files.py.
+_no_note = patch.object(search_jobs, "note_unchecked_files", AsyncMock())
 
 
 def setUpModule() -> None:
-    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target, _not_moved):
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target, _no_note, _not_moved):
         patcher.start()
 
 
 def tearDownModule() -> None:
-    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target, _not_moved):
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target, _no_note, _not_moved):
         patcher.stop()
 
 

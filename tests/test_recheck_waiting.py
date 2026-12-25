@@ -330,6 +330,22 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(where_of(release).get("error_message"), OP_RECHECK)
 
 
+class CancelledTests(unittest.TestCase):
+    def test_a_claim_is_given_back_and_no_other_is(self) -> None:
+        for claim, given_back in ((ITEM_ID, 1), (None, 0)):
+            with self.subTest(claim=claim):
+                session = ScriptedSession(make_item(), claim=claim)
+                broken = mock.AsyncMock(side_effect=asyncio.CancelledError)
+                target = "_film_after_all" if claim else "_claim_waiting_item"
+                with (
+                    mock.patch.object(pipeline, target, broken),
+                    mock.patch.object(pipeline, "_release_waiting_item", mock.AsyncMock()) as back,
+                    self.assertRaises(asyncio.CancelledError),
+                ):
+                    run_recheck(session)
+                self.assertEqual(back.await_count, given_back)
+
+
 class KeepMatchTests(unittest.TestCase):
     """A person's re-run: an empty lookup must not replace a stored match or decide the item."""
 

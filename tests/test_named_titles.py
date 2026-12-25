@@ -47,6 +47,8 @@ WRONG_HOSTS = (
     "https://not-themoviedb.org/movie/%d", "https://user@themoviedb.org/movie/%d",
     "https://evil.example/?u=themoviedb.org/movie/%d", "https://evil.example/#themoviedb.org/movie/%d",
     "https://evil.example/a,themoviedb.org/movie/%d", "evil.example?u=themoviedb.org/movie/%d",
+    "https://evil.example/?url=https://www.themoviedb.org/movie/%d", "https://evil.example/https://themoviedb.org/movie/%d",
+    "evil.example/a,https://themoviedb.org/movie/%d", "evil.example#themoviedb.org/movie/%d",
 )
 FILM_LINK = f"https://www.themoviedb.org/movie/{NAMED}-harbour-light"
 SHOW_LINK = f"https://www.themoviedb.org/tv/{SHOW}"
@@ -374,6 +376,24 @@ class ReparseTests(LinkCase):
         self.assertNotIn("/search/movie", self.tmdb.paths)
         self.assertEqual(item.error_message, "keyword: list-a-word")
 
+    def test_a_decision_taken_while_the_link_is_read_stands(self) -> None:
+        """What the link brought was written over it, whatever the item had become."""
+        for answer in ({"status": ItemStatus.PENDING_REVIEW}, {"title": "Harbour Light", "named_tmdb_id": NAMED}):
+            with self.subTest(answer=answer):
+                item = self.kept(FILM_LINK)
+
+                async def read(*_args, **_kwargs):
+                    item.status, item.error_message = ItemStatus.REJECTED, None
+                    return answer
+
+                with (
+                    mock.patch.object(pipeline, "read_link_again", read),
+                    mock.patch.object(pipeline, "held_for_review", mock.AsyncMock()) as push,
+                ):
+                    self.reparse()
+                self.assertEqual((item.status, item.title), (ItemStatus.REJECTED, None))
+                push.assert_not_awaited()
+
     def test_an_outage_that_lasts_keeps_it_with_its_reason(self) -> None:
         item = self.kept(FILM_LINK)
         said = item.error_message
@@ -581,6 +601,8 @@ class WrongHostTests(unittest.TestCase):
                     self.assertIsNone(ingest._id_link(text))
         for text in (
             FILM_LINK, f"themoviedb.org/movie/{NAMED}", f"TMDB:themoviedb.org/movie/{NAMED}", f"(www.themoviedb.org/movie/{NAMED})",
+            f"IMDb/TMDB:https://themoviedb.org/movie/{NAMED}", f"<https://other.example/x><https://themoviedb.org/movie/{NAMED}>",
+            f"[Other](https://other.example/x)[TMDB](https://www.themoviedb.org/movie/{NAMED})",
             f"Harbour Light\nhttp://themoviedb.org/movie/{NAMED}?language=en",
         ):
             with self.subTest(text=text):

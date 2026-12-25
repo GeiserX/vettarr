@@ -201,16 +201,11 @@ def _approve_statement(item_ids: Iterable[int], *, overrule: bool = True):
     # looked at the item, and its post is still there. One a person made
     # (`reviewed_at` is set) stays final. `overrule` is off for several at once:
     # that takes a click on the item itself.
-    rejected_by_policy = and_(
-        MediaItem.status == ItemStatus.REJECTED,
-        MediaItem.reviewed_at.is_(None),
-        MediaItem.policy_outcome == "reject",
-    )
     return (
         update(MediaItem)
         .where(
             MediaItem.id.in_(list(item_ids)),
-            or_(MediaItem.status.in_(REVIEWABLE_STATUSES), rejected_by_policy)
+            or_(MediaItem.status.in_(REVIEWABLE_STATUSES), _undecided())
             if overrule else MediaItem.status.in_(REVIEWABLE_STATUSES),
         )
         .values(
@@ -372,6 +367,9 @@ async def reject(item_id: int, ingester: TelegramIngester | None) -> RejectResul
     )
 
 
+SEARCH_NOT_STORED = "The search ran, but its releases could not be stored. The item is left as it was; the log says why."
+
+
 async def search(
     item_id: int,
     *,
@@ -437,44 +435,53 @@ async def search(
         await session.commit()
 
     try:
-        result = await search_service.search_for(asked)
-    except Exception as exc:
-        # A search that failed, or the item would stay claimed until the next start.
-        log.exception("The search for item %d raised", item_id)
-        result = search_service.SearchResult(error=type(exc).__name__)
-    failure = search_service.search_failure(result)
+        try:
+            result = await search_service.search_for(asked)
+        except Exception as exc:
+            log.exception("The search for item %d raised", item_id)
+            result = search_service.SearchResult(error=type(exc).__name__)
+        failure = search_service.search_failure(result)
 
-    async with async_session() as session:
-        # A search that did not complete stores nothing: the last one that did
-        # stays the item's latest, with its releases still on offer.
-        ts = None if failure else search_service.store_search(
-            session, item_id, result, search_service.first_that_fits(result, asked),
-        )
-        await session.flush()
-        final_status = (
-            ItemStatus.PENDING_REVIEW
-            if result.results
-            else ItemStatus.ERROR if result.error else ItemStatus.NO_MATCH
-        )
-        put_back = before not in moves_on or (before is ItemStatus.ERROR and not result.results)
-        await session.execute(
-            update(MediaItem)
-            .where(
-                MediaItem.id == item_id,
-                MediaItem.status == ItemStatus.SEARCHING,
-                MediaItem.error_message == op,
+        async with async_session() as session:
+            # A search that did not complete stores nothing: the last one that did
+            # stays the item's latest, with its releases still on offer.
+            ts = None if failure else search_service.store_search(
+                session, item_id, result, search_service.first_that_fits(result, asked),
             )
-            .values(
-                status=before if put_back else final_status,
-                # Still no release: what the daily asking wrote is still true.
-                error_message=error_before if put_back or final_status is ItemStatus.NO_MATCH else failure,
-                # Still no release: an approved item goes on being asked for every day.
-                **({} if put_back or final_status is ItemStatus.NO_MATCH else retry.CLEARED),
+            await session.flush()
+            final_status = (
+                ItemStatus.PENDING_REVIEW
+                if result.results
+                else ItemStatus.ERROR if result.error else ItemStatus.NO_MATCH
             )
-        )
-        await session.commit()
-        search_id = ts.id if ts is not None else None
-        releases = list(ts.prowlarr_results or []) if ts is not None else []
+            put_back = before not in moves_on or (before is ItemStatus.ERROR and not result.results)
+            await session.execute(
+                update(MediaItem)
+                .where(
+                    MediaItem.id == item_id,
+                    MediaItem.status == ItemStatus.SEARCHING,
+                    MediaItem.error_message == op,
+                )
+                .values(
+                    status=before if put_back else final_status,
+                    # Still no release: what the daily asking wrote is still true.
+                    error_message=error_before if put_back or final_status is ItemStatus.NO_MATCH else failure,
+                    # Still no release: an approved item goes on being asked for every day.
+                    **({} if put_back or final_status is ItemStatus.NO_MATCH else retry.CLEARED),
+                )
+            )
+            await session.commit()
+            search_id = ts.id if ts is not None else None
+            releases = list(ts.prowlarr_results or []) if ts is not None else []
+    except BaseException as exc:
+        # Nothing else takes the item out of the claim before a restart. Shielded: a cancelled request ends here too.
+        await asyncio.shield(_put_back(
+            item_id, before, error_before, MediaItem.status == ItemStatus.SEARCHING, MediaItem.error_message == op,
+        ))
+        if not isinstance(exc, Exception):
+            raise
+        log.exception("What the search for item %d found could not be stored", item_id)
+        return SearchOutcome(item_id=item_id, status=Status.FAILED, title=claimed.title, message=SEARCH_NOT_STORED)
 
     left = " The item is left as it was." if put_back else ""
     if failure:
@@ -594,19 +601,15 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
                     .values(status=DownloadStatus.PENDING, qbittorrent_hash=left, created_torrent=True)
                 )
                 await session.commit()
-    except Exception:
-        # Nothing else takes the item out of the claim before a restart.
+    except BaseException as exc:
+        # Nothing else takes the item out of the claim before a restart. Shielded: a cancelled request ends here too.
+        await asyncio.shield(_put_back(
+            item_id, ItemStatus.ERROR, PICK_UNKNOWN,
+            MediaItem.status == ItemStatus.SEARCHING, MediaItem.error_message == OP_MANUAL_DOWNLOAD,
+        ))
+        if not isinstance(exc, Exception):
+            raise
         log.exception("The release picked for item %d could not be added", item_id)
-        async with async_session() as session:
-            await session.execute(
-                update(MediaItem)
-                .where(
-                    MediaItem.id == item_id, MediaItem.status == ItemStatus.SEARCHING,
-                    MediaItem.error_message == OP_MANUAL_DOWNLOAD,
-                )
-                .values(status=ItemStatus.ERROR, error_message=PICK_UNKNOWN)
-            )
-            await session.commit()
         return ActionResult(item_id=item_id, status=Status.FAILED, title=claimed.title, message=PICK_UNKNOWN)
 
     also = ""
