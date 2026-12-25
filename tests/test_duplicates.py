@@ -267,7 +267,11 @@ class SameWorkTests(unittest.TestCase):
         self.both_ways(self.let_through, [
             (lone, show("[Kite] Harbor Watch - 06 [1080p].mkv")),
             (show("Harbor Watch S02E05 1080p", "S02"), show("Harbor Watch S02E06 1080p", "S02")),
+            (show("Harbor Watch T02E05 1080p", "S02"), show("Harbor Watch T02E06 1080p", "S02")),
         ])
+        spanish = pipeline._stored_work(S, "Harbor Watch", None, "S02", "Harbor Watch T02E05", None, None, None, False)
+        season = pipeline._stored_work(S, "Harbor Watch", None, "S02", "Harbor Watch S02", None, None, None, False)
+        self.assertEqual((pipeline.all_of_it(season, spanish), pipeline.all_of_it(spanish, season)), (False, True))
         self.both_ways(self.held, [
             (show("Harbor Watch S02E05 1080p", "S02"), show("Harbor Watch S02E05 720p", "S02")),
             (show("Harbor Watch S02E05-E07 1080p", "S02"), show("Harbor Watch S02E06 1080p", "S02")),

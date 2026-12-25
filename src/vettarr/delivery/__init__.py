@@ -353,6 +353,8 @@ async def _leave_target(item: Any, target: str) -> None:
         dl = (
             await session.execute(select(Download).where(Download.media_item_id == item.id))
         ).scalar_one_or_none()
+        if not held_by(row, OP_APPROVAL):
+            raise retry.ClaimLost(f"item {item.id}")
         if dl is None or dl.status != DownloadStatus.PENDING or dl.delivery_target not in {*REMOTE} - {target}:
             return
         label = LABELS[dl.delivery_target]
@@ -692,7 +694,7 @@ def _claimed(item_id: int):
 
 async def _end(session: Any, item: Any, **values: Any) -> None:
     """Write the end of the approval the worker holds. ``ClaimLost`` when somebody decided meanwhile: then nothing is told."""
-    moved = await session.execute(_claimed(item.id).values(**values, **retry.CLEARED).returning(MediaItem.id))
+    moved = await session.execute(_claimed(item.id).values(**{**retry.CLEARED, **values}).returning(MediaItem.id))
     if moved.scalar_one_or_none() is None:
         raise retry.ClaimLost(f"item {item.id}")
 
@@ -1067,9 +1069,7 @@ async def _retry_later(item: Any, exc: HandoverError, target: str, *, unlimited:
     else:
         message = f"Not delivered yet: {problem}. This is tried again (try {tries} of {retry.TRIES})"
     async with async_session() as session:
-        await session.execute(
-            _claimed(item.id).values(status=ItemStatus.APPROVED, error_message=message, **values)
-        )
+        await _end(session, item, status=ItemStatus.APPROVED, error_message=message, **values)
         await session.commit()
     if unlimited and tries == 1 and not left:
         # Once an outage, not once a try.

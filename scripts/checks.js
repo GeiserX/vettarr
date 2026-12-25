@@ -268,10 +268,12 @@ async function swipe(page, dx) {
     }));
     await page.goBack();
     await page.waitForLoadState('networkidle');
+    await page.waitForSelector('select[name="type"]');
     await settle(page);
     const wentBack = await shows();
     await page.goForward();
     await page.waitForLoadState('networkidle');
+    await page.waitForSelector('select[name="type"]');
     await settle(page);
     const wentForward = await shows();
     check('Back shows every type again, with the select saying so', !wentBack.search.includes('type=') && wentBack.select === '' && wentBack.types !== 'movie', wentBack);

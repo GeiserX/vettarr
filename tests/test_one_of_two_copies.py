@@ -449,6 +449,23 @@ class TwoCopiesTests(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_a_copy_that_is_gone_is_not_the_one_a_person_saw(self) -> None:
+        """Its note stayed on the item, so an approval after it counted as made with the next copy in sight."""
+        async def go():
+            a = await self.waiting(person=True)
+            b = await self.add(status=S.DOWNLOADING, reviewed_at=now())
+            await delivery.ask_for_releases()
+            await self.write(b, status=S.REJECTED)
+            await self.day_later(a)
+            row = await self.row(a)
+            self.assertEqual((row.status, set(row.signals) & {"_duplicate", "_copy_since"}), (S.APPROVED, set()))
+            await self.write(a, status=S.NO_MATCH, reviewed_at=now(), retry_count=100, retry_after=now() - timedelta(seconds=1))
+            await self.add(status=S.COMPLETED, reviewed_at=now())
+            self.assertEqual(await delivery.ask_for_releases(), 0)
+            self.assertEqual(await self.statuses(a), [S.NO_MATCH])
+
+        asyncio.run(go())
+
     def test_a_copy_that_never_arrives_is_said_to_a_person_and_one_that_did_is_not(self) -> None:
         async def go(copy, told):
             a = await self.waiting(retry_count=100 * (retry.ASKS - 1))

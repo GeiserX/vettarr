@@ -681,7 +681,9 @@ async def _added_late(session, item_id: int, item: Any, dl: Download | None, add
     from vettarr import delivery
 
     undo = bool(add_result) and await delivery.answered_late(
-        session, item_id, item, dl, dl is not None and dl.qbittorrent_hash == add_result.hash, write)
+        session, item_id, item, dl,
+        # With no hash nobody can say that it is the same one.
+        dl is not None and bool(add_result.hash) and dl.qbittorrent_hash == add_result.hash, write)
     # Before the client is asked: this lets go of the item.
     await session.commit()
     if not undo or not add_result.created or add_result.hash and await qbittorrent.remove_torrent(add_result.hash):
@@ -909,16 +911,11 @@ async def note_unchecked_files(item_id: int) -> None:
 
 
 async def _close(item: ItemRef, message: str) -> None:
-    """End the approval in an error with nothing added, unless somebody decided otherwise meanwhile."""
+    """End the approval in an error with nothing added. ``ClaimLost`` when somebody decided otherwise meanwhile."""
+    from vettarr import delivery
+
     async with async_session() as session:
-        await session.execute(
-            update(MediaItem).where(
-                MediaItem.id == item.id,
-                MediaItem.status == ItemStatus.SEARCHING,
-                MediaItem.error_message == OP_APPROVAL,
-            )
-            .values(status=ItemStatus.ERROR, error_message=message, **retry.CLEARED)
-        )
+        await delivery._end(session, item, status=ItemStatus.ERROR, error_message=message)
         await session.commit()
 
 

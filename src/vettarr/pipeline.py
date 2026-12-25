@@ -274,7 +274,7 @@ class Work:
 
     @functools.cached_property
     def _named(self) -> list:
-        return [releases._seasons(releases._ascii_dashes(line)) for line in self.text.splitlines()]
+        return [releases._seasons(_SEASON_T.sub("s", releases._ascii_dashes(line))) for line in self.text.splitlines()]
 
     @functools.cached_property
     def pieces(self) -> frozenset[tuple[int | None, int]] | None:
@@ -840,17 +840,21 @@ async def _last_look(
 _HERE, _COMING, _PART = "here", "coming", "part"
 
 
+def _copy_in_sight(item: MediaItem) -> bool:
+    """Whether a person approved this item with a copy named on its page."""
+    signals = item.signals or {}
+    known, since = signals.get(META_DUPLICATE), signals.get(META_COPY_SINCE)
+    return bool(known) and known != CONCURRENT_DUPLICATE and delivery._approved_by_a_person(item) and (
+        since is None or item.reviewed_at > datetime.fromisoformat(since))
+
+
 async def copy_of_waiting(session, item: MediaItem) -> tuple[str, str] | None:
     """The copy that is settled of an item with no release, and what it means for it: `_HERE`, `_COMING` or `_PART`.
 
     A copy is what every duplicate check calls one. Not for a person who
     approved the item with a settled copy in sight: they want both.
     """
-    signals = item.signals or {}
-    known, since = signals.get(META_DUPLICATE), signals.get(META_COPY_SINCE)
-    in_sight = known and known != CONCURRENT_DUPLICATE and (
-        since is None or item.reviewed_at > datetime.fromisoformat(since))
-    if not _comparable(item) or (in_sight and delivery._approved_by_a_person(item)):
+    if not _comparable(item) or _copy_in_sight(item):
         return None
     check = (
         await session.execute(select(ContentCheck).where(ContentCheck.media_item_id == item.id))
@@ -896,7 +900,7 @@ async def ask_or_leave(session, due: list[MediaItem]) -> tuple[int, Callable[[],
     for item in due:
         copy = await copy_of_waiting(session, item)
         if copy is None:
-            if not delivery._approved_by_a_person(item) and META_DUPLICATE in (item.signals or {}):
+            if not _copy_in_sight(item) and META_DUPLICATE in (item.signals or {}):
                 item.signals = {k: v for k, v in item.signals.items() if k not in (META_DUPLICATE, META_COPY_SINCE)}
             item.status, item.error_message, item.retry_after = ItemStatus.APPROVED, None, None
             asked += 1

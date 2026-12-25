@@ -600,6 +600,9 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
                     .values(status=DownloadStatus.PENDING, qbittorrent_hash=left, created_torrent=True)
                 )
                 await session.commit()
+    except retry.ClaimLost:
+        # Somebody decided meanwhile. What was added is taken back, or said on the item.
+        return _busy(item_id)
     except BaseException as exc:
         # Nothing else takes the item out of the claim before a restart. Shielded: a cancelled request ends here too.
         await asyncio.shield(_let_go(item_id, OP_MANUAL_DOWNLOAD, ItemStatus.ERROR, PICK_UNKNOWN))

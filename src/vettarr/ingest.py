@@ -575,8 +575,8 @@ async def film_of(title: str | None, media_type: MediaType, text: str | None) ->
     return None
 
 
-# "site.example/", which "8.5/10" is not.
-_SITE = re.compile(r"\w\.[a-z]{2,}[/?#:]", re.IGNORECASE)
+# "site.example/", "10.0.0.1:80/" or "localhost:80/", which "8.5/10" is not.
+_SITE = re.compile(r"(?:\w\.(?:xn--[a-z0-9-]+|[a-z]{2,})|\d(?:\.\d{1,3}){3}|localhost)[/?#:]", re.IGNORECASE)
 # What a link cannot hold, so the address before it has ended there: "<https://a>", "[IMDb](https://b".
 _ADDRESS_ENDS = re.compile(r"""[<>"|]|\]\(""")
 
@@ -589,8 +589,12 @@ def _links(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
         run = _ADDRESS_ENDS.split(run)[-1]
         lead = re.sub(r"https?://$", "", run, flags=re.IGNORECASE)
         if lead != run:
-            # "https://a,https://b" is a list. "https://a/?url=https://b" is one address.
-            inside = not lead.endswith((",", ";", ")", ")(")) and ("://" in lead or _SITE.search(lead))
+            # "https://a,https://b" and "(https://a)(https://b)" are lists. "https://a/?url=https://b" is one
+            # address, and so is "https://a/x_(y)https://b": that bracket was opened in it.
+            closed = lead.removesuffix("(")
+            ended = lead.endswith((",", ";")) or closed.endswith(")") and (
+                lead.startswith("(") or closed.count(")") > closed.count("("))
+            inside = not ended and ("://" in lead or _SITE.search(lead))
         else:
             inside = "://" in lead or "?" in lead or "#" in lead or "/" in lead.partition(".")[2]
         if not inside:

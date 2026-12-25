@@ -48,8 +48,11 @@ class HandoverError(Exception):
     have been received and carried out all the same. ``down`` names the
     service when it is the service that fails, and not this one request.
     ``hold`` is what a person is told to do once the tries are used up, when
-    the item then waits for a decision and is not an error.
+    the item then waits for a decision and is not an error. ``status`` is the
+    HTTP status it answered with, or 0.
     """
+
+    status: int | None = 0
 
     def __init__(
         self, problem: str, *, again: bool, retry_after: float | None = None,
@@ -132,10 +135,12 @@ def failure_of(name: str, exc: Exception) -> HandoverError:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         said = f"{name} refused the API key (HTTP 401)" if status == 401 else f"{name} answered HTTP {status}"
-        return HandoverError(
+        error = HandoverError(
             said, again=temporary(status), retry_after=parse_retry_after(exc.response.headers.get("Retry-After")),
             maybe=may_have_happened(status), down=name if is_down(status) else None,
         )
+        error.status = status
+        return error
     if isinstance(exc, httpx.TransportError):
         refused = certificate_problem(exc)
         if refused:

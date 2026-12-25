@@ -385,6 +385,18 @@ class SearchChoiceTests(WorkerCase):
                 out = run(gather._search_signals(None, item, match, {"seeders"}, CONFIG, stored_search=False))
                 self.assertEqual((asked.pop(), out), (given, {"seeders": 5}))
 
+    def test_a_search_that_fails_after_a_rejection_is_told_to_nobody(self) -> None:
+        item = self.film()
+
+        async def rejected_meanwhile(*_a, **_k):
+            item.status, item.error_message = ItemStatus.REJECTED, None
+            return SearchResult(error=search_service.NO_SEARCH)
+
+        with mock.patch.object(search_service, "search_for", rejected_meanwhile):
+            self.approve(item)
+        self.assertEqual((item.status, item.error_message), (ItemStatus.REJECTED, None))
+        self.assertFalse({kind for kind, _ in self.drain()} & {events.DELIVERY_FAILED, events.NEEDS_YOU})
+
     def test_nothing_that_fits_goes_to_a_person_with_every_release(self) -> None:
         names = [f"Some.Other.Film.{n}.2019.1080p" for n in range(1, 13)]
         self.search.return_value = SearchResult(results=[hit(n) for n in names])

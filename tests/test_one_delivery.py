@@ -33,6 +33,7 @@ from vettarr.models import (
     DownloadStatus as D,
     MediaItem,
     MediaType,
+    TorrentSearch,
 )
 from vettarr.searcher import search_service
 from vettarr.searcher.prowlarr_client import SearchResult
@@ -641,6 +642,52 @@ class LostClaimTests(OneDeliveryCase):
         self.assertEqual((item.status, item.error_message, await self.download(item_id)), (S.REJECTED, None, None))
         self.assertEqual(said(), [])
 
+    async def test_an_add_with_no_hash_is_never_the_same_one(self) -> None:
+        """The item was handed to Radarr meanwhile, whose row has no hash either: the title downloaded twice in silence."""
+        item_id = await self.put(S.DOWNLOADING, self.movie())
+        drain()
+        async with self.session() as session:
+            with self.assertRaises(retry.ClaimLost):
+                await search_service.record_download(
+                    session, item_id, AddOutcome(None, True), op=OP_APPROVAL, media_type=MediaType.MOVIE, download_url=None)
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+        self.assertIn(events.DELIVERY_FAILED, [kind for kind, _id, _payload in drain()])
+
+    async def test_a_pick_whose_item_was_rejected_is_answered_so(self) -> None:
+        item_id = await self.put(S.PENDING_REVIEW, reviewed_at=None)
+        async with self.session() as session:
+            search = TorrentSearch(media_item_id=item_id, result_count=1, prowlarr_results=[
+                {"title": "Some.Film.2024.1080p", "size": 4 * 1024 ** 3, "magnet_url": "magnet:?xt=urn:btih:" + HASH}])
+            session.add(search)
+            await session.commit()
+
+        async def rejected_meanwhile(*_a, **_k):
+            await self.set_item(item_id, status=S.REJECTED, error_message=None)
+            return AddOutcome(HASH, True)
+
+        with (
+            mock.patch.object(search_service, "add_release", rejected_meanwhile),
+            mock.patch.object(delivery, "grab_refusal", mock.Mock(return_value=None)),
+        ):
+            result = await actions.grab(item_id, search.id, 0)
+        self.assertEqual(result.status, actions.Status.BUSY)
+        self.qbt.remove_torrent.assert_awaited_once_with(HASH)
+        self.assertEqual((await self.item(item_id)).status, S.REJECTED)
+
+    async def test_a_worker_that_lost_the_item_ends_no_mark_of_its_next_delivery(self) -> None:
+        item_id = await self.put(S.APPROVED, self.movie(status=D.PENDING))
+        with self.assertRaises(retry.ClaimLost):
+            await delivery._leave_target(await self.item(item_id), delivery.QBITTORRENT)
+        self.assertEqual(await self.statuses(item_id), (S.APPROVED, D.PENDING))
+
+    async def test_an_outage_is_told_to_nobody_about_an_item_that_was_rejected(self) -> None:
+        item_id = await self.put(S.REJECTED)
+        drain()
+        with self.assertRaises(retry.ClaimLost):
+            await delivery._retry_later(
+                await self.item(item_id), retry.HandoverError("no answer", again=True), delivery.SEERR, unlimited=True)
+        self.assertEqual(drain(), [])
+
     async def test_the_next_try_takes_up_a_torrent_that_had_no_mark(self) -> None:
         def released(item_id):
             return lambda: self.released(item_id)
@@ -807,6 +854,14 @@ class SweepTests(OneDeliveryCase):
         await scheduler._check_downloads()
         self.assertEqual((await self.item(right)).status, S.DOWNLOADING)
         self.assertIn("another movie under the id", (await self.item(wrong)).error_message)
+
+    async def test_a_client_that_refuses_the_login_is_asked_once(self) -> None:
+        for n in range(3):
+            await self.put(S.DOWNLOADING, {"qbittorrent_hash": f"{n}" * 40})
+        answer = httpx.Response(403, request=httpx.Request("GET", "http://qbittorrent.invalid"))
+        self.qbt.get_torrent_progress.side_effect = httpx.HTTPStatusError("no", request=answer.request, response=answer)
+        await scheduler._check_downloads()
+        self.qbt.get_torrent_progress.assert_awaited_once()
 
     async def test_a_target_whose_server_is_down_is_asked_once(self) -> None:
         for status, asks in ((503, 1), (429, 1), (500, 3)):
