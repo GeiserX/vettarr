@@ -143,7 +143,7 @@ The suite runs without a database or a browser:
 .venv/bin/python -m unittest discover -s tests
 ```
 
-CI runs it with [`scripts/run_tests.py`](../scripts/run_tests.py), which is quicker: one process per module, four at a time (`-j`). It fails when a module fails or runs no test, and when the whole suite runs fewer tests than the minimum written in the script. Raise that number when you add tests. Name modules to run only those:
+CI runs it with [`scripts/run_tests.py`](../scripts/run_tests.py), which is quicker: one process per module, four at a time (`-j`). It fails when a module fails, runs no test or takes longer than five minutes. Name modules to run only those:
 
 ```sh
 .venv/bin/python scripts/run_tests.py -j 4

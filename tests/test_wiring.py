@@ -729,30 +729,37 @@ class InitDbAgainstPostgresTests(unittest.TestCase):
         self._assert_at_head_with_every_column()
         self._assert_the_old_row_survived()
 
-    def _columns(self) -> set[tuple[str, str]]:
+    def _shape(self) -> set[tuple[str, str]]:
+        """Every column, index, constraint and enum type, but for alembic's own table."""
         with self._connect() as conn:
-            return set(conn.execute(
-                "SELECT table_name, column_name FROM information_schema.columns "
-                "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
-            ).fetchall())
+            return set(conn.execute("""
+                SELECT table_name::text, column_name::text FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name <> 'alembic_version'
+                UNION SELECT 'index', indexdef FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename <> 'alembic_version'
+                UNION SELECT 'constraint', conrelid::regclass || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
+                WHERE connamespace = 'public'::regnamespace AND conrelid::regclass::text <> 'alembic_version'
+                UNION SELECT 'enum', typname::text FROM pg_type
+                WHERE typnamespace = 'public'::regnamespace AND typtype = 'e'
+            """).fetchall())
 
     def test_the_migrations_go_up_down_to_base_and_up_again(self) -> None:
-        """From the oldest schema: down leaves exactly the columns it started
+        """From the oldest schema: down leaves exactly what it started
         with, and up again finds nothing in its way. The row is there throughout."""
         from alembic import command
 
         self._load("schema-0.8.5-unstamped.sql")
         self._insert_an_old_row()
-        before = self._columns()
+        before = self._shape()
         alembic = database._alembic_config()
 
         command.upgrade(alembic, "head")
-        up = self._columns()
+        up = self._shape()
         self.assertGreater(len(up), len(before), "the upgrade added nothing")
         self._assert_the_old_row_survived()
 
         command.downgrade(alembic, "base")
-        self.assertEqual(self._columns(), before)
+        self.assertEqual(self._shape(), before)
         with self._connect() as conn:
             self.assertEqual(conn.execute("SELECT version_num FROM alembic_version").fetchall(), [])
             self.assertEqual(
@@ -761,7 +768,7 @@ class InitDbAgainstPostgresTests(unittest.TestCase):
             )
 
         command.upgrade(alembic, "head")
-        self.assertEqual(self._columns(), up)
+        self.assertEqual(self._shape(), up)
         self._assert_at_head_with_every_column()
         self._assert_the_old_row_survived()
 
