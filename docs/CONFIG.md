@@ -577,7 +577,7 @@ Every decision made under a scope ends with a reason of kind `scope` naming it. 
 Value shapes:
 
 - severity: `none` < `mild` < `moderate` < `severe` (case-insensitive)
-- certification: `COUNTRY:rating`, e.g. `US:NC-17`, `GB:18`. `at_least` orders the ratings of one country; a title with no rating in that country is missing data, not a pass. `config check` warns about a threshold the app cannot order. When TMDB lists several ratings for a country, the rules read all of them: `at_least` takes the strictest one it can order, `any_of` hits when any is listed, and `none_of` hits only when none is. The item page and the bot show the strictest
+- certification: `COUNTRY:rating`, e.g. `US:NC-17`, `GB:18`. `at_least` orders the ratings of one country; a title with no rating in that country is missing data, not a pass. `config check` warns about a threshold the app cannot order. When TMDB lists several ratings for a country, a mild one never hides a strict one. `at_least` takes the strictest it can order. In a rule that reviews, rejects or notifies, `any_of` hits when any of them is listed, and `none_of` hits unless the strictest is listed. In a rule that approves, `any_of` needs the strictest to be listed, and `none_of` needs none to be. `not` swaps the two readings. The item page and the bot show the strictest
 - resolution: `480p`, `576p`, `720p`, `1080p`, `2160p`
 - time: `HH:MM`; `between` may cross midnight (`['23:00', '06:00']`)
 - number: int or float

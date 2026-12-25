@@ -22,7 +22,7 @@ for name, value in {
     os.environ.setdefault(name, value)
 
 from vettarr.checker.gather import title_signals
-from vettarr.checker.policy import REJECT, evaluate
+from vettarr.checker.policy import APPROVE, REJECT, evaluate
 from vettarr.checker.tmdb_client import TMDBClient
 from vettarr.config.schema import Policy
 
@@ -77,16 +77,44 @@ class SeveralRatingsTests(unittest.TestCase):
                     decision = decide(signals, media_type, at_least=f"US:{high}")
                     self.assertEqual((decision.outcome, decision.texts), (REJECT, [f"certification: US:{high}"]))
 
-    def test_a_list_reads_every_rating(self) -> None:
+    def test_a_rule_that_stops_reads_every_rating(self) -> None:
         signals = title_signals(fetch("R", "PG-13"))
         for listed in ("US:R", "US:PG-13"):
             with self.subTest(listed=listed):
                 decision = decide(signals, any_of=[listed])
                 self.assertEqual((decision.outcome, decision.texts), (REJECT, [f"certification: {listed}"]))
-                self.assertNotEqual(decide(signals, none_of=[listed]).outcome, REJECT)
         decision = decide(signals, none_of=["US:G"])
         self.assertEqual(decision.outcome, REJECT)
         self.assertEqual(decision.texts, ["certification: US:R, US:PG-13 is none of the listed"])
+
+    def test_a_mild_release_never_lets_a_strict_one_through(self) -> None:
+        mild, strict = ["US:G", "US:PG-13"], ["US:R", "US:NC-17"]
+        for ratings, passes in ((("R", "PG-13"), False), (("PG-13", "R"), False), (("PG-13", "PG"), True),
+                                (("PG-13", "NR"), True), (("PG-13",), True), (("R",), False)):
+            with self.subTest(ratings=ratings):
+                signals = title_signals(fetch(*ratings))
+                # "Nothing past this list", three ways to write it.
+                for rule in ({"none_of": mild}, {"any_of": strict}):
+                    self.assertEqual(decide(signals, **rule).outcome == REJECT, not passes, rule)
+                self.assertEqual(self.rule(signals, "reject", {"not": {"check": "certification", "any_of": mild}})
+                                 == REJECT, not passes)
+                # A rule that approves, over a default that asks a person.
+                for when in ({"check": "certification", "any_of": mild}, {"check": "certification", "none_of": strict},
+                             {"not": {"check": "certification", "any_of": strict}},
+                             {"all": [{"check": "certification", "any_of": mild}]}):
+                    self.assertEqual(self.rule(signals, "approve", when) == APPROVE, passes, when)
+
+    def test_the_reason_names_only_what_is_not_listed(self) -> None:
+        decision = decide(title_signals(fetch("PG-13", "R")), none_of=["US:PG-13"])
+        self.assertEqual(decision.texts, ["certification: US:R is none of the listed"])
+
+    def rule(self, signals, on_hit, when):
+        """The outcome under one rule, where a title no rule decides waits for a person."""
+        rules = [{"id": "r", "on_hit": on_hit, **when}]
+        if on_hit == "approve":
+            rules.append({"id": "rest", "check": "certification", "none_of": ["US:nothing"], "on_hit": "review"})
+        policy = Policy.model_validate({"auto_approve": "on", "rules": rules})
+        return evaluate(SimpleNamespace(media_type="movie", created_at=None), signals, policy).outcome
 
     def test_an_unordered_rating_does_not_hide_one_that_can_be_ordered(self) -> None:
         for ratings in (("NR", "R"), ("R", "NR")):

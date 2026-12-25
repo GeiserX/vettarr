@@ -335,7 +335,13 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
     return False, ""
 
 
-def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]]) -> Outcome:
+def _strictest(country: str, ratings: list[str]) -> list[str]:
+    """The strictest of a country's ratings, or all of them when its scale orders none."""
+    ranked = [(rank, r) for r in ratings if (rank := certification_rank(country, r)) is not None]
+    return [max(ranked)[1]] if ranked else ratings
+
+
+def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]], stops: bool) -> Outcome:
     if not isinstance(value, Mapping):
         return None, "certification: no data"
     # Country -> its ratings: one as stored, or every one TMDB lists.
@@ -348,15 +354,21 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
             # No rating in the rule's country says nothing about the title.
             return None, f"certification: none for {country}"
         line = certification_rank(country, rating)
-        ranked = [(rank, r) for r in have if (rank := certification_rank(country, r)) is not None]
-        if not ranked or line is None:
-            return None, f"certification: {country}:{have[-1]} cannot be ordered against {rating}"
-        rank, strictest = max(ranked)
+        strictest = _strictest(country, have)[-1]
+        rank = certification_rank(country, strictest)
+        if rank is None or line is None:
+            return None, f"certification: {country}:{strictest} cannot be ordered against {rating}"
         return rank >= line, f"certification: {country}:{strictest}"
     wanted = [_split_cert(v) for v in _words(rule.value, lists)]
     if not wanted:
         return False, ""
+    listed = {(c, r.upper()) for c, r in wanted}
     found = [f"{c}:{have}" for c, r in wanted for have in certs.get(c, ()) if have.upper() == r.upper()]
+    if (op == "any_of") != stops:
+        # A listed rating lets the title through here, so a mild release must
+        # not speak for a strict one: the country's strictest has to be listed.
+        clear = {c for c, have in certs.items() if all((c, r.upper()) in listed for r in _strictest(c, have))}
+        found = [text for text in found if text.partition(":")[0] in clear]
     if op == "any_of":
         return (True, f"certification: {', '.join(found)}") if found else (False, "")
     named = {c for c, _ in wanted}
@@ -364,7 +376,8 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
         return None, f"certification: none for {', '.join(sorted(named))}"
     if found:
         return False, ""
-    shown = ", ".join(f"{c}:{have}" for c in sorted(named & set(certs)) for have in certs[c])
+    shown = ", ".join(f"{c}:{have}" for c in sorted(named & set(certs)) for have in certs[c]
+                      if (c, have.upper()) not in listed)
     return True, f"certification: {shown} is none of the listed"
 
 
@@ -396,8 +409,14 @@ def _check_time(rule: Condition, value: Any) -> Outcome:
     return inside, f"time_window: {value}"
 
 
-def check_rule(rule: Condition, value: Any, lists: Mapping[str, list[str]], min_votes: int) -> Outcome:
-    """Whether one rule hits on one value: True, False, or None for missing data."""
+def check_rule(
+    rule: Condition, value: Any, lists: Mapping[str, list[str]], min_votes: int, stops: bool = True
+) -> Outcome:
+    """Whether one rule hits on one value: True, False, or None for missing data.
+
+    ``stops`` says what a hit does: stop the title (or tell someone), or let
+    it through. Only a country with several ratings reads differently for it.
+    """
     if isinstance(value, Mapping) and "unavailable" in value:
         if value.get("why"):
             return None, f"{rule.check}: {value['why']}"
@@ -415,7 +434,7 @@ def check_rule(rule: Condition, value: Any, lists: Mapping[str, list[str]], min_
     if kind == "bool":
         return _check_bool(rule, value)
     if kind == "certification":
-        return _check_certification(rule, value, lists)
+        return _check_certification(rule, value, lists, stops)
     if kind == "resolution":
         return _check_resolution(rule, value, lists)
     if kind == "time":
@@ -433,17 +452,20 @@ def _signal(name: str, signals: Mapping[str, Any]) -> Any:
 
 
 def _condition(
-    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int
+    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int,
+    stops: bool = True,
 ) -> tuple[bool | None, str, Condition | None]:
     """``check_condition``, plus the leaf whose missing data a missing outcome names."""
     if not cond.is_group:
         min_votes = cond.min_votes if cond.min_votes is not None else min_votes_default
-        hit, text = check_rule(cond, _signal(cond.check, signals), lists, min_votes)
+        hit, text = check_rule(cond, _signal(cond.check, signals), lists, min_votes, stops)
         return hit, text, cond if hit is None else None
     # Every child is checked, none skipped: False settles `all` and True
     # settles `any` whatever a missing child would say, and the text needs
     # every child that hit.
-    outcomes = [_condition(child, signals, lists, min_votes_default) for child in cond.children]
+    # `not` turns a hit into its opposite, so what it holds is read for the opposite effect.
+    inner = stops if cond.not_ is None else not stops
+    outcomes = [_condition(child, signals, lists, min_votes_default, inner) for child in cond.children]
     first_missing = next(((text, leaf) for hit, text, leaf in outcomes if hit is None), None)
     if cond.not_ is not None:
         hit, text, leaf = outcomes[0]
@@ -647,7 +669,7 @@ def evaluate(
     notes: list[Reason] = []
     approved_by: Reason | None = None
     for rule in rules:
-        hit, text, short = _condition(rule, signals, policy.lists, min_votes_default)
+        hit, text, short = _condition(rule, signals, policy.lists, min_votes_default, rule.on_hit != "approve")
         if hit is None:
             value = signals.get(short.check) if short is not None else None
             off = isinstance(value, Mapping) and "unavailable" in value
