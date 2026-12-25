@@ -5,14 +5,14 @@ import functools
 import logging
 import re
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm.attributes import set_committed_value
 
-from vettarr import delivery, dryrun, events, ingest, language
+from vettarr import delivery, dryrun, events, ingest, language, retry
 from vettarr.checker.book_client import BookVerdict, check_book
 from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
 from vettarr.checker.folding import by_script, fold, normalise, only_scripts_of, written_names
@@ -272,6 +272,14 @@ class Work:
         return frozenset(range(min(span), max(span) + 1) if named else column) or None
 
     @functools.cached_property
+    def episodes(self) -> frozenset[tuple[int, int]] | None:
+        """The single episodes its text names, or None for one of a season nobody knows."""
+        read = [releases._seasons(releases._ascii_dashes(line)) for line in self.text.splitlines()]
+        if any(r.piece and not r.episodes for r in read):
+            return None
+        return frozenset(e for r in read for e in r.episodes)
+
+    @functools.cached_property
     def squeezed(self) -> str:
         """The name without spaces, with ü as u and as ue: where to look for a word cheaply."""
         name = releases._prepared(self.title)
@@ -393,6 +401,19 @@ def same_work(ours: Work, theirs: Work) -> bool:
     )
 
 
+def all_of_it(ours: Work, theirs: Work) -> bool:
+    """Whether `theirs` is a copy of `ours` with nothing of it left out: an episode is a copy of its season, not all of it."""
+    if not same_work(ours, theirs):
+        return False
+    if ours.media_type != MediaType.SERIES:
+        return True
+    if ours.episodes is None or theirs.episodes is None:
+        return False
+    if theirs.episodes and not (ours.episodes and ours.episodes <= theirs.episodes):
+        return False
+    return ours.seasons == theirs.seasons or bool(ours.seasons and theirs.seasons and ours.seasons <= theirs.seasons)
+
+
 def _named_alike(ours: Work, theirs: Work) -> bool:
     """What `titles_match` cannot see: a short title, 2 for II, a dropped article, a release under the original title."""
     if ours.squeezed and ours.squeezed == theirs.squeezed:
@@ -446,13 +467,13 @@ def _stored_work(
     )
 
 
-async def _first_copy(ours: Work, others: list[tuple]) -> str | None:
+async def _first_copy(ours: Work, others: list[tuple], is_copy: Callable[[Work, Work], bool] | None = None) -> str | None:
     """The first of these (title, reader, its arguments) that may be the same work.
 
     In a thread: comparing thousands of them would hold up everything else.
     """
     return await asyncio.to_thread(
-        lambda: next((title for title, read, args in others if same_work(ours, read(*args))), None))
+        lambda: next((title for title, read, args in others if (is_copy or same_work)(ours, read(*args))), None))
 
 
 async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
@@ -537,9 +558,10 @@ def _dup_title(item: MediaItem) -> str:
 
 async def _matching_title(
     session, item: MediaItem, statuses, earlier_only=False, also=None, *, tmdb: TMDBResult | None = None,
+    ours: Work | None = None, is_copy: Callable[[Work, Work], bool] | None = None,
 ):
     """The title of another item in one of `statuses` (or matching `also`) that is this one, or None."""
-    ours = _item_work(item, tmdb)
+    ours = ours or _item_work(item, tmdb)
     in_status = MediaItem.status.in_(list(statuses))
     conditions = [
         MediaItem.id != item.id,
@@ -561,7 +583,7 @@ async def _matching_title(
         .outerjoin(ContentCheck, ContentCheck.media_item_id == MediaItem.id)
         .where(*conditions)
     )
-    return await _first_copy(ours, [(row[0], _stored_work, (item.media_type, *row)) for row in existing if row[0]])
+    return await _first_copy(ours, [(row[0], _stored_work, (item.media_type, *row)) for row in existing if row[0]], is_copy)
 
 
 async def _check_settled_copy(session, item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
@@ -789,6 +811,107 @@ async def _last_look(
         return result, None
     signals = {**(result.signals or {}), META_DUPLICATE: settled or CONCURRENT_DUPLICATE}
     return _judge(item, signals, now), settled
+
+
+# What a copy of an approved item that still waits for a release means for it.
+_HERE, _COMING, _PART = "here", "coming", "part"
+
+
+async def copy_of_waiting(session, item: MediaItem) -> tuple[str, str] | None:
+    """The copy that is settled of an item with no release, and what it means for it: `_HERE`, `_COMING` or `_PART`.
+
+    A copy is what every duplicate check calls one. Not for a person who
+    approved the item with a settled copy in sight: they want both.
+    """
+    known = (item.signals or {}).get(META_DUPLICATE)
+    if not _comparable(item) or (
+        known and known != CONCURRENT_DUPLICATE and delivery._approved_by_a_person(item)
+    ):
+        return None
+    check = (
+        await session.execute(select(ContentCheck).where(ContentCheck.media_item_id == item.id))
+    ).scalar_one_or_none()
+    sure = check is not None and ((item.signals or {}).get(META_IDENTITY) or {}).get("ok") is True
+    ours = replace(
+        _stored_work(
+            item.media_type, item.title, item.year, item.season, item.raw_text, item.named_tmdb_id, item.origin_key,
+            check.tmdb_id if sure else None, sure,
+        ),
+        dated=_dup_title(item),
+        **({"tmdb_title": check.tmdb_title, "tmdb_original_title": check.tmdb_original_title} if sure else {}),
+    )
+    for what, statuses, also, is_copy in (
+        (_HERE, (ItemStatus.COMPLETED,), None, all_of_it),
+        (_COMING, _SETTLED_STATUSES, _FETCHING, all_of_it),
+        (_PART, _SETTLED_STATUSES, _FETCHING, same_work),
+    ):
+        if title := await _matching_title(session, item, statuses, also=also, ours=ours, is_copy=is_copy):
+            return title, what
+    return None
+
+
+async def ask_or_leave(session, due: list[MediaItem]) -> tuple[int, Callable[[], Awaitable[None]]]:
+    """Hand the worker each of these items with no release, but one a copy was approved of since. How many.
+
+    A title downloads once. While its copy is on the way the item is left for
+    another day, which counts as one it was asked for, so that it neither
+    downloads beside a copy that arrives nor is lost with one that fails.
+    When all of it is here, it is not asked for again. When only a part is,
+    an episode of the season it asks for, a person is asked, as for any
+    duplicate. Under the lock of `_last_look`, so a copy that is being
+    approved at this moment is seen, or sees this one.
+
+    The caller holds the rows and commits, and then awaits what is returned
+    beside the number: the events and the reviewers' push.
+    """
+    now, asked = _now(), 0
+    held: list[tuple[MediaItem, Verdict]] = []
+    left: list[tuple[MediaItem, str]] = []
+    for media_type in sorted({item.media_type for item in due if _comparable(item)}, key=list(MediaType).index):
+        await _approve_alone(session, media_type)
+    for item in due:
+        copy = await copy_of_waiting(session, item)
+        if copy is None:
+            if not delivery._approved_by_a_person(item) and META_DUPLICATE in (item.signals or {}):
+                item.signals = {k: v for k, v in item.signals.items() if k != META_DUPLICATE}
+            item.status, item.error_message, item.retry_after = ItemStatus.APPROVED, None, None
+            asked += 1
+            continue
+        title, what = copy
+        settled = f"Already approved in vettarr: {title}"
+        # A person who approves it from here on has seen that there is a copy.
+        first = (item.signals or {}).get(META_DUPLICATE) != settled
+        signals = {**(item.signals or {}), META_DUPLICATE: settled}
+        if what == _PART:
+            verdict = _judge(item, signals, now)
+            values = {**outcome_values(verdict, now, duplicate_of=settled), **retry.CLEARED}
+            held.append((item, verdict))
+        else:
+            values = dict(retry.CLEARED) if what == _HERE else retry.ask_tomorrow(item)
+            last = values["retry_after"] is None
+            why = f'another post of it, "{title}", is {"downloaded" if what == _HERE else "approved or on its way"}; ' + (
+                "this one is not asked for again by itself. Approve the item to ask for it as well" if last
+                else "this one is looked at again in a day"
+            )
+            values |= {"error_message": f"{why[0].upper()}{why[1:]}", "signals": signals}
+            if first or last:
+                left.append((item, why))
+        for column, value in values.items():
+            setattr(item, column, value)
+
+    async def tell() -> None:
+        for item, why in left:
+            # `retrying` keeps it from the reviewers: nothing failed, and nobody has to do anything.
+            events.emit(
+                events.DELIVERY_FAILED, item.id, title=item.title, media_type=item.media_type.value,
+                target=delivery.request_kind(item.origin_key) or delivery.QBITTORRENT,
+                reason=why, retrying=True, no_release=True,
+            )
+        for item, verdict in held:
+            emit_decision(item, verdict)
+            await held_for_review(item.id)
+
+    return asked, tell
 
 
 def _needed(item: MediaItem) -> set[str]:

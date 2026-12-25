@@ -1039,11 +1039,12 @@ async def add_direct(ref: ItemRef) -> str | None:
     """Add the item's own torrent, skipping the search.
 
     The ``.torrent`` it was sent with, or the magnet in its post. Returns
-    'downloading' or 'error' like the search does, and None when the item
+    'downloading' or 'error' like the search does, `HELD` when it is not the
+    torrent whose files the rules were read against, and None when the item
     carries no torrent of its own that it may use (``direct_add_of``), so the
     caller searches as before.
     """
-    from vettarr.searcher.search_service import qbittorrent, record_download
+    from vettarr.searcher.search_service import own_torrent_doubt, qbittorrent, record_download
 
     async with async_session() as session:
         item = await session.get(MediaItem, ref.id)
@@ -1058,6 +1059,8 @@ async def add_direct(ref: ItemRef) -> str | None:
             return None
         magnet = m.group(0)
 
+    if held := await own_torrent_doubt(ref, item, data, magnet):
+        return held
     if data is not None:
         add_result = await qbittorrent.add_torrent_file(data, ref.media_type)
     else:

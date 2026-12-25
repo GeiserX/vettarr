@@ -1255,7 +1255,10 @@ class ContextAndSearchSignalTests(unittest.TestCase):
         self.assertEqual(out["post_age_hours"], 30.0)
 
     def test_seeders_from_a_stored_search(self) -> None:
-        stored = TorrentSearch(best_match_title="Some.Film.1080p", best_match_seeders=12, best_match_size=2 * 1024 ** 3)
+        stored = TorrentSearch(
+            best_match_title="Some.Film.1080p", best_match_seeders=12, best_match_size=2 * 1024 ** 3,
+            searched_at=datetime.now(timezone.utc),
+        )
         out = _costly({"seeders", "size_gb"}, session=_Session(_Rows(first=stored)), size_known=False)
         self.assertEqual(out["seeders"], 12)
         self.assertEqual(out["size_gb"], 2.0)
@@ -1274,7 +1277,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
         with mock.patch("vettarr.searcher.search_service.fetch_linked_torrent",
                         mock.AsyncMock(return_value=fetched)):
             out = _costly({"file_count", "file_extensions"}, item=_item(external_links=["https://x/details.php?id=1"]))
-        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"]})
+        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"], "_torrent_hash": mock.ANY})
 
     def _own_torrent_config(self):
         from vettarr.config.schema import Source
@@ -1296,7 +1299,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
                 mock.patch("vettarr.searcher.search_service.fetch_linked_torrent", linked):
             (pathlib.Path(tmp) / "7.torrent").write_bytes(TorrentFileTests().multi())
             out = _costly({"file_count", "file_extensions"}, cfg=self._own_torrent_config())
-        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"]})
+        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"], "_torrent_hash": mock.ANY})
         linked.assert_not_awaited()
 
     def test_a_magnet_direct_add_has_no_file_list(self) -> None:

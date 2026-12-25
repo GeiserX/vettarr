@@ -47,17 +47,20 @@ class HandoverError(Exception):
     asked to be left alone, in seconds. ``maybe`` is True when the request may
     have been received and carried out all the same. ``down`` names the
     service when it is the service that fails, and not this one request.
+    ``hold`` is what a person is told to do once the tries are used up, when
+    the item then waits for a decision and is not an error.
     """
 
     def __init__(
         self, problem: str, *, again: bool, retry_after: float | None = None,
-        maybe: bool = False, down: str | None = None,
+        maybe: bool = False, down: str | None = None, hold: str | None = None,
     ) -> None:
         super().__init__(problem)
         self.again = again
         self.retry_after = retry_after
         self.maybe = maybe
         self.down = down
+        self.hold = hold
 
 
 def now() -> datetime:

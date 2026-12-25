@@ -30,6 +30,7 @@ from vettarr.searcher.fits import episode_of
 from vettarr.searcher.qbittorrent_client import AddOutcome, before_add
 from vettarr.searcher.search_service import (
     ItemRef,
+    note_unchecked_files,
     qbittorrent,
     record_download,
     search_and_download,
@@ -332,14 +333,17 @@ async def _attach(ref: ItemRef) -> bool:
 
 async def _to_download_client(ref: ItemRef) -> str:
     """The download client's path: the post's own torrent, else its linked one, else a search."""
-    if await _attach(ref):
-        return "downloading"
-    token = before_add.set(partial(_remember_add, ref.id))
-    try:
-        # A torrent the post carried itself (a .torrent, a magnet) needs no search.
-        return await add_direct(ref) or await search_and_download(ref)
-    finally:
-        before_add.reset(token)
+    result = "downloading"
+    if not await _attach(ref):
+        token = before_add.set(partial(_remember_add, ref.id))
+        try:
+            # A torrent the post carried itself (a .torrent, a magnet) needs no search.
+            result = await add_direct(ref) or await search_and_download(ref)
+        finally:
+            before_add.reset(token)
+    if result == "downloading":
+        await note_unchecked_files(ref.id)
+    return result
 
 
 @dryrun.about_item("ref")
