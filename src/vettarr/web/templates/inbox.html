@@ -81,14 +81,15 @@
 
     {# Shown by app.js while a row is ticked, which also puts the count in the
        dialog's title. The ticked boxes travel with either button. Approve asks
-       first only when a ticked row waits for data or was rejected by the policy:
-       app.js fills data-confirm from the two lines below, # being how many.
+       first only when a ticked row waits for data, was rejected by the policy
+       or would order a whole series app.js fills data-confirm from the lines below, # being how many.
        `waiting` tells the server which rows that was said of, and `shown` the match each row had. #}
     <div id="bulk-bar" class="bulk-bar" hidden>
         <span data-count role="status">0 selected</span>
         <button class="btn btn-primary" hx-post="/bulk/approve" hx-include="[name='ids']:checked, .row-select:has(:checked) [name='waiting'], .row-select:has(:checked) [name='shown']" hx-swap="none" hx-disabled-elt="#bulk-bar button"
                 data-confirm-title="Approve the selected items?" data-confirm="" data-confirm-action="Approve"
                 data-wait="Still waiting for data: #. Approved now, without that data."
+                data-episode="One episode that would order its whole series: #. Left out: use Approve on the item itself."
                 data-reject="Rejected by the policy: #. Left out: use Approve anyway on the item itself.">Approve</button>
         <button class="btn btn-danger-outline" hx-post="/bulk/reject" hx-include="[name='ids']:checked" hx-swap="none" hx-disabled-elt="#bulk-bar button"
                 data-confirm-title="Reject the selected items?" data-confirm="{{ inbox.bulk_reject_confirm }}" data-confirm-action="Reject">Reject</button>

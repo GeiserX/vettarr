@@ -44,7 +44,7 @@ import httpx
 from sqlalchemy import delete, select, update
 
 from vettarr import dryrun, events, ingest, retry
-from vettarr.checker.policy import META_IDENTITY, legacy_reasons
+from vettarr.checker.policy import META_EPISODE, META_IDENTITY, legacy_reasons
 from vettarr.config import settings
 from vettarr.config.schema import Config
 from vettarr.database import async_session
@@ -664,14 +664,9 @@ def _check_identity(row: Any, label: str) -> str | None:
     )
 
 
-def _check_episode(row: Any, config: Config) -> str | None:
-    """Refuse a whole series for one episode, unless a person approved the item: they were told (``whole_series_for``)."""
-    why = whole_series_for(row, config) if row is not None else None
-    if why is None:
-        return None
-    if _approved_by_a_person(row):
-        return f"sent on a person's approval: {why}"
-    raise DeliveryError(f"{why}. Approve the item yourself to order it all, or reject it")
+def _told_of_whole_series(row: Any) -> bool:
+    """A person approved the item, and its card said what that orders (``Card.whole_series``)."""
+    return _approved_by_a_person(row) and bool((row.signals or {}).get(META_EPISODE))
 
 
 def _with_reasons(row: Any, texts: list[str]) -> list[dict[str, Any]]:
@@ -760,13 +755,13 @@ async def _not_delivered(item: Any) -> str:
     return NOT_DELIVERED
 
 
-async def _failed(item: Any, target: str, problem: str) -> str:
+async def _failed(item: Any, target: str, problem: str, **values: Any) -> str:
     """The target would not take it: the item goes back to a person, with why."""
     # The download client's path asks Prowlarr and the trackers too, and the problem names which it was.
     message = f"{'Download' if target == QBITTORRENT else f'{LABELS[target]} delivery'} failed: {problem}"
     async with async_session() as session:
         await session.execute(_claimed(item.id).values(
-            status=ItemStatus.ERROR, error_message=message, **retry.CLEARED,
+            status=ItemStatus.ERROR, error_message=message, **retry.CLEARED, **values,
         ))
         await forget_marks(session, [item.id])
         await session.commit()
@@ -786,13 +781,23 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
                 f"the item has no TMDB id, and {label} is given a title by it "
                 "(integrations.tmdb must be on, and must have found the title)"
             )
-        overruled = [why for why in (_check_identity(row, label), _check_episode(row, config)) if why]
+        overruled = _check_identity(row, label)
+        if (too_much := whole_series_for(row, config) if row is not None else None) and not _told_of_whole_series(row):
+            # The card says it from here on, so the next approval is of just that.
+            return await _failed(
+                item, target, f"{too_much}. Approve the item yourself to order it all, or reject it",
+                signals={**(row.signals or {}), META_EPISODE: too_much},
+            )
         retry.not_while_down(label)
         handed = await _HAND_OVER[target](item, config)
     except HandoverError as exc:
         return await _not_now(item, target, exc)
 
-    notes = overruled
+    notes = [overruled] if overruled else []
+    if too_much:
+        notes.append(f"sent on a person's approval: {too_much}")
+    elif row is not None and (episode := episode_of(row)):
+        notes.append(f"it is one episode ({episode}), and {label} was asked for its whole season")
     own = own_torrent_of(row, item, config)
     if own:
         notes.append(f"delivered by title: {label} picks its own release, not the {own}")

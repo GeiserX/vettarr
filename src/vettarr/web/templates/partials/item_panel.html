@@ -27,6 +27,7 @@
 
             {% if card.doubted_match %}<p class="notice notice-warn mt-2">{{ card.doubted_match }}</p>{% endif %}
             {% if card.match_set %}<p class="notice notice-info mt-2">{{ card.match_set }}</p>{% endif %}
+            {% if card.whole_series %}<p class="notice notice-warn mt-2">{{ card.whole_series }}</p>{% endif %}
             <div class="panel-actions">
                 {% if card.can_approve %}
                 <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-vals='{"match": "{{ card.match_id }}"}' hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>

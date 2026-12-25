@@ -147,6 +147,7 @@ def _not_approved(
     rejected = sum(card.rejected_by_policy for card in left)
     untitled = sum(card.item.status in REVIEWABLE_STATUSES and not card.can_approve for card in left)
     waiting = sum(card.held == "wait" and card.can_approve and card.id not in confirmed for card in left)
+    whole = sum(card.held == "episode" for card in left)
     said = ""
     if changed:
         said += f" {len(changed)} left out: the match was changed since this page was drawn."
@@ -157,9 +158,11 @@ def _not_approved(
         )
     if rejected:
         said += f" {rejected} left out: rejected by the policy. Use Approve anyway on the item itself."
+    if whole:
+        said += f" {whole} left out: one episode that would order its whole series. Use Approve on the item itself."
     if untitled:
         said += f" {untitled} left out: no title to search for."
-    return said + _left_out(len(ids) - len(changed) - waiting - rejected - untitled, len(done))
+    return said + _left_out(len(ids) - len(changed) - waiting - rejected - whole - untitled, len(done))
 
 
 @router.post("/bulk/approve", response_class=HTMLResponse)

@@ -119,6 +119,10 @@ class MatchSetTests(BotCase):
         self.assertIn("The post was read as \u201cThe &lt;Lantern&gt; Keeper\u201d (2024).", text)
         self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], ["approve:7:22"])
 
+    def test_the_card_says_when_one_episode_orders_its_whole_series(self) -> None:
+        text, _ = self.card(self.held(7, signals={"_episode": "it is one episode, and approving it orders the whole series"}))
+        self.assertIn("It is one episode, and approving it orders the whole series.", text)
+
     def test_the_title_is_not_said_to_be_the_sender_s(self) -> None:
         with (
             mock.patch.object(ingest, "direct_add_of", return_value="magnet"),

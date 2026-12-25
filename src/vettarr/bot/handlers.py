@@ -238,6 +238,9 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
     if auto_line:
         parts.append(auto_line)
 
+    if about.whole_series:
+        parts.append(f"\n\u26a0\ufe0f {_h(about.whole_series)}")
+
     # A duplicate's reason is already the decision line above; say it once.
     if is_flagged and item.error_message and item.error_message not in (item.auto_reasons or []):
         parts.append(f"\n\u26a0\ufe0f <b>Flagged:</b> {_h(words.reason(item.error_message))}")

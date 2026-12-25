@@ -28,6 +28,7 @@
             </div>
             {% if card.doubted_match %}<p class="notice notice-warn mt-2">{{ card.doubted_match }}</p>{% endif %}
             {% if card.match_set %}<p class="notice notice-info mt-2">{{ card.match_set }}</p>{% endif %}
+            {% if card.whole_series %}<p class="notice notice-warn mt-2">{{ card.whole_series }}</p>{% endif %}
             {% if card.reasons %}
             <ul class="reasons">
                 {% for line in card.reasons %}<li>{{ bits.reason(line) }}</li>{% endfor %}

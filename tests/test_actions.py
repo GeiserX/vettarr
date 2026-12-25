@@ -36,6 +36,7 @@ for name, value in {
     os.environ.setdefault(name, value)
 
 from sqlalchemy.sql import operators
+from sqlalchemy.sql.operators import json_getitem_op
 from sqlalchemy.sql.dml import Delete, Update
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -92,6 +93,8 @@ def _value(expr, row):
         if isinstance(row, dict):
             row = row[expr.table.name]
         return getattr(row, expr.key)
+    if isinstance(expr, BinaryExpression) and expr.operator is json_getitem_op:
+        return (_value(expr.left, row) or {}).get(_value(expr.right, row))
     raise NotImplementedError(f"cannot evaluate {type(expr).__name__}: {expr}")
 
 

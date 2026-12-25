@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping
 from sqlalchemy import and_, or_, select, update
 
 from vettarr import delivery, dryrun, ingest, retry
-from vettarr.checker.policy import META_MATCH_SET, unread_torrent
+from vettarr.checker.policy import META_EPISODE, META_MATCH_SET, unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
@@ -308,7 +308,8 @@ async def approve_many(
     Never one the policy rejected: overruling it is a decision about that one item (`approve`).
     One that waits for data only when it is in `waiting`: the ids the person
     was told are approved without that data. ``shown`` is ``card_match`` of
-    `approve` by item: one whose match was changed since is left.
+    `approve` by item: one whose match was changed since is left. So is one
+    episode that would order its whole series: its own card says that, a row does not.
     """
     ids = [int(i) for i in item_ids]
     if not ids:
@@ -318,7 +319,7 @@ async def approve_many(
     if not ids:
         return []
     async with async_session() as session:
-        rows = (await session.execute(_approve_statement(ids, overrule=False).where(or_(
+        rows = (await session.execute(_approve_statement(ids, overrule=False).where(MediaItem.signals[META_EPISODE].as_string().is_(None), or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
         ), *(or_(MediaItem.id != i, _match_is(match)) for i, match in (shown or {}).items() if i in ids)))).all()
         await delivery.forget_marks(session, [row.id for row in rows])

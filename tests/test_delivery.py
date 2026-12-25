@@ -68,6 +68,7 @@ from vettarr.models import (
 from vettarr.searcher import search_service
 from vettarr.searcher.qbittorrent_client import AddOutcome
 from vettarr.searcher.search_service import ItemRef
+from vettarr.web import cards
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 TMDB_ID = 603
@@ -1200,10 +1201,22 @@ class OneEpisodeDeliveryTests(DeliveryCase):
                     self.assertIn("of an unknown season", item.error_message)
 
     def test_a_person_who_was_told_gets_it_and_the_item_says_so(self) -> None:
-        item, ref = self.series(season=None, raw_text=self.POST)
+        item, ref = self.series(season=None, raw_text=self.POST, signals={"_episode": "it orders the whole series"})
         self.work(ref)
         self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
         self.assertIn("sent on a person's approval: it is one episode (E05)", self.reasons(item)[0])
+
+    def test_a_person_whose_card_did_not_say_it_is_told_before_anything_is_ordered(self) -> None:
+        """A card from before the check, or from before `deliver` was changed to Sonarr."""
+        item, ref = self.series(season=None, raw_text=self.POST, signals={"year": 1990})
+        self.work(ref)
+        self.assertEqual((self.ordered(), item.status), (0, ItemStatus.ERROR))
+        self.assertIn("approving it orders the whole series", item.error_message)
+        self.assertEqual(item.signals["year"], 1990)
+        self.assertIn("orders the whole series", cards.Card(item).whole_series)
+        item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+        self.work(ref)
+        self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
 
     def test_a_known_season_and_a_whole_series_are_ordered_as_before(self) -> None:
         approved = dict(auto_decision=AutoDecision.AUTO_APPROVE, auto_decided_at=T0, reviewed_at=T0)
@@ -1213,6 +1226,8 @@ class OneEpisodeDeliveryTests(DeliveryCase):
                 item, ref = self.series(season=season, raw_text=post, **approved)
                 self.work(ref)
                 self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
+                said = "it is one episode (S02E05), and Sonarr was asked for its whole season"
+                self.assertEqual(said in self.reasons(item), season is not None)
 
 
 class SeerrDeliveryTests(DeliveryCase):

@@ -139,7 +139,7 @@
     bar.hidden = !ticked;
     bar.querySelector('[data-count]').textContent = ticked + ' selected';
     const approve = bar.querySelector('[data-wait]'), held = (why) => boxes.filter((box) => box.checked && box.parentElement.dataset.held === why).length;
-    approve.dataset.confirm = ['wait', 'reject'].filter(held).map((why) => approve.dataset[why].replace('#', held(why))).join(' ');
+    approve.dataset.confirm = ['wait', 'episode', 'reject'].filter(held).map((why) => approve.dataset[why].replace('#', held(why))).join(' ');
     bar.querySelector('[data-confirm-action="Reject"]').dataset.confirmTitle = 'Reject ' + ticked + (ticked === 1 ? ' item?' : ' items?');
     const every = document.querySelector('[data-select-all]');
     if (every && !all) every.checked = ticked > 0 && ticked === boxes.length;

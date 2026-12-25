@@ -573,6 +573,13 @@ class ChosenTests(SetMatchCase):
         self.assertEqual(sorted(done), sorted([seen, plain, unsaid]))
         self.assertEqual((await self.row(changed)).status, S.PENDING_REVIEW)
 
+    async def test_several_at_once_leave_an_episode_that_would_order_its_series(self) -> None:
+        self.use(config(auto="shadow"))
+        episode, plain, nothing = [await self.mismatched(signals=s) for s in ({"_episode": "it is one episode"}, {"year": 1990}, None)]
+        self.assertEqual(sorted(await actions.approve_many([episode, plain, nothing])), sorted([plain, nothing]))
+        self.assertEqual((await self.row(episode)).status, S.PENDING_REVIEW)
+        self.assertTrue((await actions.approve(episode)).ok)
+
     async def test_a_match_tmdb_had_found_too_is_said_so(self) -> None:
         self.use(config(auto="shadow"))
         item_id = await self.mismatched()
@@ -903,6 +910,22 @@ class PageTests(web.WebCase):
                     self.assertIn(f"""/approve" hx-vals='{{"match": "{match}"}}'""", page)
                     if name == "inbox_row":
                         self.assertIn(f'name="shown" value="1:{match}"', page)
+
+    def test_every_card_says_that_one_episode_orders_its_series(self) -> None:
+        said = "It is one episode, and approving it orders the whole series."
+        for signals in {}, {"_episode": said[0].lower() + said[1:-1]}:
+            shown = self.detail(media_type=MediaType.SERIES, signals=signals)
+            with self.subTest(signals=signals), mock.patch.object(runtime, "_config", config()):
+                for name, given in (
+                    ("item_panel", {"d": shown}), ("review_card", {"review": cards.Review(card=shown.card, position=1, total=1)}),
+                ):
+                    self.assertEqual(f'notice-warn mt-2">{said}' in cards.render(f"partials/{name}.html", **given), bool(signals))
+                row = cards.render("partials/inbox_row.html", card=shown.card)
+                self.assertEqual(f'data-confirm="{said}" data-confirm-action="Approve"' in row, bool(signals))
+                self.assertEqual('data-held="episode"' in row, bool(signals))
+                from vettarr.web.routes import inbox
+
+                self.assertEqual("1 left out: one episode" in inbox._not_approved([1], [], [shown.card], [], {}), bool(signals))
 
     def test_the_button_s_match_reaches_the_approval_and_a_changed_item_is_read_again(self) -> None:
         self.sign_in()

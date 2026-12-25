@@ -343,8 +343,16 @@ class Card:
 
     @property
     def held(self) -> str:
-        """Why approving it with others asks first: wait, reject (the policy said so), or nothing."""
-        return "wait" if self.item.status is _S.AWAITING_DATA else "reject" if self.rejected_by_policy else ""
+        """Why approving it with others asks first: reject (the policy said so), episode, wait, or nothing."""
+        if self.rejected_by_policy:
+            return "reject"
+        return "episode" if self.whole_series else "wait" if self.item.status is _S.AWAITING_DATA else ""
+
+    @property
+    def whole_series(self) -> str | None:
+        """What approving this one episode orders, when that is the whole series. Delivery sends it only if this was said."""
+        why = (self.item.signals or {}).get(policy.META_EPISODE)
+        return f"{why[0].upper()}{why[1:]}." if why and self.can_approve else None
 
     @property
     def doubted_match(self) -> str | None:
