@@ -161,6 +161,7 @@ jobs:
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
 
           status() { curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$WEB_PORT$1" || true; }
+          SECONDS=0
           until [ "$(status /login)" = 200 ] || [ "$SECONDS" -ge 30 ]; do sleep 1; done
           [ "$(status /login)" = 200 ]
 

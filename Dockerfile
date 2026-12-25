@@ -1,6 +1,8 @@
+FROM ghcr.io/astral-sh/uv:0.12.15 AS uv
+
 FROM python:3.15-slim AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.15 /uv /usr/local/bin/uv
+COPY --from=uv /uv /usr/local/bin/uv
 
 WORKDIR /app
 COPY pyproject.toml uv.lock config.example.yaml ./
@@ -16,12 +18,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && rm -rf /tmp/tailwind
 # --prefix keeps the install apart from the base image, so the final stage
 # copies it without naming the Python minor version (a 3.14 path broke the
-# 3.15 bump). Dependencies come from uv.lock with hashes; the project itself
-# installs with --no-deps so nothing unpinned enters the image.
-RUN uv export --locked --no-dev --no-emit-project -o /tmp/requirements.txt \
-    && pip install --no-cache-dir --require-hashes --prefix=/install -r /tmp/requirements.txt \
-    && pip install --no-cache-dir --no-deps --prefix=/install . \
-    && rm -f /tmp/requirements.txt
+# 3.15 bump). Everything pip fetches is in uv.lock with its hash, the build
+# tools too: they go into this stage only, and --no-build-isolation makes pip
+# use them. --ignore-installed copies a package the app shares with them.
+RUN uv export --locked --only-group build -o /tmp/build.txt \
+    && uv export --locked --no-dev --no-emit-project -o /tmp/requirements.txt \
+    && pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/build.txt \
+    && pip install --no-cache-dir --require-hashes --no-build-isolation --ignore-installed --prefix=/install -r /tmp/requirements.txt \
+    && pip install --no-cache-dir --no-deps --no-build-isolation --prefix=/install . \
+    && rm -f /tmp/build.txt /tmp/requirements.txt
 
 FROM python:3.15-slim
 
