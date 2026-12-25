@@ -106,8 +106,9 @@ _MONTH = re.compile(r"\b(" + "|".join(sorted(language.MONTHS, key=len, reverse=T
 _UNCLEAR_SEASONS = re.compile(
     rf"(?<!\w)(?:s|(?:{releases._SEASON_WORDS})\s?)\d{{1,2}}(?:-s?\d{{1,2}})?+(?:\s-\s|[\s-])"
     r"(?:(?:and|y|et|und|to|a|al)\s)?\d{1,2}(?!\w)"
-    r"|(?<!\w)(?:complete (?:series|collection)|(?:mini)?series? complet[ea]|all (?:the )?seasons"
-    r"|todas las temporadas|integrale?|box ?set|collection|coleccion)(?!\w)")
+    rf"|(?<!\w)(?:{releases._WHOLE_SERIES.pattern}|(?:integral|collection|coleccion)(?!\w))")
+# "T01" is a season in Spanish.
+_SEASON_T = re.compile(r"(?<![^\W\d_])t(?=\d{1,2}(?!\d))", re.IGNORECASE)
 _NUMBER_MARKERS = frozenset("part parte vol volume volumen tomo book libro chapter capitulo no".split())
 # A month in a film or series title is part of its name, not an edition.
 _NO_EDITIONS = {MediaType.MOVIE, MediaType.SERIES}
@@ -165,6 +166,7 @@ def _without_edition(title: str) -> str:
     return _MONTH.sub(" ", _ISSUE.sub(" ", folded))
 
 
+@functools.lru_cache(maxsize=16384)
 def normalize_title(title: str, media_type: MediaType | None = None) -> str:
     """Reduce a title to its core words for duplicate comparison."""
     t = _FILE_EXT.sub("", title)
@@ -194,10 +196,8 @@ def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
     if na == nb:
         return True
     short, long = (na, nb) if len(na) <= len(nb) else (nb, na)
-    if len(short) / len(long) >= _SUBSTR_LEN_RATIO:
-        pat = r"(?:^|\s)" + re.escape(short) + r"(?:\s|$)"
-        if re.search(pat, long):
-            return True
+    if len(short) / len(long) >= _SUBSTR_LEN_RATIO and f" {short} " in f" {long} ":
+        return True
     wa = set(na.split()) - _STOPWORDS
     wb = set(nb.split()) - _STOPWORDS
     shorter = min(len(wa), len(wb))
@@ -224,9 +224,7 @@ class Work:
     #: What TMDB calls it, from a match that is confirmed.
     tmdb_title: str | None = None
     tmdb_original_title: str | None = None
-    #: What `releases.fits` asks an item for as well.
     year: int | None = None
-    episode: str | None = None
 
     @functools.cached_property
     def years(self) -> frozenset[int]:
@@ -240,20 +238,20 @@ class Work:
         """Every season it covers, or None when that is not certain.
 
         The parser keeps the first season of a pack ("S01" of "S01-S03"), so
-        the text is read again, and a season it does not name is not certain.
+        the text is read again. One that names no season leaves the column's.
         """
         column = delivery.seasons_of(self.season) or []
         if not self.text:
             return frozenset(column) or None
         named: set[int] = set()
         for line in self.text.splitlines():
-            line = releases._ascii_dashes(line)
+            line = _SEASON_T.sub("s", releases._ascii_dashes(line))
             read = releases._seasons(line)
             if _UNCLEAR_SEASONS.search(line):
                 return None
             named |= read.whole | {season for season, _ in read.episodes}
         span = named.union(column)
-        return frozenset(range(min(span), max(span) + 1)) if named else None
+        return frozenset(range(min(span), max(span) + 1) if named else column) or None
 
     @functools.cached_property
     def squeezed(self) -> str:
@@ -262,10 +260,16 @@ class Work:
         return fold(f"{name}|{name.translate(releases._UMLAUTS)}").replace(" ", "")
 
     @functools.cached_property
+    def readings(self) -> list[Work]:
+        """The ways to read its title: a book is posted as "Title - Author" and as "Author - Title"."""
+        title, author = releases._title_and_author(self) if self.media_type in _BOOK_TYPES else (None, None)
+        return [self, replace(self, title=f"{author} - {title}")] if author else [self]
+
+    @functools.cached_property
     def telling_words(self) -> list[list[str]]:
         """For each name it has, the words no spelling changes: every release of it has them all."""
         if self.media_type in _BOOK_TYPES:
-            names = [releases._title_and_author(self)[0]]
+            names = [releases._title_and_author(work)[0] for work in self.readings]
         else:
             known = written_names(self.tmdb_title, self.tmdb_original_title)
             names = [releases._ARTICLE.sub("", releases._prepared(n)) for n in [*releases._own_names(self), *known]]
@@ -327,8 +331,9 @@ def _years_apart(a: Work, b: Work) -> bool:
     """Whether both say their year and the two are more than one apart."""
     if any(abs(x - y) <= 1 for x in a.years for y in b.years):
         return False
-    # "Title 1984" is not of 1984.
-    return all(x.years - {int(y) for y in _YEAR.findall(other.title)} for x, other in ((a, b), (b, a)))
+    # "Title.1984.1080p" is not of 1984 when the title is "Title 1984". A column has only the year.
+    return all(
+        x.years - {int(y) for y in _YEAR.findall(other.title) if x.from_client} for x, other in ((a, b), (b, a)))
 
 
 def same_work(ours: Work, theirs: Work) -> bool:
@@ -359,14 +364,18 @@ def same_work(ours: Work, theirs: Work) -> bool:
 
 
 def _named_alike(ours: Work, theirs: Work) -> bool:
-    """What `titles_match` cannot see: a short title, 2 for II, a release under the original title."""
+    """What `titles_match` cannot see: a short title, 2 for II, a dropped article, a release under the original title."""
     if ours.squeezed and ours.squeezed == theirs.squeezed:
         return True
-    if not any(all(w in theirs.squeezed for w in words) for words in ours.telling_words):
+    # Either book may be the one that leaves out its author.
+    return _reads_as(theirs, ours) or (ours.media_type in _BOOK_TYPES and _reads_as(ours, theirs))
+
+
+def _reads_as(name: Work, title: Work) -> bool:
+    if not any(all(w in name.squeezed for w in words) for words in title.telling_words):
         return False  # Reading a name takes a millisecond, and there are thousands.
-    # Any season will do here, so the name is asked only for the ones it has itself.
-    asked = replace(ours, season=None, episode=theirs.title)
-    return releases.fits(theirs.title, asked)[0]
+    text = _SEASON_T.sub("S", name.title) if name.media_type == MediaType.SERIES else name.title
+    return any(releases.fits(text, asked, copy=True)[0] for asked in title.readings)
 
 
 def _item_work(item: MediaItem, tmdb: TMDBResult | None) -> Work:
@@ -393,7 +402,7 @@ def _stored_work(
     link = tmdb_link(raw_text) if request else None
     tmdb_id = link[1] if link else named_tmdb_id or (checked_tmdb_id if checked_ok is True else None)
     return Work(
-        title, media_type, year=year, season=season, tmdb_id=tmdb_id if media_type in _VIDEO_TYPES else None,
+        title, media_type, year=year, season=season, tmdb_id=tmdb_id,
         text="" if request else f"{title}\n{raw_text or ''}",
     )
 
@@ -986,6 +995,10 @@ async def _run_content_check(
 
     With ``keep_match``, a lookup that comes back empty for an item whose
     stored check has a match raises ``LookupMissed`` and stores nothing.
+
+    A stored answer to whether the match is the title asked for is renewed
+    with it: the duplicate check of another item reads both before this one is
+    decided, and after a run that broke off.
     """
     tmdb_result = TMDBResult()
     parents_guide = ParentsGuide()
@@ -1046,6 +1059,8 @@ async def _run_content_check(
     check.title_rule_words = title_flags
     if existing is None:
         session.add(check)
+    if META_IDENTITY in (item.signals or {}):
+        item.signals = {**item.signals, META_IDENTITY: identity(tmdb_result, item)}
     await session.commit()
 
     log.info(

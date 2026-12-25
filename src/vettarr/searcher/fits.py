@@ -44,8 +44,11 @@ def too_small(size: Any, media_type: MediaType) -> bool:
     return isinstance(size, int) and 0 < size < _SMALLEST.get(media_type, 0)
 
 
-def fits(name: str | None, item: Any) -> tuple[bool, str]:
+def fits(name: str | None, item: Any, *, copy: bool = False) -> tuple[bool, str]:
     """Whether a release of this name is the item, and why not when it is not.
+
+    ``copy`` is for the duplicate check, never for a download: it asks whether the name may be a copy,
+    so an article more or less, the season and the year of a series are no reason for a no.
 
     ``item`` is an ``ItemRef`` or a ``SearchItem``. Its ``episode`` says that
     the request asked for that episode, not for the season.
@@ -66,7 +69,7 @@ def fits(name: str | None, item: Any) -> tuple[bool, str]:
         return _fits_issue(text, item)
     if item.media_type in (MediaType.EBOOK, MediaType.AUDIOBOOK, MediaType.MUSIC):
         return _fits_book(text, item)
-    return _fits_video(text, item)
+    return _fits_video(text, item, copy)
 
 
 def episode_asked(season: str | None, raw_text: str | None) -> str | None:
@@ -108,6 +111,8 @@ _COUNT = {word: str(n) for n, words in enumerate((
     "nine nueve", "ten diez"), 1) for word in words.split()}
 # "&" is dropped as punctuation, so the word is too.
 _AND = frozenset(("and", "y", "und"))
+# One word for each of these, in front of a number.
+_MARKERS = {"volume": "vol", "volumen": "vol", "parte": "part", "libro": "book"}
 _JOINERS = re.compile(r"(?<=\w)[-·•*](?=\w)")
 # Where a word of a release name ends. An apostrophe is inside one.
 _WORD = re.compile(r"[^\s\-._,:;!?¡¿()\[\]{}/\\|+&~…–—\"“”«»*#·•=【】]+")
@@ -146,7 +151,9 @@ def _forms(text: str) -> frozenset[tuple[str, ...]]:
         for ws in (words, _join_letters(words)):
             kept = [w for w in ws if w not in _AND] or ws
             if kept:
-                out.add(tuple(_token(w) for w in kept))
+                kept = [_token(w) for w in kept]
+                out.add(tuple(
+                    _MARKERS.get(w, w) if after.isdecimal() else w for w, after in zip(kept, [*kept[1:], ""], strict=True)))
     return frozenset(out)
 
 
@@ -200,10 +207,13 @@ _LOOSE_LATER = re.compile(
     r"|\w*subs?|legendado|\w*dub|dublado|doblad[ao]|lektor|(?:h|half|full)?[\s-]?(?:sbs|ou)"
     r"|(?:ultimate|diamond|platinum|alternate|rogue|producer'?\s?s)\s(?:cut|edition|version)"
     r"|(?:ma|ip|it|max|cr|stan|pmtp|hbo|now)(?=[\s-]web)|(?:tmdb|imdb|tvdb)(?:id)?[\s-]\w+)(?!\w)")
-_WHOLE_SERIES = re.compile(r"(?:the\s)?complete\sseries(?!\w)|(?:(?:la\s)?serie\scompleta|batch)(?!\w)")
+_WHOLE_SERIES = re.compile(
+    r"(?:(?:the\s)?complete\s(?:series|collection)|(?:the\s)?(?:complete\s)?box[\s-]?set|all\s(?:the\s)?seasons"
+    r"|(?:la\s)?(?:mini)?series?\scomplet[ea]|todas\slas\stemporadas|integrale)(?!\w)")
+_BATCH = re.compile(r"batch(?!\w)")
 _SERIES_WORD = re.compile(r"(?<!\w)(?:mini)?series?(?!\w)")
-# "COMPLETE.BLURAY" is a whole disc, of a film as well.
-_COMPLETE = re.compile(r"(?<!\w)(?:batch|complet[ea])(?!\w|[\s-]+(?:uhd|blu|bd|dvd))")
+# "COMPLETE.BLURAY" is a whole disc, and "Complete Collection" a set, of films as well.
+_COMPLETE = re.compile(r"(?<!\w)(?:batch|complet[ea])(?!\w|[\s-]+(?:uhd|blu|bd|dvd|box|collection))")
 # A remake of another country bears the same name.
 _COUNTRY = re.compile(r"(us|uk|au|nz)(?!\w)")
 _AKA = re.compile(r"(?<=\S)[\s.(\[]+aka[\s.]+", re.IGNORECASE)
@@ -330,7 +340,7 @@ def _rest(raw: str, others: Iterable[str], series: bool) -> _Rest | None:
         if (year := _year_at(rest)) is not None:
             lead.append(year)
             at += 4
-        elif (m := (series and _WHOLE_SERIES.match(rest)) or (lead and _LOOSE_LATER.match(rest)) or _LOOSE.match(rest)):
+        elif (m := (series and (_WHOLE_SERIES.match(rest) or _BATCH.match(rest))) or (lead and _LOOSE_LATER.match(rest)) or _LOOSE.match(rest)):
             loose = True
             at += m.end()
         elif (m := _COUNTRY.match(rest)) is not None:
@@ -403,7 +413,7 @@ def _readings(text: str) -> Iterator[tuple[str, list[str]]]:
         yield f"{name} {tail}", names[:n] + names[n + 1:]
 
 
-def _fits_video(text: str, item: Any) -> tuple[bool, str]:
+def _fits_video(text: str, item: Any, copy: bool) -> tuple[bool, str]:
     why, own, series = ANOTHER, _own_names(item), item.media_type == MediaType.SERIES
     checked = [_prepared(n) for n in written_names(getattr(item, "tmdb_title", None), getattr(item, "tmdb_original_title", None))]
     names = list(dict.fromkeys(own + [n for n in checked if fold(n)]))
@@ -427,9 +437,9 @@ def _fits_video(text: str, item: Any) -> tuple[bool, str]:
                     # Not quite the name: something else has to agree.
                     if not exact and not (rest.years and item.year):
                         continue
-                    if article and item.year not in rest.years and not (item.season and rest.seasons):
+                    if article and not copy and item.year not in rest.years and not (item.season and rest.seasons):
                         continue
-                    problem = _problem(rest, item, aside)
+                    problem = _problem(rest, item, aside, copy)
                     if problem is None and strange and (translated or not (rest.years and item.year)):
                         problem = (
                             "its other name is not one of the title's" if translated
@@ -440,9 +450,10 @@ def _fits_video(text: str, item: Any) -> tuple[bool, str]:
     return False, why
 
 
-def _problem(rest: _Rest, item: Any, aside: str) -> str | None:
+def _problem(rest: _Rest, item: Any, aside: str, copy: bool) -> str | None:
     """What a name that has the title still says against it. ``aside`` is what was skipped to find the title."""
-    if not _near(rest.years, item.year):
+    any_season = copy and item.media_type == MediaType.SERIES
+    if not any_season and not _near(rest.years, item.year):
         return f"it is from {rest.years[0]}, not {item.year}"
     if rest.country and not (rest.years and item.year):
         return f"it is the {rest.country.upper()} version, which may be another one"
@@ -455,6 +466,8 @@ def _problem(rest: _Rest, item: Any, aside: str) -> str | None:
         if rest.seasons or _SERIES_WORD.search(rest.text):
             return "it is a series"
         return ANOTHER if rest.part else None
+    if any_season:
+        return None
     asked = _seasons(_ascii_dashes(getattr(item, "episode", None) or item.season or ""))
     if not asked:
         if item.media_type != MediaType.SERIES:
