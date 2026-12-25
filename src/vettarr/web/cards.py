@@ -217,7 +217,7 @@ _VERDICT = {
     policy.REJECT: ("Policy: reject", "flag"),
     policy.WAIT: ("Policy: wait", "muted"),
 }
-_FINDINGS = frozenset({policy.RULE, policy.DUPLICATE, policy.IDENTITY})
+_FINDINGS = frozenset({policy.RULE, policy.DUPLICATE, policy.IDENTITY, policy.EPISODE})
 
 # What a rejection does to the post, in the words the bot asks with.
 REJECT_POST = {

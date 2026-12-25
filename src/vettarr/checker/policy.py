@@ -38,6 +38,11 @@ How a decision is reached, in order:
    from that day, not from the item's arrival; a rule saying ``approve`` holds nothing,
    and its missing data is recorded as a reason.
 8. Otherwise nothing holds the item, and it is approved.
+9. Two things hold whatever the steps above said. While nobody could say
+   whether the item is a film or a series, it is neither approved nor
+   rejected: it waits as for missing data, then goes to a person. And one
+   episode for which the target would order a whole series is not approved:
+   it goes to a person.
 
 The data a type needs is exactly what its rules read: a policy with no
 keyword rule never waits for keywords. A scope's ``when`` reads only the
@@ -54,9 +59,10 @@ A signal snapshot is a JSON-ready mapping, signal name to value:
 - ``{"missing": "why"}`` or no key at all: the data is not in
 - ``{"unavailable": "<integration>"}``: the integration that feeds it is off
 
-plus five keys starting with ``_`` that are not signals: ``_duplicate``
+plus keys starting with ``_`` that are not signals: ``_duplicate``
 (what this item duplicates), ``_identity`` (``{"ok": bool, "text": str}``,
-whether the TMDB match is the title), ``_no_title``, ``_released_on``
+whether the TMDB match is the title), ``_no_title``, ``_episode`` and
+``_film_or_series`` (step 9, each the reason in words), ``_released_on``
 (the first day anyone could watch it) and ``_certifications``
 (``{"US": ["R", "PG-13"], ...}``, every rating a country lists, where
 ``certification`` holds the strictest; the rules read them all).
@@ -111,6 +117,8 @@ CLEAR = "clear"
 SCOPE = "scope"
 LEGACY = "legacy"
 UNREAD = "unread"
+#: One episode, where the target would be asked for the whole series (``META_EPISODE``).
+EPISODE = "episode"
 
 # Rule explanation outcomes (CLEAR and MISSING are defined above).
 HIT = "hit"
@@ -126,6 +134,10 @@ META_IDENTITY = "_identity"
 META_NO_TITLE = "_no_title"
 #: Why the .torrent this item downloads was not read, when it is over a limit.
 META_UNREAD = "_unread"
+#: Why delivering this one episode would order a whole series, when it would.
+META_EPISODE = "_episode"
+#: Why it is not known whether the item is a film or a series, while it is not.
+META_FILM_OR_SERIES = "_film_or_series"
 #: The first day anyone could watch the title, ``YYYY-MM-DD`` (TMDB).
 META_RELEASED_ON = "_released_on"
 #: Country -> every distinct rating TMDB lists for it.
@@ -826,7 +838,23 @@ def evaluate(
     # Last, so what leads a decision is what it leads with without scopes.
     under = (Reason(SCOPE, scope.id, f"{SCOPE_LEAD}{scope.id}"),) if scope is not None else ()
 
+    created = getattr(item, "created_at", None)
+    waited_out = (
+        isinstance(created, datetime) and now is not None
+        and _as_utc(now) - _as_utc(created) >= timedelta(hours=tp.max_wait_hours)
+    )
+
     def done(outcome: str, *reasons: Reason) -> Decision:
+        if doubt := signals.get(META_FILM_OR_SERIES):
+            # Not even which rules apply is known, so none of them settles it.
+            if outcome in (APPROVE, REJECT):
+                outcome = REVIEW if waited_out or tp.when_data_missing == "review" else WAIT
+            reasons = (Reason(IDENTITY, None, str(doubt)), *reasons)
+        if (too_much := signals.get(META_EPISODE)) and outcome in (APPROVE, REVIEW):
+            why = Reason(EPISODE, None, str(too_much))
+            # An approval is held for it. Whatever else a review is for comes first.
+            reasons = (why, *reasons) if outcome == APPROVE else (*reasons, why)
+            outcome = REVIEW
         return Decision(outcome, (*reasons, *under), version)
 
     if early is not None:
@@ -888,7 +916,6 @@ def evaluate(
             return done(REVIEW, *asked, *rest, *notes)
         if "wait" not in held:
             return done(APPROVE, *gaps, *notes)
-        created = getattr(item, "created_at", None)
         if voted_only and votes_from is not None and now is not None:
             if _as_utc(now) - votes_from >= timedelta(hours=tp.max_wait_hours):
                 return done(
@@ -896,13 +923,12 @@ def evaluate(
                     Reason(EXPIRED, None, f"too few votes {tp.max_wait_hours} hours into its first full day out"),
                     *gaps, *notes,
                 )
-        elif isinstance(created, datetime) and now is not None:
-            if _as_utc(now) - _as_utc(created) >= timedelta(hours=tp.max_wait_hours):
-                return done(
-                    REVIEW,
-                    Reason(EXPIRED, None, f"no data after {tp.max_wait_hours} hours"),
-                    *gaps, *notes,
-                )
+        elif waited_out:
+            return done(
+                REVIEW,
+                Reason(EXPIRED, None, f"no data after {tp.max_wait_hours} hours"),
+                *gaps, *notes,
+            )
         return done(WAIT, *gaps, *notes)
 
     cleared: list[Reason] = []

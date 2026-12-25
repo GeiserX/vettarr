@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 
 from vettarr import delivery, dryrun, events, ingest, language
 from vettarr.checker.book_client import BookVerdict, check_book
@@ -20,6 +21,7 @@ from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
     APPROVE,
     META_DUPLICATE,
+    META_FILM_OR_SERIES,
     META_IDENTITY,
     REJECT,
     REVIEW,
@@ -779,8 +781,11 @@ async def _decide(
     duplicate_of: str | None,
     now: datetime,
     twin_of: str | None = None,
+    doubt: str | None = None,
 ) -> Verdict:
     """Gather the item's signals, evaluate the policy, and say what to do.
+
+    ``doubt`` says why it is not known whether the item is a film or a series.
 
     With auto-approval off nothing that costs a request is asked: the
     decision is still made and recorded, from what was looked up already.
@@ -793,6 +798,8 @@ async def _decide(
         duplicate_of=duplicate_of, twin_of=twin_of, now=now,
         lookups=cfg.policy.auto_approve != "off",
     )
+    if doubt:
+        snapshot[META_FILM_OR_SERIES] = doubt
     return _judge(item, snapshot, now)
 
 
@@ -862,7 +869,7 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
             # title): that wins, and the parser fills in the rest.
             parsed.title, parsed.media_type = item.title, item.media_type
             parsed.year = item.year or parsed.year
-            # A film has none: a check may have found that "Open Season 2" is a film's title.
+            # A film has none: an earlier run may have found that "Open Season 2" is a film's title.
             parsed.season = None if item.media_type == MediaType.MOVIE else item.season or parsed.season
         read = {
             "media_type": parsed.media_type,
@@ -891,7 +898,8 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
             await _write_if_still(session, item, ItemStatus.PENDING_PARSE, read)
             return
 
-        read["status"] = ItemStatus.PARSED
+        film, doubt = await _film_after_all(item, parsed.title, parsed.media_type)
+        read.update(film, status=ItemStatus.PARSED)
         if not await _write_if_still(session, item, ItemStatus.PENDING_PARSE, read):
             log.info("Item %d is another run's already; leaving it alone", item_id)
             return
@@ -924,7 +932,7 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
 
         now = _now()
         result = await _decide(
-            session, item, tmdb_result, parents_guide, book, dup_match, now, twin_of=twin_of,
+            session, item, tmdb_result, parents_guide, book, dup_match, now, twin_of=twin_of, doubt=doubt,
         )
         result, settled = await _last_look(session, item, result, now, tmdb=tmdb_result)
         dup_match = dup_match or settled
@@ -989,6 +997,35 @@ async def _check_content(
     return await _run_content_check(session, item)
 
 
+def _named_id(item: MediaItem) -> int | None:
+    """The TMDB id the item itself names, by which its record is read, never by its title.
+
+    A Seerr request names its title by TMDB id, and that id is what gets
+    approved there. So is a title a link named, on every check.
+    """
+    asked = tmdb_link(item.raw_text) if seerr_api.request_of(item.origin_key) else None
+    return asked[1] if asked is not None else item.named_tmdb_id
+
+
+async def _film_after_all(
+    item: MediaItem, title: str | None, media_type: MediaType,
+) -> tuple[dict, str | None]:
+    """What to write on an item read as a series when it is a film (``ingest.film_of``), and why nobody could say.
+
+    Writes nothing: the lookup takes network time, and a person may decide
+    the item meanwhile. The caller puts the columns in its conditional UPDATE.
+    """
+    if _named_id(item) is not None:
+        return {}, None
+    try:
+        film = await ingest.film_of(title, media_type, item.raw_text)
+    except ingest.LookupFailed as exc:
+        return {}, str(exc)
+    if film is None:
+        return {}, None
+    return {"title": film.title, "year": film.year, "season": None, "media_type": film.media_type}, None
+
+
 class LookupMissed(Exception):
     """The title lookup found nothing where the item's stored check has a match.
 
@@ -1019,13 +1056,7 @@ async def _run_content_check(
     tmdb_result = TMDBResult()
     parents_guide = ParentsGuide()
 
-    # A Seerr request names its title by TMDB id, and that id is what gets
-    # approved there: the record is read by it, never searched for by name.
-    # So is a title a link named, on every check.
-    asked = tmdb_link(item.raw_text) if seerr_api.request_of(item.origin_key) else None
-    named = asked[1] if asked is not None else item.named_tmdb_id
-    if named is None and (film := await ingest.film_of(item)) is not None:
-        item.title, item.year, item.season, item.media_type = film.title, film.year, None, film.media_type
+    named = _named_id(item)
     try:
         if named is not None:
             tmdb_result = await tmdb_client.by_id(named, item.media_type)
@@ -1165,14 +1196,16 @@ async def _write_recheck_result(
     flags: list[str],
     duplicate_of: str | None,
     now: datetime,
+    film: dict,
 ) -> bool:
     """Write the decision, but only if the item is still the one we claimed.
 
     Everything between the claim and here is network time. If the operator rejected
     the item while TMDB and IMDb were being asked, their decision is the one that
-    counts and this UPDATE matches nothing.
+    counts and this UPDATE matches nothing. ``film`` is what the item turned out
+    to be meanwhile (``_film_after_all``), and lands or is dropped with the decision.
     """
-    values = decision_values(result, now)
+    values = {**film, **decision_values(result, now)}
     if duplicate_of:
         values["error_message"] = duplicate_of
         values["auto_recommendation"] = Recommendation.REJECT
@@ -1243,6 +1276,12 @@ async def recheck_waiting_items(
                 tmdb_result: TMDBResult | None = None
                 parents_guide: ParentsGuide | None = None
                 flags: list[str] = []
+                film, doubt = await _film_after_all(item, item.title, item.media_type)
+                if doubt and keep_match:
+                    raise LookupMissed(item_id)
+                for column, value in film.items():
+                    # Read as the film from here on, and written with the decision only: this marks nothing as changed.
+                    set_committed_value(item, column, value)
                 if item.media_type in _VIDEO_TYPES and item.title:
                     tmdb_result, parents_guide = await _run_content_check(
                         session, item, keep_match=keep_match
@@ -1253,14 +1292,14 @@ async def recheck_waiting_items(
                 book = None if duplicate_of else await _lookup_book(item)
                 now = _now()
                 result = await _decide(
-                    session, item, tmdb_result, parents_guide, book, duplicate_of, now
+                    session, item, tmdb_result, parents_guide, book, duplicate_of, now, doubt=doubt,
                 )
                 result, settled = await _last_look(session, item, result, now, tmdb=tmdb_result)
                 duplicate_of = duplicate_of or settled
                 if item.media_type in _VIDEO_TYPES:
                     _rec, flags = flags_of(result.decision)
                 if await _write_recheck_result(
-                    session, item_id, result, flags, duplicate_of, _now()
+                    session, item_id, result, flags, duplicate_of, _now(), film
                 ):
                     count += 1
                     if decisions is not None:
@@ -1475,7 +1514,6 @@ async def _hold_unfinished(item_id: int, tries: int, exc: Exception) -> None:
             return
         reasons = (Reason(
             UNAVAILABLE, None,
-            str(exc) if isinstance(exc, ingest.LookupFailed) else
             f"It could not be checked: {tries} tries failed ({type(exc).__name__}). "
             "The service log has the details.",
         ),)

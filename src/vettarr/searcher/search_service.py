@@ -147,7 +147,7 @@ def asked_of(row: Any, check: Any) -> SearchItem:
     return SearchItem(
         row.title, row.year, row.season, row.media_type,
         **{name: getattr(check, name, None) for name in ("tmdb_title", "tmdb_id", "imdb_id", "tmdb_original_title")},
-        episode=episode_asked(row.season, row.raw_text),
+        episode=episode_asked(row.season, row.raw_text, row.title),
     )
 
 

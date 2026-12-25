@@ -11,6 +11,7 @@ from vettarr.release_name import (
     BOOK_TAG,
     DIMENSIONS,
     SOURCE,
+    TALK,
     VIDEO_EXT,
     VIDEO_TAG,
     ReleaseName,
@@ -290,7 +291,10 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     # too, and all three sit below this point.
     #
     # A line with a book's tag names no video: "Mastering.4K.Video.2023.PDF".
-    names = "\n".join(line for line in _without_links(text).split("\n") if not BOOK_TAG.search(line))
+    # Nor does what a person says about one, but a season written "S02" is always read.
+    lines = [line for line in _without_links(text).split("\n") if not BOOK_TAG.search(line)]
+    seasons = "\n".join(lines)
+    names = "\n".join(line for line in lines if not TALK.search(line))
     video = _has_video_markers(names)
     for media_type, pattern in fmt.headers:
         if video and media_type not in VIDEO_TYPES:
@@ -307,7 +311,7 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     series_hint = hints.get(MediaType.SERIES)
     if (
         _PACK_RE.search(text)
-        or _SEASON_RE.search(names)
+        or _SEASON_RE.search(seasons)
         or _names_series(names, surely=True)
         or (series_hint is not None and series_hint.search(text))
     ):
@@ -357,8 +361,8 @@ def _names_series(text: str, *, surely: bool) -> bool:
         release = read_release_name(line)
         if release is None or not release.series:
             continue
-        sure = release.season is not None and not release.season_in_words
-        if sure == surely and (sure or line.lstrip().startswith("[") or _is_video_name(line, release)):
+        sure = release.season is not None and not release.season_in_doubt
+        if sure == surely and (sure or release.season_or_aspect or line.lstrip().startswith("[") or _is_video_name(line, release)):
             return True
     return False
 
@@ -445,7 +449,7 @@ def _extract_header_fields(fmt: Format, text: str, item: ParsedItem) -> None:
     if not item.source and header_source:
         item.source = header_source
 
-    if not item.season:
+    if not item.season and not _is_book(item):
         sm = _SEASON_RE.search(text)
         if sm:
             item.season = f"S{sm.group(1)}"
@@ -461,7 +465,7 @@ def _extract_type_line_fields(fmt: Format, text: str, item: ParsedItem) -> None:
     _extract_release_from_line(first_line, item)
     _read_type_line(fmt, text, item)
 
-    if not item.season:
+    if not item.season and not _is_book(item):
         sm = _SEASON_RE.search(text)
         if sm:
             item.season = f"S{sm.group(1)}"
@@ -485,6 +489,11 @@ def _release_name(line: str, media_type: MediaType) -> ReleaseName | None:
     return read_release_name(line, video=dotted or None, seasons=media_type != MediaType.MOVIE)
 
 
+def _is_book(item: ParsedItem) -> bool:
+    """Anything to read or to hear: it has no season, and a video word is a word of its title."""
+    return item.media_type not in (*VIDEO_TYPES, MediaType.UNKNOWN)
+
+
 def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     """Extract title, year, quality, source from a release name line."""
     m = _QUALITY_RE.search(line)
@@ -499,7 +508,7 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     if m:
         item.release_group = m.group(1)
 
-    book = item.media_type not in (*VIDEO_TYPES, MediaType.UNKNOWN) or BOOK_TAG.search(line)
+    book = _is_book(item) or BOOK_TAG.search(line)
     release = None if book else _release_name(line, item.media_type)
     if release is not None and release.title:
         item.title, item.year = release.title, release.year
@@ -525,9 +534,10 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
 
     title = re.sub(r"\s+", " ", title).strip()
     season_m = _SEASON_RE.search(title)
-    if season_m and not item.season:
+    if season_m and not item.season and not book:
         item.season = f"S{season_m.group(1)}"
-    title = re.sub(r"\s+S\d{2}(?:E\d{2,3})?$", "", title, flags=re.IGNORECASE).strip()
+    if not book:
+        title = re.sub(r"\s+S\d{2}(?:E\d{2,3})?$", "", title, flags=re.IGNORECASE).strip()
     title = _DASH_END.sub("", title).strip()
     if title:
         item.title = title

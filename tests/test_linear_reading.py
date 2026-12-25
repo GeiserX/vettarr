@@ -13,6 +13,7 @@ from vettarr import ingest, pipeline
 from vettarr.checker import gather
 from vettarr.config.schema import FormatProfile
 from vettarr.parser import formats, regex_parser
+from vettarr.release_name import one_episode
 
 _TESTS = pathlib.Path(__file__).parent
 _DEMO = _TESTS.parent / "src" / "vettarr" / "demo.py"
@@ -42,6 +43,13 @@ class GrowthTests(unittest.TestCase):
         "split_release_name, years": (ingest.split_release_name, lambda n: "a " + "2019 " * n + "1080p"),
         "split_release_name, Season then spaces": (
             ingest.split_release_name, lambda n: "a " + "Season" + " " * 10 * n + "x 1080p"),
+        "split_release_name, years then a shape": (
+            ingest.split_release_name, lambda n: "a " + "2019 " * n + "04x03 1080p"),
+        "split_release_name, (": (ingest.split_release_name, lambda n: "[a] b 1080p " + "( 1" * 10 * n),
+        "one_episode, lines": (lambda t: one_episode("b", t), lambda n: "[a] b - 05 x 1080p\n" * n),
+        "parse_message, questions": (_parse, lambda n: "a 1080p " + "?" * 10 * n + "x"),
+        "parse_message, words then a question": (_parse, lambda n: "a? " * 5 * n + "1080p x"),
+        "parse_message, 2x05 then spaces": (_parse, lambda n: "a 2x05" + " " * 10 * n + "x"),
         "split_release_name, underscores": (ingest.split_release_name, lambda n: "a 1080p " + "_" * 10 * n + "x"),
         "split_release_name, days": (ingest.split_release_name, lambda n: "a " + "2024 03 15 " * n + "1080p"),
         "split_release_name, tags in capitals": (ingest.split_release_name, lambda n: "a " + "PROPER " * n + "1080p"),

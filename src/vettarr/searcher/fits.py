@@ -23,6 +23,7 @@ from vettarr.checker.folding import fold, written_names
 from vettarr.config import settings
 from vettarr.language import MONTHS
 from vettarr.models import MediaType
+from vettarr.release_name import one_episode
 
 _MIB = 1024 * 1024
 # Under these a release cannot be what its name says.
@@ -72,13 +73,21 @@ def fits(name: str | None, item: Any, *, copy: bool = False) -> tuple[bool, str]
     return _fits_video(text, item, copy)
 
 
-def episode_asked(season: str | None, raw_text: str | None) -> str | None:
-    """The episodes a post names, when it names no whole season: an item keeps only the season of "S02E05"."""
+def episode_asked(season: str | None, raw_text: str | None, title: str | None = None) -> str | None:
+    """The episodes a post names, when it names no whole season: an item keeps only the season of "S02E05".
+
+    "E05" is episode 5 of a season nobody knows: "[Group] Some Show - 05".
+    """
     asked, text = _seasons(_ascii_dashes(season or "")), (raw_text or "").strip()
     # With no season it may be the day of a daily show. Further down, a day is when something was posted.
     named = _seasons(_ascii_dashes(text if asked else text.partition("\n")[0]))
     episodes = sorted((s, e) for s, e in named.episodes if s in asked.whole or (not asked and s > 99))
-    return " ".join(_called(*e) for e in episodes) if episodes and not named.whole else None
+    if episodes and not named.whole:
+        return " ".join(_called(*e) for e in episodes)
+    one = one_episode(title, raw_text)
+    if one is None or not one.startswith("E"):
+        return one
+    return f"S{min(asked.whole):02d}{one}" if asked.whole else one
 
 
 # --- reading words ----------------------------------------------------------
@@ -244,6 +253,7 @@ _SEASON_NAMED = re.compile(rf"(?<!\w)(?:{_SEASON_WORDS})\s?{_NTH}(?:\s?(?:-|to|a
 _SEASON_NTH = re.compile(r"(?<!\w)(\d{1,2})(?:a|o|ª|º|st|nd|rd|th)\s(?:season|temporada)(?!\w)")
 _EPISODE = re.compile(r"(?<!\w)s(\d{1,2})[\s-]?((?:[\s-]?e\d{1,4})+)(?:-(\d{1,4}))?(?!\w)")
 _EPISODE_X = re.compile(r"(?<!\w)(\d{1,2})x(\d{1,3})(?:-(\d{1,3}))?(?!\w)")
+_NO_SEASON = re.compile(r"E(\d+)")
 _EPISODE_ONLY = re.compile(
     r"(?<!\w)(?:episode|episodio|ep|cap|capitulo|e)\s?\d{1,4}(?!\w)|(?<=\d) - \d{1,4}(?!\w)")
 # A daily show names its episodes by their day: kept as season 2024, episode 315.
@@ -429,6 +439,7 @@ def _fits_video(text: str, item: Any, copy: bool) -> tuple[bool, str]:
             for begin, wanted, article in pairs:
                 for end, exact in _starts(begin, wanted):
                     after = begin[end:]
+                    number = _NUMBER_ONLY.match(after) if series else None
                     if series:
                         after = _NUMBER_ONLY.sub(r" S01E\1", _ALL_EPISODES.sub(" S01 ", after))
                     rest = _rest(after, (n for n in names if n != name), series)
@@ -439,7 +450,7 @@ def _fits_video(text: str, item: Any, copy: bool) -> tuple[bool, str]:
                         continue
                     if article and not copy and item.year not in rest.years and not (item.season and rest.seasons):
                         continue
-                    problem = _problem(rest, item, aside, copy)
+                    problem = _problem(rest, item, aside, copy, int(number[1]) if number else None)
                     if problem is None and strange and (translated or not (rest.years and item.year)):
                         problem = (
                             "its other name is not one of the title's" if translated
@@ -450,8 +461,11 @@ def _fits_video(text: str, item: Any, copy: bool) -> tuple[bool, str]:
     return False, why
 
 
-def _problem(rest: _Rest, item: Any, aside: str, copy: bool) -> str | None:
-    """What a name that has the title still says against it. ``aside`` is what was skipped to find the title."""
+def _problem(rest: _Rest, item: Any, aside: str, copy: bool, number: int | None) -> str | None:
+    """What a name that has the title still says against it.
+
+    ``aside`` is what was skipped to find the title, ``number`` the episode of "Some Show - 05".
+    """
     any_season = copy and item.media_type == MediaType.SERIES
     if not any_season and not _near(rest.years, item.year):
         return f"it is from {rest.years[0]}, not {item.year}"
@@ -468,7 +482,11 @@ def _problem(rest: _Rest, item: Any, aside: str, copy: bool) -> str | None:
         return ANOTHER if rest.part else None
     if any_season:
         return None
-    asked = _seasons(_ascii_dashes(getattr(item, "episode", None) or item.season or ""))
+    wanted = getattr(item, "episode", None) or ""
+    if (counted := _NO_SEASON.fullmatch(wanted)) is not None:
+        # "S01E05" may be another season's, and a pack is more than was asked for.
+        return None if number == int(counted[1]) else f"it does not say that it is episode {int(counted[1])}, with no season"
+    asked = _seasons(_ascii_dashes(wanted or item.season or ""))
     if not asked:
         if item.media_type != MediaType.SERIES:
             return None

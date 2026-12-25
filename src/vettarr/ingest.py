@@ -44,7 +44,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, urlparse
 
 import httpx
 from sqlalchemy import and_, or_, select, update
@@ -57,6 +56,7 @@ from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
 from vettarr.parser.regex_parser import has_release_structure, should_skip_message
+from vettarr.release_name import MAGNET as _MAGNET
 from vettarr.release_name import (
     BOOK_FORMATS,
     BOOK_TAG,
@@ -65,6 +65,8 @@ from vettarr.release_name import (
     TAGS,
     VIDEO_WORDS,
     drop_bracketed,
+    magnet_name,
+    names_in,
     read_release_name,
 )
 
@@ -92,7 +94,6 @@ _TMDB_BASE = "https://api.themoviedb.org/3"
 # Reactions Telegram accepts on any chat with default reactions.
 REACTIONS = {"download": "\U0001f44d", "reject": "\U0001f44e"}
 
-_MAGNET = re.compile(r"magnet:\?[^\s<>\"']+", re.IGNORECASE)
 _URL = re.compile(r"https?://\S+")
 _IMDB = re.compile(r"imdb\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?title/(tt\d{5,})", re.IGNORECASE)
 _TMDB = re.compile(r"themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
@@ -345,12 +346,6 @@ def torrent_name(data: bytes) -> tuple[str | None, list[str]]:
         return None, []
 
 
-def magnet_name(magnet: str) -> str | None:
-    """The display name a magnet carries (``dn``), if any."""
-    names = parse_qs(urlparse(magnet).query).get("dn")
-    return (names[0].strip() or None) if names else None
-
-
 def split_release_name(name: str, *, video: bool | None = None) -> tuple[str | None, int | None, str | None]:
     """(title, year, season) of a release name or a typed title.
 
@@ -499,12 +494,17 @@ async def resolve_title(text: str) -> Resolved | None:
 
 
 async def _by_exact_name(title: str | None, year: int | None) -> Resolved | None:
+    return next(iter(await _all_by_exact_name(title, year)), None)
+
+
+async def _all_by_exact_name(title: str | None, year: int | None) -> list[Resolved]:
     if not title:
-        return None
+        return []
     wanted = _fold(title)
     if not wanted:
-        return None
+        return []
     data = await _tmdb_get("/search/multi", query=title)
+    found = []
     for result in (data or {}).get("results", []):
         kind = result.get("media_type")
         if kind not in ("movie", "tv"):
@@ -518,8 +518,8 @@ async def _by_exact_name(title: str | None, year: int | None) -> Resolved | None
         resolved = _from_tmdb(result, kind)
         if year is not None and (resolved.year is None or abs(resolved.year - year) > 1):
             continue
-        return resolved
-    return None
+        found.append(resolved)
+    return found
 
 
 async def resolve_name(name: str, files: list[str] | None = None) -> Resolved:
@@ -541,32 +541,32 @@ async def resolve_name(name: str, files: list[str] | None = None) -> Resolved:
     return Resolved(title=title, year=year, media_type=media_type, season=season)
 
 
-async def film_of(item: MediaItem) -> Resolved | None:
-    """The film an item read as a series is after all, when TMDB knows one by its whole name and year.
+async def film_of(title: str | None, media_type: MediaType, text: str | None) -> Resolved | None:
+    """The film a post read as a series is after all, when TMDB knows one by its whole name and year, and no series.
 
     "Open Season 2" (2008) is a film, and its name reads as season 2 of
-    "Open". Only a season in words with a year after it leaves that doubt.
-    Every content check asks, so one that got no answer (``LookupFailed``)
-    is made good by the next.
+    "Open". So does "Some Film 1955 04x03", in the shape old films have. Only
+    a season in words with a year after it, and "04x03" right after a year,
+    leave that doubt. ``LookupFailed`` when TMDB gives no answer.
     """
-    if item.media_type != MediaType.SERIES:
+    if media_type != MediaType.SERIES:
         return None
-    text = item.raw_text or ""
-    magnet = _MAGNET.search(text)
-    names = [magnet_name(magnet.group(0)) or ""] if magnet else text.splitlines()
-    for name in names:
+    for name in names_in(text):
         # The item is a video already, whatever this line says of itself.
         release = read_release_name(name, video=True)
-        if release is None or not release.season_in_words or release.title != item.title:
+        if release is None or not release.season_in_doubt or release.title != title:
             continue
         film = read_release_name(name, video=True, seasons=False)
-        if film is None or film.year is None or film.title == release.title:
+        if film is None or film.year is None or (release.season_in_words and film.title == release.title):
             return None
         try:
-            found = await _by_exact_name(film.title, film.year)
+            found = await _all_by_exact_name(film.title, film.year)
         except LookupFailed:
             raise LookupFailed(FILM_OR_SERIES) from None
-        if found is None or found.media_type != MediaType.MOVIE:
+        if release.season_or_aspect:
+            # An episode is posted this way too, so nothing but the very year will do.
+            found = [f for f in found if f.year == film.year]
+        if not found or any(f.media_type != MediaType.MOVIE for f in found):
             return None
         return Resolved(title=film.title, year=film.year, media_type=MediaType.MOVIE)
     return None

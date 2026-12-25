@@ -39,7 +39,7 @@ import httpx
 
 import delivery_fakes as fakes
 from delivery_fakes import API_KEY, TVDB_ID, FakeRadarr, FakeSeerr, FakeSonarr
-from test_actions import Store, make_item
+from test_actions import T0, Store, make_item
 from test_wiring import _throwaway_postgres
 
 from vettarr import actions, delivery, events, ingest, retry, review, scheduler, search_jobs
@@ -1176,6 +1176,43 @@ class SonarrDeliveryTests(DeliveryCase):
 # ---------------------------------------------------------------------------
 # Seerr
 # ---------------------------------------------------------------------------
+
+
+class OneEpisodeDeliveryTests(DeliveryCase):
+    """Sonarr and Seerr take seasons: one episode of an unknown one would order the whole series."""
+
+    POST = "[Group] Some Show - 05 [1080p]"
+    SONARR, SEERR = {"series": "sonarr"}, {"series": "seerr"}
+
+    def ordered(self) -> int:
+        return len(self.sonarr.sent("POST", "/api/v3/series")) + len(self.seerr.sent("POST", "/api/v1/request"))
+
+    def test_the_policy_s_own_approval_orders_nothing(self) -> None:
+        for deliver in (self.SONARR, self.SEERR):
+            for post in (self.POST, "Some.Show.2024.03.15.1080p.WEB-DL.x264-GRP"):
+                self.setUp()
+                with self.subTest(deliver=deliver, post=post), mock.patch.object(settings, "_config", config(deliver)):
+                    item, ref = self.series(
+                        season=None, raw_text=post, auto_decision=AutoDecision.AUTO_APPROVE, auto_decided_at=T0, reviewed_at=T0)
+                    self.work(ref)
+                    self.assertEqual(self.ordered(), 0)
+                    self.assertEqual(item.status, ItemStatus.ERROR)
+                    self.assertIn("of an unknown season", item.error_message)
+
+    def test_a_person_who_was_told_gets_it_and_the_item_says_so(self) -> None:
+        item, ref = self.series(season=None, raw_text=self.POST)
+        self.work(ref)
+        self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
+        self.assertIn("sent on a person's approval: it is one episode (E05)", self.reasons(item)[0])
+
+    def test_a_known_season_and_a_whole_series_are_ordered_as_before(self) -> None:
+        approved = dict(auto_decision=AutoDecision.AUTO_APPROVE, auto_decided_at=T0, reviewed_at=T0)
+        for season, post in (("S02", "[Group] Some Show S2 - 05 [1080p]"), (None, "Some.Show.COMPLETE.1080p.WEB-DL.x264-GRP")):
+            self.setUp()
+            with self.subTest(post=post):
+                item, ref = self.series(season=season, raw_text=post, **approved)
+                self.work(ref)
+                self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
 
 
 class SeerrDeliveryTests(DeliveryCase):

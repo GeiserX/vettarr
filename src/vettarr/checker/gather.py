@@ -33,6 +33,7 @@ from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
     META_CERTIFICATIONS,
     META_DUPLICATE,
+    META_EPISODE,
     META_IDENTITY,
     META_MIN_VOTES,
     META_NO_TITLE,
@@ -47,7 +48,7 @@ from vettarr.checker.policy import (
 from vettarr.checker.tmdb_client import TMDBResult
 from vettarr.config.schema import ReleaseWords
 from vettarr.config.signals import SIGNALS
-from vettarr.release_name import EPISODE
+from vettarr.release_name import EPISODE, one_episode
 
 log = logging.getLogger(__name__)
 
@@ -347,7 +348,7 @@ def series_signals(
     season = getattr(item, "season", None)
     full_season = _compiled(words).full_season
     out: dict[str, Any] = {}
-    single = EPISODE.search(raw)
+    single = EPISODE.search(raw) or one_episode(getattr(item, "title", None), getattr(item, "raw_text", None))
     if single:
         out["season_complete"] = False
     elif season or _PACK.search(raw) or (full_season is not None and full_season.search(raw)):
@@ -437,6 +438,7 @@ def base_signals(
     now: datetime,
 ) -> dict[str, Any]:
     """Every signal that costs nothing more than what was already looked up."""
+    from vettarr import delivery
     from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
 
     media_type = _media_type(item)
@@ -463,6 +465,8 @@ def base_signals(
             snapshot.update(
                 series_signals(tmdb, item, tmdb_on=integrations.enabled("tmdb"), words=cfg.release_words)
             )
+            if (too_much := delivery.whole_series_for(item, cfg)) is not None:
+                snapshot[META_EPISODE] = too_much
     else:
         snapshot.update(book_signals(book, looked_up=book_looked_up))
     year = (tmdb.year if tmdb is not None and tmdb.year else None) or getattr(item, "year", None)
@@ -794,7 +798,7 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
         tmdb_title=tmdb.title if tmdb else None,
         tmdb_id=tmdb.tmdb_id if tmdb else None, imdb_id=tmdb.imdb_id if tmdb else None,
         tmdb_original_title=tmdb.original_title if tmdb else None,
-        episode=episode_asked(item.season, getattr(item, "raw_text", None)),
+        episode=episode_asked(item.season, getattr(item, "raw_text", None), item.title),
     )
     stored = await _latest_search(session, item.id)
     if stored is not None and (stored.best_match_title or stored.prowlarr_results):

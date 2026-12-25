@@ -472,6 +472,7 @@ class FitsTable(unittest.TestCase):
             (None, "Some.Show.2024.03.15.1080p", "2024-03-15"),
             (None, "Some Show 2024\n\nPosted 2024-03-15", None),
             (None, "Some Show 15/03/2024", None),
+            (None, "[Group] Some Show - 05 [1080p]", "E05"),
             ("S02", "Some Show S02 2024.03.15", None),
         ):
             with self.subTest(post=post):

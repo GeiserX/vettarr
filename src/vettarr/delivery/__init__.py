@@ -68,6 +68,7 @@ from vettarr.models import (
 )
 from vettarr.retry import HandoverError
 from vettarr.searcher import providers
+from vettarr.searcher.fits import episode_asked
 
 log = logging.getLogger(__name__)
 
@@ -155,6 +156,27 @@ def seasons_of(season: str | None) -> list[int] | None:
     for first, last in _SEASON_RANGE.findall(text):
         numbers.update(range(int(first), int(last) + 1))
     return sorted(numbers) or None
+
+
+def whole_series_for(item: Any, config: Config | None = None) -> str | None:
+    """Why delivering this item would order a whole series for one episode, or None when it would not.
+
+    Sonarr and Seerr are given seasons. A post that is one episode and names
+    no season ("[Group] Some Show - 05", a daily show's day) would have them
+    fetch every one. The download client is asked for that very episode.
+    """
+    if _type_name(item.media_type) != "series":
+        return None
+    target = target_for(item.media_type, config)
+    if target not in (SONARR, SEERR) or seasons_of(item.season):
+        return None
+    episode = episode_asked(item.season, getattr(item, "raw_text", None), item.title)
+    if episode is None:
+        return None
+    return (
+        f"it is one episode ({episode}) of an unknown season, and {LABELS[target]} takes whole seasons: "
+        "approving it orders the whole series"
+    )
 
 
 # --- the clients ------------------------------------------------------------
@@ -642,6 +664,16 @@ def _check_identity(row: Any, label: str) -> str | None:
     )
 
 
+def _check_episode(row: Any, config: Config) -> str | None:
+    """Refuse a whole series for one episode, unless a person approved the item: they were told (``whole_series_for``)."""
+    why = whole_series_for(row, config) if row is not None else None
+    if why is None:
+        return None
+    if _approved_by_a_person(row):
+        return f"sent on a person's approval: {why}"
+    raise DeliveryError(f"{why}. Approve the item yourself to order it all, or reject it")
+
+
 def _with_reasons(row: Any, texts: list[str]) -> list[dict[str, Any]]:
     """The item's stored reasons with the delivery's own added, each once."""
     stored = [
@@ -754,13 +786,13 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
                 f"the item has no TMDB id, and {label} is given a title by it "
                 "(integrations.tmdb must be on, and must have found the title)"
             )
-        overruled = _check_identity(row, label)
+        overruled = [why for why in (_check_identity(row, label), _check_episode(row, config)) if why]
         retry.not_while_down(label)
         handed = await _HAND_OVER[target](item, config)
     except HandoverError as exc:
         return await _not_now(item, target, exc)
 
-    notes = [overruled] if overruled else []
+    notes = overruled
     own = _own_torrent(row, item, config)
     if own:
         notes.append(f"delivered by title: {label} picks its own release, not the {own}")

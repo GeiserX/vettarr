@@ -10,6 +10,7 @@ import asyncio
 import pathlib
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import quote
@@ -17,21 +18,27 @@ from urllib.parse import quote
 # First: it sets the environment the app's modules read.
 from test_sources import HASH, INBOX_USER_CHAT, REVIEWER, Harness, tmdb_answers, torrent
 from test_pipeline_auto_approve import (
-    FakeSession,
+    _throwaway_postgres,
     full_guide,
     make_item,
     matched_tmdb,
     run_process,
-    session_factory,
     settings_stub,
 )
 
-from vettarr import ingest, pipeline
-from vettarr.checker import gather
-from vettarr.config.schema import FormatProfile
-from vettarr.models import ItemStatus, MediaType
+from test_delivery import config
+
+from vettarr import delivery, ingest, pipeline, review
+from vettarr.checker import gather, policy
+from vettarr.checker.imdb_client import ParentsGuide
+from vettarr.checker.tmdb_client import TMDBResult
+from vettarr.config import runtime
+from vettarr.config.schema import FormatProfile, Policy
+from vettarr.models import ItemStatus, MediaItem, MediaType
 from vettarr.parser.formats import compile_format
 from vettarr.parser.regex_parser import has_release_structure, parse_message
+from vettarr.searcher.fits import episode_asked, fits
+from vettarr.searcher.search_service import SearchItem
 
 SETTINGS = settings_stub()
 FILMS_ONLY = settings_stub(auto_approve_types=frozenset({"movie"}))
@@ -86,6 +93,12 @@ FIXED = {
     "[Group] Some Show - 05 [1080p]": ("Some Show", None, None, S),
     "[Group] Some Show - 112v2 [1080p][HEVC]": ("Some Show", None, None, S),
     "[Group] Some Show - 05 [S02] [1080p]": ("Some Show", None, "S02", S),
+    "[Group] Some Show S2 - 05 [1080p]": ("Some Show", None, "S02", S),
+    "[Group] Some Show - 05 (2023) [1080p].mkv": ("Some Show", 2023, None, S),
+    "[Group] Some Show - 05 (1080p) [HEVC].mkv": ("Some Show", None, None, S),
+    "[Group] Some Show - 12 [1080p] (1.2 GB)": ("Some Show", None, None, S),
+    "[Group] Some Film (1.2 GB) [1080p] [BluRay]": ("Some Film", None, None, M),
+    "[Group] Some Film 2024 (1.2 GB) [1080p] [BluRay]": ("Some Film", 2024, None, M),
     # But a number before a season or a day is the title's.
     "[Group] Area - 51 2x05 [1080p]": ("Area - 51", None, "S02", S),
     "[Group] Area - 51 2024-03-15 [1080p] [WEB-DL]": ("Area - 51", None, None, S),
@@ -148,9 +161,10 @@ UNCHANGED = {
     "Some.Film.2024.02.31.1080p.WEB-DL.x264-GRP": ("Some Film", 2024, None, M),
     # A day after the tags is when it was posted.
     "Some Film 2019 1080p WEB-DL 2024-03-15": ("Some Film", 2019, None, M),
-    # No episode without a group in front, or with a year.
+    # No episode without a group in front, or after a year.
     "Some Film - 05 1080p WEB-DL": ("Some Film - 05", None, None, M),
-    "[Group] Some Film - 05 (2019) 1080p WEB-DL": ("Some Film - 05", 2019, None, M),
+    "[Group] Some Film 1998 - 05 1080p WEB-DL": ("Some Film", 1998, None, M),
+    "Some Film - 05 (2019) 1080p WEB-DL": ("Some Film - 05", 2019, None, M),
     # In a title all in capitals a tag cannot be told from a word.
     "THE.WEB.1080p.WEB-DL.x264-GRP": ("THE WEB", None, None, M),
     "The.Pack.1080p.WEB-DL.x264-GRP": ("The Pack", None, None, M),
@@ -211,11 +225,12 @@ def arrive(message: dict, tmdb: dict | None = None):
     values = {k: v for k, v in h.inserted[0].items() if k in ("title", "year", "season", "media_type")}
     item = make_item(h.inserted[0]["raw_text"], **values)
     with patch:
-        film = asyncio.run(ingest.film_of(item))
-    if film is not None:
-        item.title, item.year, item.season, item.media_type = film.title, film.year, None, film.media_type
-    run_process(item, settings=SETTINGS, content=(matched_tmdb(), full_guide()))
+        run_process(item, settings=SETTINGS, content=(matched_tmdb(), full_guide()))
     return item.title, item.year, item.season, item.media_type
+
+
+def film_of(item):
+    return asyncio.run(ingest.film_of(item.title, item.media_type, item.raw_text))
 
 
 def as_torrent(name: str, files: list[str] | None = None) -> dict:
@@ -352,7 +367,7 @@ class SeasonOrTitleTests(unittest.TestCase):
         patch, calls = tmdb_answers({})
         with patch:
             item = make_item("The.Pack.Season.2.2015.1080p.WEB-DL.x264-GRP", title="The Pack", season="S02", media_type=S)
-            self.assertIsNone(asyncio.run(ingest.film_of(item)))
+            self.assertIsNone(film_of(item))
         self.assertEqual(calls, [("/search/multi", {"query": "The Pack Season 2"})])
 
     def test_only_a_season_in_words_is_asked_about(self) -> None:
@@ -362,7 +377,7 @@ class SeasonOrTitleTests(unittest.TestCase):
         ):
             patch, calls = tmdb_answers({})
             with self.subTest(name=name), patch:
-                self.assertIsNone(asyncio.run(ingest.film_of(make_item(name, title=title, media_type=S))))
+                self.assertIsNone(film_of(make_item(name, title=title, media_type=S)))
                 self.assertEqual(calls, [])
 
     def test_what_a_person_set_is_not_asked_about(self) -> None:
@@ -370,7 +385,7 @@ class SeasonOrTitleTests(unittest.TestCase):
             patch, calls = tmdb_answers(self.FILM)
             with self.subTest(title=title, media_type=media_type), patch:
                 item = make_item(OPEN_SEASON, title=title, media_type=media_type)
-                self.assertIsNone(asyncio.run(ingest.film_of(item)))
+                self.assertIsNone(film_of(item))
                 self.assertEqual(calls, [])
 
     def test_a_series_by_that_name_is_no_film(self) -> None:
@@ -378,7 +393,7 @@ class SeasonOrTitleTests(unittest.TestCase):
             {"media_type": "tv", "name": "Open Season 2", "first_air_date": "2008-09-24"},
         ]}})
         with patch:
-            self.assertIsNone(asyncio.run(ingest.film_of(make_item(OPEN_SEASON, title="Open", media_type=S))))
+            self.assertIsNone(film_of(make_item(OPEN_SEASON, title="Open", media_type=S)))
 
     def test_a_group_that_calls_it_a_film_is_believed(self) -> None:
         card = compile_format(FormatProfile(
@@ -404,6 +419,32 @@ class SeasonOrTitleTests(unittest.TestCase):
         text = "Some Film 1968 16x09 1080p BluRay\nCategory: Movies -> BluRay\n4.2 GB"
         self.assertEqual(by_parser(text, (card,)), ("Some Film", 1968, None, M))
 
+    def test_a_picture_s_shape_after_the_year_is_asked_about(self) -> None:
+        name = "Classic.Film.1955.04x03.1080p.BluRay.x264-GRP"
+        film = {"media_type": "movie", "title": "Classic Film", "release_date": "1955-05-01"}
+        show = {"media_type": "tv", "name": "Classic Film", "first_air_date": "1955-01-01"}
+        series = ("Classic Film", 1955, "S04", S)
+        for what, results, expected in (
+            ("the film", [film], ("Classic Film", 1955, None, M)), ("nothing", [], series), ("the series", [show], series),
+            ("both", [film, show], series), ("another year", [{**film, "release_date": "1956-01-01"}], series),
+        ):
+            for how, message in (("torrent", as_torrent(name)), ("post", {"text": f"{name}\n4.2 GB"})):
+                with self.subTest(what=what, how=how):
+                    self.assertEqual(arrive(message, {"/search/multi": {"results": results}}), expected)
+
+    def test_elsewhere_it_is_an_episode_and_nothing_is_asked(self) -> None:
+        for name in ("Some.Show.04x03.2014.1080p.WEB-DL", "Some.Show.2014.04x04.1080p.WEB-DL", "Some.Show.2014.2x03.1080p", "Some.Show.2014.Part.04x03.1080p"):
+            patch, calls = tmdb_answers({})
+            with self.subTest(name=name), patch:
+                self.assertIsNone(film_of(make_item(name, title="Some Show", media_type=S)))
+                self.assertEqual(calls, [])
+
+    def test_a_group_that_calls_that_shape_a_film_is_believed(self) -> None:
+        card = compile_format(FormatProfile(key="h", header_markers=["Category:"], category_words={"movie": ["Movies"]}))
+        text = "Classic Film 1955 04x03 1080p BluRay\nCategory: Movies -> BluRay\n4.2 GB"
+        self.assertEqual(by_parser(text, (card,)), ("Classic Film", 1955, None, M))
+        self.assertEqual(by_parser("Some Show 2014 04x03 1080p")[2:], ("S04", S))
+
     def test_an_address_is_not_a_release_name(self) -> None:
         for path in ("some-show-2x05-1080p", "some-show-season-2-1080p"):
             with self.subTest(path=path):
@@ -418,11 +459,23 @@ class NotAReleaseTests(unittest.TestCase):
             "I watched it in 4K last night", "is season 2 out in 1080p yet?", "we got to 2nd season in 4K",
             "the new 2024 4K screens are cheap", "wallpaper_2024_4K.jpg", "screenshot_1080p.png",
             "my HEVC files do not play", "Learn Blu-ray authoring", "#4K", "setup.2024.1080p.exe",
-            "Thanks for the 1080p one, 2024-03-15 works for me",
+            "Thanks for the 1080p one, 2024-03-15 works for me", "Did you watch episode 2x05 in 1080p?",
+            "We watched the 1080p BluRay of Season 2", "got 2x05 in 1080p", "Some Show 2x05 1080p?",
         ):
             with self.subTest(text=text):
                 self.assertEqual(by_parser(text)[3], U)
                 self.assertFalse(has_release_structure(text, ()))
+
+    def test_a_book_has_no_season(self) -> None:
+        card = compile_format(FormatProfile(
+            key="card", header_markers=["Category:"], category_words={"ebook": ["Books"]}, type_headers={"ebook": ["EBOOK"]}))
+        for text in (
+            "S01.Screenplay.Collection.2021.PDF", "The Screenplays S01\nEBOOK", "The Screenplays S01\nEBOOK\nCategory: Books -> PDF",
+        ):
+            with self.subTest(text=text):
+                title, _year, season, _type = by_parser(text, (card,))
+                self.assertIn("S01", title)
+                self.assertIsNone(season)
 
     def test_a_written_header_still_names_a_book_about_video(self) -> None:
         card = compile_format(FormatProfile(
@@ -438,6 +491,9 @@ class NotAReleaseTests(unittest.TestCase):
         self.assertEqual(by_parser("Some.Show.S02"), ("Some Show", None, "S02", S))
         self.assertEqual(by_intake("The.Pack.S02"), ("The Pack", None, "S02", S))
 
+    def test_a_season_written_as_a_release_writes_it_is_read_in_any_line(self) -> None:
+        self.assertEqual(by_parser("Some Show S02 en 1080p")[2:], ("S02", S))
+
     def test_a_name_in_dots_with_a_service_s_tag_keeps_its_title(self) -> None:
         self.assertEqual(by_parser("Some.Film.2024.AMZN")[:2], ("Some Film", 2024))
 
@@ -448,44 +504,257 @@ class NotAReleaseTests(unittest.TestCase):
         self.assertEqual(ingest.split_release_name("[1080p]"), (None, None, None))
 
 
-class LaterCheckTests(unittest.TestCase):
-    """TMDB did not answer whether it is the film: that is asked again, and a person is told."""
+class NobodyCouldSayTests(unittest.TestCase):
+    """TMDB did not answer whether it is the film: no rule settles the item before somebody knows."""
 
-    def item(self):
-        return make_item(OPEN_SEASON, title="Open", season="S02", media_type=S, status=ItemStatus.CHECKING)
+    def decide(self, rules: Policy, hours: float = 0) -> policy.Decision:
+        now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        item = make_item(OPEN_SEASON, title="Open", media_type=S, created_at=now - timedelta(hours=hours))
+        return policy.evaluate(item, {policy.META_FILM_OR_SERIES: "nobody knows"}, rules, now=now)
 
-    def check(self, item, answer):
-        found = mock.AsyncMock(return_value=matched_tmdb())
-        with mock.patch.object(ingest, "_tmdb_get", answer), mock.patch.object(pipeline, "settings", SETTINGS), \
-                mock.patch.object(pipeline.tmdb_client, "search", found):
-            asyncio.run(pipeline._run_content_check(FakeSession(item), item))
-        return found
+    def test_a_type_that_is_always_approved_waits_and_then_goes_to_a_person(self) -> None:
+        always = Policy.model_validate({"auto_approve": "on", "types": {"series": {"mode": "always", "max_wait_hours": 24}}})
+        for hours, outcome in ((1, policy.WAIT), (25, policy.REVIEW)):
+            with self.subTest(hours=hours):
+                decision = self.decide(always, hours)
+                self.assertEqual((decision.outcome, decision.texts[0]), (outcome, "nobody knows"))
 
-    def test_every_check_asks_again(self) -> None:
-        item, silent = self.item(), mock.AsyncMock(side_effect=ingest.LookupFailed("silent"))
-        with self.assertRaises(ingest.LookupFailed):
-            self.check(item, silent)
-        self.assertEqual((item.title, item.media_type), ("Open", S))
-        found = self.check(item, mock.AsyncMock(return_value=SeasonOrTitleTests.FILM["/search/multi"]))
-        self.assertEqual((item.title, item.year, item.season, item.media_type), ("Open Season 2", 2008, None, M))
-        found.assert_awaited_once_with("Open Season 2", 2008, M)
+    def test_a_type_whose_missing_data_goes_to_a_person_does(self) -> None:
+        now = Policy.model_validate({"auto_approve": "on", "types": {"series": {"mode": "always", "when_data_missing": "review"}}})
+        self.assertEqual(self.decide(now).outcome, policy.REVIEW)
+
+    def test_a_series_rule_does_not_reject_what_may_be_a_film(self) -> None:
+        rules = Policy.model_validate({"auto_approve": "on", "rules": [
+            {"id": "old", "check": "year", "at_most": 2010, "on_hit": "reject"}]})
+        item = make_item(OPEN_SEASON, title="Open", media_type=S)
+        for doubt, outcome in ((None, policy.REJECT), ("nobody knows", policy.WAIT)):
+            with self.subTest(doubt=doubt):
+                signals = {"year": 2008, policy.META_FILM_OR_SERIES: doubt}
+                self.assertEqual(policy.evaluate(item, signals, rules).outcome, outcome)
+
+
+@unittest.skipUnless(_throwaway_postgres(), "no throwaway PostgreSQL offered (set MIGRATION_TEST_DSN)")
+class FilmOrSeriesAgainstPostgresTests(unittest.TestCase):
+    """The answer lands with the decision or not at all: a person may decide the item while TMDB is asked."""
+
+    DATABASE = "film_or_series_probe"
+    FILM = SeasonOrTitleTests.FILM["/search/multi"]
+
+    def setUp(self) -> None:
+        import psycopg
+        from sqlalchemy import URL
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import NullPool
+
+        self.admin = psycopg.connect(_throwaway_postgres(), autocommit=True)
+        self.addCleanup(self.admin.close)
+        self._drop()
+        self.admin.execute(f"CREATE DATABASE {self.DATABASE}")
+        self.addCleanup(self._drop)
+        info = self.admin.info
+        engine = create_async_engine(URL.create(
+            pipeline.settings.database_url.split(":", 1)[0], username=info.user, password=info.password or None,
+            host=info.host, port=info.port, database=self.DATABASE,
+        ), poolclass=NullPool)
+        self.session = async_sessionmaker(engine, expire_on_commit=False)
+        self.asked = mock.AsyncMock(return_value=self.FILM)
+        self.search = mock.AsyncMock(return_value=TMDBResult(lookup_failed=True))
+        for target, name, value in (
+            (pipeline, "async_session", self.session), (review, "async_session", self.session),
+            (pipeline, "_get_qbt_names", mock.AsyncMock(return_value=[])), (pipeline, "held_for_review", mock.AsyncMock()),
+            (runtime, "_config", SETTINGS.config), (ingest, "_tmdb_get", self.asked),
+            (pipeline.tmdb_client, "search", self.search),
+            (pipeline, "fetch_parents_guide", mock.AsyncMock(return_value=ParentsGuide())),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        async def create():
+            async with engine.begin() as conn:
+                await conn.run_sync(MediaItem.metadata.create_all)
+
+        asyncio.run(create())
+
+    def _drop(self) -> None:
+        self.admin.execute(f"DROP DATABASE IF EXISTS {self.DATABASE} WITH (FORCE)")
+
+    def decide(self, *, new: bool = False, meanwhile=None, hours: float = 0, **kwargs) -> MediaItem:
+        """The item after the hourly re-check, or after the first pass, with ``meanwhile`` done while TMDB is asked."""
+        async def go():
+            columns = {"title": "Open", "season": "S02", "media_type": S, "status": ItemStatus.AWAITING_DATA}
+            async with self.session() as session:
+                item = MediaItem(
+                    telegram_message_id=1, telegram_chat_id=-1, raw_text=OPEN_SEASON,
+                    created_at=datetime.now(timezone.utc) - timedelta(hours=hours),
+                    **({"status": ItemStatus.PENDING_PARSE, "media_type": U} if new else columns),
+                )
+                session.add(item)
+                await session.commit()
+
+            async def answer(*_args, **_params):
+                if meanwhile is not None:
+                    await meanwhile(item.id)
+                return self.FILM
+
+            if self.asked.side_effect is None:
+                self.asked.side_effect = answer
+            if new:
+                await pipeline.process_item(item.id)
+            else:
+                await pipeline.recheck_waiting_items(only_ids=[item.id], **kwargs)
+            async with self.session() as session:
+                return await session.get(MediaItem, item.id)
+
+        return asyncio.run(go())
+
+    def read(self, item: MediaItem) -> tuple:
+        return item.title, item.year, item.season, item.media_type
+
+    async def reject(self, item_id: int) -> None:
+        self.assertTrue((await review.reject_item(item_id)).rejected)
+
+    async def approve(self, item_id: int) -> None:
+        async with self.session() as session:
+            item = await session.get(MediaItem, item_id)
+            item.status, item.error_message, item.reviewed_at = ItemStatus.APPROVED, None, datetime.now(timezone.utc)
+            await session.commit()
+
+    def test_the_answer_is_written_with_the_decision(self) -> None:
+        for new in (False, True):
+            with self.subTest(new=new):
+                item = self.fresh().decide(new=new)
+                self.assertEqual(self.read(item), ("Open Season 2", 2008, None, M))
+                self.assertIsNotNone(item.policy_outcome)
+                self.search.assert_awaited_once_with("Open Season 2", 2008, M)
+                self.search.reset_mock()
+
+    def fresh(self):
+        self.asked.side_effect = None
+
+        async def clear():
+            from sqlalchemy import delete
+
+            async with self.session() as session:
+                await session.execute(delete(MediaItem))
+                await session.commit()
+
+        asyncio.run(clear())
+        return self
+
+    def test_a_person_s_decision_meanwhile_stands_and_so_does_what_they_decided_on(self) -> None:
+        for how, status in ((self.reject, ItemStatus.REJECTED), (self.approve, ItemStatus.APPROVED)):
+            with self.subTest(status=status):
+                item = self.fresh().decide(meanwhile=how)
+                self.assertEqual(item.status, status)
+                self.assertEqual(self.read(item), ("Open", None, "S02", S))
+
+    def test_the_first_pass_drops_its_answer_too(self) -> None:
+        item = self.decide(new=True, meanwhile=self.approve)
+        self.assertEqual((item.status, item.title), (ItemStatus.APPROVED, None))
+
+    def test_silence_waits_as_long_as_missing_data_does_and_then_asks_a_person(self) -> None:
+        self.asked.side_effect = ingest.LookupFailed("silent")
+        for new in (True, False):
+            for hours, status in ((0, ItemStatus.AWAITING_DATA), (24 * 30, ItemStatus.PENDING_REVIEW)):
+                with self.subTest(new=new, hours=hours):
+                    self.fresh()
+                    self.asked.side_effect = ingest.LookupFailed("silent")
+                    item = self.decide(new=new, hours=hours)
+                    self.assertEqual((item.status, item.title, item.media_type), (status, "Open", S))
+                    self.assertIn(ingest.FILM_OR_SERIES, [r["text"] for r in item.reasons])
 
     def test_a_title_a_link_named_is_not_asked_about(self) -> None:
-        item, answer = self.item(), mock.AsyncMock(return_value=SeasonOrTitleTests.FILM["/search/multi"])
-        item.named_tmdb_id = 5
-        with mock.patch.object(pipeline.tmdb_client, "by_id", mock.AsyncMock(return_value=matched_tmdb())):
-            self.check(item, answer)
-        answer.assert_not_awaited()
-        self.assertEqual((item.title, item.media_type), ("Open", S))
+        item = make_item(OPEN_SEASON, title="Open", media_type=S, named_tmdb_id=5)
+        self.assertEqual(asyncio.run(pipeline._film_after_all(item, "Open", S)), ({}, None))
+        self.asked.assert_not_awaited()
 
-    def test_a_person_is_told_when_no_check_got_an_answer(self) -> None:
-        item = self.item()
-        with mock.patch.object(pipeline, "async_session", session_factory(FakeSession(item))), \
-                mock.patch.object(pipeline, "settings", SETTINGS), \
-                mock.patch.object(pipeline, "held_for_review", mock.AsyncMock()):
-            asyncio.run(pipeline._hold_unfinished(item.id, 4, ingest.LookupFailed(ingest.FILM_OR_SERIES)))
-        self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
-        self.assertIn(ingest.FILM_OR_SERIES, item.reasons[0]["text"])
+    def test_a_person_s_re_run_in_an_outage_writes_nothing(self) -> None:
+        self.asked.side_effect = ingest.LookupFailed("silent")
+        missed: list[int] = []
+        item = self.decide(keep_match=True, missed=missed)
+        self.assertEqual((item.status, item.auto_decision, missed), (ItemStatus.AWAITING_DATA, None, [item.id]))
+
+
+class OneEpisodeTests(unittest.TestCase):
+    """A post of one episode is never a season, nor the whole series."""
+
+    POSTS = {
+        "[Group] Some Show - 05 [1080p]": "E05", "[Group] Some Show - 05v2 (2023) [1080p].mkv": "E05",
+        "**[Group] Some Show - 05 [1080p]**\n1.2 GB": "E05",
+        "NEW\n[Group] Some Show - 05 [1080p]": "E05",
+        f"magnet:?xt=urn:btih:{HASH}&dn={quote('[Group] Some Show - 05 [1080p]')}": "E05",
+        "[Group] Some Show S2 - 05 [1080p]": "S02E05", "[Group] Some Show S2 - 05 1080p WEB-DL": "S02E05", "[Group] Some Show - 05 [S02] [1080p]": "S02E05",
+        "Some.Show.2024.03.15.1080p.WEB-DL.x264-GRP": "2024-03-15",
+        "NEW\nSome.Show.2024.03.15.1080p.WEB-DL.x264-GRP": "2024-03-15",
+        "Some.Show.S02E05.1080p.WEB-DL.x264-GRP": "S02E05",
+    }
+    WHOLE = (
+        "Some.Show.COMPLETE.1080p.WEB-DL.x264-GRP", "[Group] Some Show [1080p]", "[Group] Some Show (01-12) [1080p]",
+        "[Group] Some Show - 01-12 [1080p]", "[Group] Some Show S2 [1080p]", "Some.Show.S02.1080p.WEB-DL.x264-GRP",
+        "[Group] Some Show [1080p]\n[Group] Some Show - 01.mkv\n[Group] Some Show - 02.mkv",
+        "Some Show 1080p WEB-DL\nPosted 2024-03-15", "Some Show S02 - 05 1080p WEB-DL",
+        "Some.Show.S02.2024.03.15.1080p.WEB-DL.x264-GRP",
+    )
+
+    def asked(self, post: str) -> SearchItem:
+        season = "S02" if "S2" in post or "S02" in post else None
+        return SearchItem("Some Show", None, season, S, episode=episode_asked(season, post, "Some Show"))
+
+    def complete(self, post: str):
+        item = SimpleNamespace(title="Some Show", season=self.asked(post).season, raw_text=post)
+        return gather.series_signals(None, item)["season_complete"]
+
+    def test_the_post_is_one_episode_for_the_rules_and_for_the_search(self) -> None:
+        for post, episode in self.POSTS.items():
+            with self.subTest(post=post):
+                self.assertEqual(self.asked(post).episode, episode)
+                self.assertIs(self.complete(post), False)
+
+    def test_a_card_s_title_may_say_it(self) -> None:
+        self.assertEqual(episode_asked(None, "NEW\nTitle: Some Show 2024-03-15", "Some Show 2024-03-15"), "2024-03-15")
+
+    def test_a_whole_series_stays_one(self) -> None:
+        for post in self.WHOLE:
+            with self.subTest(post=post):
+                self.assertIsNone(self.asked(post).episode)
+                self.assertIsNot(self.complete(post), False)
+                self.assertIsNone(delivery.whole_series_for(
+                    make_item(post, title="Some Show", media_type=S), config({"series": "sonarr"})))
+
+    def test_only_that_episode_is_taken(self) -> None:
+        item = self.asked("[Group] Some Show - 05 [1080p]")
+        for name, ok in (
+            ("[Group] Some Show - 05 [1080p]", True), ("[Other] Some Show - 05v2 [720p].mkv", True),
+            ("[Group] Some Show - 06 [1080p]", False), ("Some.Show.S01.1080p.WEB-DL", False),
+            ("Some.Show.S01E05.1080p.WEB-DL", False), ("Some.Show.S02E05.1080p.WEB-DL", False),
+            ("[Group] Some Show (01-12) [1080p]", False), ("Some.Show.COMPLETE.SERIES.1080p.BluRay", False),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(fits(name, item)[0], ok)
+
+    def test_the_policy_never_approves_a_whole_series_for_it(self) -> None:
+        approves = Policy.model_validate({"auto_approve": "on", "types": {"series": {"mode": "always"}}})
+        for post in ("[Group] Some Show - 05 [1080p]", "Some.Show.2024.03.15.1080p.WEB-DL.x264-GRP"):
+            for target, outcome in (("sonarr", policy.REVIEW), ("seerr", policy.REVIEW), ("qbittorrent", policy.APPROVE)):
+                item = make_item(post, title="Some Show", media_type=S)
+                signals = gather.base_signals(
+                    item, config({"series": target}), tmdb=None, guide=None, book=None, book_looked_up=False,
+                    duplicate_of=None, twin_of=None, now=datetime.now(timezone.utc))
+                decision = policy.evaluate(item, signals, approves)
+                with self.subTest(post=post, target=target):
+                    self.assertEqual(decision.outcome, outcome)
+                    if outcome == policy.REVIEW:
+                        self.assertIn("of an unknown season", decision.texts[0])
+
+    def test_another_reason_for_a_person_comes_first_and_a_rejection_stands(self) -> None:
+        item = make_item("x", title="Some Show", media_type=S)
+        signals = {policy.META_EPISODE: "one episode", "year": 1990}
+        for on_hit, texts in (("review", ["year: 1990", "one episode"]), ("reject", ["year: 1990"])):
+            rules = Policy.model_validate({"rules": [{"id": "old", "check": "year", "at_most": 2000, "on_hit": on_hit}]})
+            with self.subTest(on_hit=on_hit):
+                decision = policy.evaluate(item, signals, rules)
+                self.assertEqual((decision.outcome, decision.texts), (on_hit, texts))
 
 
 class EpisodeSignalTests(unittest.TestCase):
