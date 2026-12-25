@@ -15,6 +15,7 @@ permissions:
 jobs:
   unittest:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         # 3.12 is the floor pyproject.toml declares; 3.15 is what the image runs.
@@ -63,6 +64,7 @@ jobs:
   # not start, or start without its stylesheet or its migrations.
   image:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -77,6 +79,7 @@ jobs:
 
   browser:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17-alpine
