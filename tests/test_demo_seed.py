@@ -120,10 +120,10 @@ class BuildTests(unittest.TestCase):
 
     def test_events_are_marked_and_of_known_kinds(self) -> None:
         kinds = Counter(event.kind for _, event in self.seed.events)
-        # Every kind but two: the demo delivers to the download client, so no
-        # Seerr request is declined, and it has no seerr source whose webhook
-        # could be tested.
-        self.assertEqual(set(kinds), set(events.KINDS) - {events.DECLINED, events.WEBHOOK_TEST})
+        # Every kind but three: the demo delivers to the download client, so no
+        # Seerr request is declined, it has no seerr source whose webhook
+        # could be tested, and nobody corrected a match in it.
+        self.assertEqual(set(kinds), set(events.KINDS) - {events.DECLINED, events.MATCH_SET, events.WEBHOOK_TEST})
         for index, event in self.seed.events:
             self.assertIs(event.payload["demo"], True)
             self.assertTrue(index is None or 0 <= index < 60)

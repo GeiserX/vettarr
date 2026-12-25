@@ -20,6 +20,7 @@ from typing import Any
 
 from vettarr.checker import book_client
 from vettarr.checker.folding import fold, written_names
+from vettarr.checker.gather import posted_title
 from vettarr.config import settings
 from vettarr.language import MONTHS
 from vettarr.models import MediaType
@@ -88,6 +89,11 @@ def episode_asked(season: str | None, raw_text: str | None, title: str | None = 
     if one is None or not one.startswith("E"):
         return one
     return f"S{min(asked.whole):02d}{one}" if asked.whole else one
+
+
+def episode_of(item: Any) -> str | None:
+    """``episode_asked`` for an item, by the title its post has: a match a person set gives it another."""
+    return episode_asked(item.season, getattr(item, "raw_text", None), posted_title(item))
 
 
 # --- reading words ----------------------------------------------------------

@@ -45,6 +45,8 @@ SAME_TITLE_AND_YEAR = "same title and year as the TMDB match"
 SAME_TITLE_NO_YEAR = "same title, post has no year, single exact match"
 # Nothing was matched: the record is the one the request's link names.
 NAMED_BY_ID = "the request names this title by its id"
+# ... or the one a person set on the item page.
+SET_BY_A_PERSON = "a person set the TMDB match"
 
 
 def title_similarity(a: str | None, b: str | None) -> float:

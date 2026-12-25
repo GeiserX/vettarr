@@ -29,6 +29,7 @@ from vettarr.bot.keyboards import (
     review_keyboard,
     torrent_keyboard,
 )
+from vettarr.checker import gather
 from vettarr.checker.policy import legacy_reasons, unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
@@ -155,6 +156,11 @@ def _auto_decision_line(item: MediaItem) -> str | None:
     return f"\n{label}" + (f"\n{_h(reasons)}" if reasons else "")
 
 
+def _set_id(item: MediaItem) -> int | None:
+    """The TMDB id a person set for the item, which its card's Approve carries."""
+    return (gather.match_set(item) or {}).get("id")
+
+
 async def _send_review(chat_id: int, item: MediaItem) -> None:
     """Build and send a review message with poster, content info, and buttons."""
     is_flagged = item.auto_recommendation == Recommendation.REJECT
@@ -164,6 +170,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         "music": "\U0001f3b5",
     }.get(item.media_type.value, "\U0001f4e6")
 
+    about = cards.Card(item)
     parts = [f"<b>{_h(item.title or 'Unknown')}</b>"]
 
     meta = []
@@ -224,6 +231,9 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
             links.append("IMDb: —")
         parts.append(" | ".join(links))
 
+    if about.match_set:
+        parts.append(f"\n\U0001f517 {_h(about.match_set)}")
+
     auto_line = _auto_decision_line(item)
     if auto_line:
         parts.append(auto_line)
@@ -238,8 +248,8 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         parts.append(f"\n\U0001f4e6 <b>Delivery:</b> {_h(going)}")
 
     # Approving a direct add downloads what the post carried, not a search
-    # result, and the title above is only the name its sender gave it. Only
-    # the download client takes a torrent as it is.
+    # result, and the title above is only somebody's word for it. Only the
+    # download client takes a torrent as it is.
     carried = (
         ingest.direct_add_of(item)
         if delivery.target_for(item.media_type) == delivery.QBITTORRENT else None
@@ -247,7 +257,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
     if carried:
         parts.append(
             f"\n\U0001f9f2 <b>Direct add:</b> approving downloads the {carried} this post "
-            "carries, as it is. Nothing is searched, and the title is the name its sender gave it."
+            f"carries, as it is. Nothing is searched, and {about.title_from}."
         )
 
     url = item_url(item.id)
@@ -255,7 +265,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         parts.append(f'\n<a href="{_h(url)}">Open in vettarr</a>')
 
     text = "\n".join(parts)
-    keyboard = review_keyboard(item.id, is_flagged, button_url(url))
+    keyboard = review_keyboard(item.id, is_flagged, button_url(url), _set_id(item))
 
     poster = check.poster_url if check else None
     if poster:
@@ -295,7 +305,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         log.warning("Telegram refused a review card with a link button to web.base_url; sent without the button")
         await _bot_app.bot.send_message(
             chat_id=chat_id, text=text, parse_mode="HTML",
-            reply_markup=review_keyboard(item.id, is_flagged),
+            reply_markup=review_keyboard(item.id, is_flagged, match=_set_id(item)),
         )
 
 
@@ -557,7 +567,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     action = parts[0]
 
     if action == "approve":
-        await _handle_approve(query, int(parts[1]))
+        await _handle_approve(query, int(parts[1]), int(parts[2]) if len(parts) > 2 else None)
     elif action == "reject":
         await _handle_reject(query, int(parts[1]))
     elif action == "confirm_reject":
@@ -584,10 +594,17 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _handle_cancel_search(query, int(parts[1]))
 
 
-async def _handle_approve(query, item_id: int) -> None:
-    result = await actions.approve(item_id)
+async def _handle_approve(query, item_id: int, card_match: int | None = None) -> None:
+    """``card_match`` is the TMDB id a person had set when the card was sent; none on a card without one."""
+    chat_id = query.message.chat_id
+    result = await actions.approve(item_id, card_match=card_match)
     if not result.ok:
         await _respond(query, text=_h(result.message))
+        if result.message == actions.CARD_CHANGED:
+            async with async_session() as session:
+                item = await session.get(MediaItem, item_id)
+            if item is not None:
+                await _send_review(chat_id, item)
         return
     await _respond(query, text=_h(result.message))
     await _send_next(query.message.chat_id)
@@ -688,6 +705,8 @@ async def _handle_details(query, item_id: int) -> None:
             links.append("IMDb: —")
         lines.append(" | ".join(links))
 
+    if said := cards.Card(item).match_set:
+        lines.append(f"\n\U0001f517 {_h(said)}")
     auto_line = _auto_decision_line(item)
     if auto_line:
         lines.append(auto_line)
@@ -698,6 +717,7 @@ async def _handle_details(query, item_id: int) -> None:
         item_id,
         item.auto_recommendation == Recommendation.REJECT,
         button_url(item_url(item_id)),
+        _set_id(item),
     )
     await _respond(query, text="\n".join(lines), reply_markup=keyboard)
 

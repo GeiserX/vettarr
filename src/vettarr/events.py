@@ -26,6 +26,8 @@ Kinds:
 - ``delivery_failed``: the target would not take the item, or lost it
 - ``declined``: a Seerr request was declined or removed there, or an
   AudioBookRequest request was removed there
+- ``match_set``: a person set the TMDB title of an item (payload: tmdb_id and
+  old_tmdb_id, title and year, old_title, post_title); its ``decision`` follows
 - ``webhook_test``: Seerr's or AudioBookRequest's test notification reached a
   ``seerr`` or ``abreq`` source's webhook (payload: source, and app for
   AudioBookRequest)
@@ -57,11 +59,12 @@ DELIVERED = "delivered"
 COMPLETED = "completed"
 DELIVERY_FAILED = "delivery_failed"
 DECLINED = "declined"
+MATCH_SET = "match_set"
 WEBHOOK_TEST = "webhook_test"
 BOT_CHAT = "bot_chat"
 KINDS = (
     DECISION, WOULD_HAVE, NEEDS_YOU, GUARD, COOKIE_EXPIRED, BOT_ADDED,
-    DELIVERED, COMPLETED, DELIVERY_FAILED, DECLINED, WEBHOOK_TEST, BOT_CHAT,
+    DELIVERED, COMPLETED, DELIVERY_FAILED, DECLINED, MATCH_SET, WEBHOOK_TEST, BOT_CHAT,
 )
 
 # Bounded: a database that is down for a day must not grow this without end.

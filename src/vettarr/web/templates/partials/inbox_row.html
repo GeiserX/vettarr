@@ -18,14 +18,14 @@
         {% if not left %}{{ bits.stamp(card) }}{% endif %}
         {% if card.progress is not none and card.downloading %}<span class="tile-progress" style="--p: {{ card.progress }}%" aria-hidden="true"></span>{% endif %}
         {% if not left and card.selectable %}
-        <label class="row-select"{% if card.held %} data-held="{{ card.held }}"{% endif %}><input type="checkbox" name="ids" value="{{ card.id }}"><span class="sr-only">Select {{ card.title }}</span>{% if card.held == 'wait' %}<input type="hidden" name="waiting" value="{{ card.id }}">{% endif %}</label>
+        <label class="row-select"{% if card.held %} data-held="{{ card.held }}"{% endif %}><input type="checkbox" name="ids" value="{{ card.id }}"><span class="sr-only">Select {{ card.title }}</span><input type="hidden" name="shown" value="{{ card.id }}:{{ card.match_id }}">{% if card.held == 'wait' %}<input type="hidden" name="waiting" value="{{ card.id }}">{% endif %}</label>
         {% endif %}
         {% if not left and (card.selectable or card.unreadable) %}
         <button type="button" class="tile-more" popovertarget="actions-{{ card.id }}"><span aria-hidden="true">&middot;&middot;&middot;</span><span class="sr-only">Actions for {{ card.title }}</span></button>
         <div class="row-actions" id="actions-{{ card.id }}" popover>
             <p class="sheet-title" aria-hidden="true">{{ card.title }}</p>
             {% if card.can_approve %}
-            <button class="btn btn-primary" hx-post="/inbox/{{ card.id }}/approve" hx-target="#row-{{ card.id }}" hx-swap="outerHTML" hx-disabled-elt="#row-{{ card.id }} button">{{ card.approve_label }}</button>
+            <button class="btn btn-primary" hx-post="/inbox/{{ card.id }}/approve" hx-vals='{"match": "{{ card.match_id }}"}' hx-target="#row-{{ card.id }}" hx-swap="outerHTML" hx-disabled-elt="#row-{{ card.id }} button">{{ card.approve_label }}</button>
             {% endif %}
             {{ bits.teach(card) }}
             {% if card.can_reject %}

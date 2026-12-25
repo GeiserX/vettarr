@@ -26,7 +26,7 @@ from vettarr.models import (
     MediaItem,
     record_torrent_origin,
 )
-from vettarr.searcher.fits import episode_asked
+from vettarr.searcher.fits import episode_of
 from vettarr.searcher.qbittorrent_client import AddOutcome, before_add
 from vettarr.searcher.search_service import (
     ItemRef,
@@ -167,7 +167,7 @@ async def _claim_approved_items(limit: int) -> list[ItemRef]:
                 tmdb_original_title=checks[item.id].tmdb_original_title if item.id in checks else None,
                 external_links=list(item.external_links or []),
                 origin_key=item.origin_key,
-                episode=episode_asked(item.season, item.raw_text, item.title),
+                episode=episode_of(item),
                 # Radarr, Sonarr and Seerr need the id all the same, once a person approved it.
                 match_doubted=delivery._doubted_match(item) is not None,
             )

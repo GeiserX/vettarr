@@ -103,6 +103,60 @@ class HeldAtTheDownloadTests(BotCase):
         self.assertIn("Auto-approved", text)
 
 
+class MatchSetTests(BotCase):
+    """A title a person set is said on the card, and approved only from a card that showed it."""
+
+    SET = {
+        "title": "Copper Moon", "year": 2019, "named_tmdb_id": 22,
+        "signals": {"_match_set": {
+            "id": 22, "title": "Copper Moon", "year": 2019, "was": 11, "post_title": "The <Lantern> Keeper", "post_year": 2024,
+        }},
+    }
+
+    def test_the_card_says_who_set_it_and_how_the_post_was_read(self) -> None:
+        text, keys = self.card(self.held(7, **self.SET))
+        self.assertIn("A person set the TMDB match to \u201cCopper Moon\u201d (2019), TMDB 22", text)
+        self.assertIn("The post was read as \u201cThe &lt;Lantern&gt; Keeper\u201d (2024).", text)
+        self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], ["approve:7:22"])
+
+    def test_the_title_is_not_said_to_be_the_sender_s(self) -> None:
+        with (
+            mock.patch.object(ingest, "direct_add_of", return_value="magnet"),
+            mock.patch.object(handlers.delivery, "target_for", return_value="qbittorrent"),
+        ):
+            theirs, _ = self.card(self.held(7))
+            ours, _ = self.card(self.held(8, **self.SET))
+        self.assertIn("the title is the name its sender gave it", theirs)
+        self.assertNotIn("its sender gave", ours)
+        self.assertIn("the title is the one a person set", ours)
+
+    def test_the_details_say_it_too(self) -> None:
+        self.held(7, **self.SET)
+        with mock.patch.object(handlers, "_respond", mock.AsyncMock()) as respond:
+            asyncio.run(handlers._handle_details(self.query, 7))
+        said = respond.await_args.kwargs
+        self.assertIn("A person set the TMDB match", said["text"])
+        self.assertIn("approve:7:22", [b.callback_data for b in buttons(said["reply_markup"])])
+
+    def test_an_old_card_is_answered_with_the_new_one(self) -> None:
+        item = self.held(7, **self.SET)
+        changed = actions.ActionResult(7, actions.Status.BUSY, actions.CARD_CHANGED)
+        for data, mark in (("approve:7", None), ("approve:7:44", 44)):
+            with (
+                self.subTest(data=data),
+                mock.patch.object(actions, "approve", mock.AsyncMock(return_value=changed)) as approve,
+                mock.patch.object(handlers, "_respond", mock.AsyncMock()) as respond,
+                mock.patch.object(handlers, "_send_review", mock.AsyncMock()) as send,
+                mock.patch.object(ingest, "reviewers", return_value=[1]),
+            ):
+                self.query.data = data
+                asyncio.run(handlers.on_callback(
+                    SimpleNamespace(effective_user=SimpleNamespace(id=1), callback_query=self.query), None))
+                approve.assert_awaited_once_with(7, card_match=mark)
+                self.assertEqual(respond.await_args.kwargs["text"], actions.CARD_CHANGED)
+                send.assert_awaited_once_with(77, item)
+
+
 class DuplicateReasonTests(BotCase):
     REASON = "Already in qBittorrent (Series): Some Series S01 1080p"
 
@@ -297,7 +351,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(labels["rerun:9"], "Rerun policy")
 
     def test_every_button_s_data_fits_telegram_s_64_bytes(self) -> None:
-        for b in buttons(review_keyboard(2_147_483_647, True, f"{BASE}/item/2147483647")):
+        for b in buttons(review_keyboard(2_147_483_647, True, f"{BASE}/item/2147483647", 2_147_483_647)):
             if b.callback_data:
                 self.assertLessEqual(len(b.callback_data.encode()), 64)
 
@@ -323,6 +377,7 @@ class RoutingTests(BotCase):
             ("rerun:7", "rerun", actions.ActionResult(7, actions.Status.OK, "The policy approved it. It is queued for download."), (7,)),
         )
         for data, name, result, args in cases:
+            shown = {"card_match": None} if name == "approve" else {}
             with self.subTest(button=data):
                 action = mock.AsyncMock(return_value=result)
                 with (
@@ -334,7 +389,7 @@ class RoutingTests(BotCase):
                     mock.patch.object(handlers, "_ingester", None),
                 ):
                     self.press(data)
-                action.assert_awaited_once_with(*args)
+                action.assert_awaited_once_with(*args, **shown)
 
     def test_releases_reads_the_stored_search_through_the_actions(self) -> None:
         latest = mock.AsyncMock(return_value=SimpleNamespace(prowlarr_results=[{"title": "R"}], id=4))

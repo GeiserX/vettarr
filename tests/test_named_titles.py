@@ -43,6 +43,12 @@ from vettarr.web import cards
 logging.disable(logging.CRITICAL)
 
 NAMED, NAMESAKE, SHOW = 22, 11, 33
+WRONG_HOSTS = (
+    "https://evil.example/themoviedb.org/movie/%d", "https://notthemoviedb.org/movie/%d",
+    "https://not-themoviedb.org/movie/%d", "https://user@themoviedb.org/movie/%d",
+    "https://evil.example/?u=themoviedb.org/movie/%d", "https://evil.example/#themoviedb.org/movie/%d",
+    "https://evil.example/a,themoviedb.org/movie/%d", "evil.example?u=themoviedb.org/movie/%d",
+)
 FILM_LINK = f"https://www.themoviedb.org/movie/{NAMED}-harbour-light"
 SHOW_LINK = f"https://www.themoviedb.org/tv/{SHOW}"
 IMDB_LINK = "https://www.imdb.com/title/tt7654321/"
@@ -559,6 +565,36 @@ class MagnetTextTests(unittest.TestCase):
         )
         card = "Some Film (2024)\nDetails"
         self.assertEqual(self.read(card, entities[:2]), markdown.unparse(card, entities[:2]))
+
+
+class WrongHostTests(unittest.TestCase):
+    def test_only_tmdb_s_own_address_names_a_title(self) -> None:
+        """An address that only ends in the name, or has it in its path, is somebody else's page."""
+        for link in WRONG_HOSTS:
+            with self.subTest(link=link):
+                self.assertIsNone(ingest._id_link(link % NAMED))
+                self.assertIsNone(ingest.tmdb_link(link % NAMED))
+                self.assertFalse(ingest.names_several(f"{link % NAMED}\n{FILM_LINK}"))
+        for link in WRONG_HOSTS:
+            for page in ("imdb.com/title/tt7654321/", "thetvdb.com/series/12345", "thetvdb.com/series/some-show"):
+                text = link.replace("themoviedb.org/movie/%d", page)
+                with self.subTest(text=text):
+                    self.assertIsNone(ingest._id_link(text))
+        for text in (
+            FILM_LINK, f"themoviedb.org/movie/{NAMED}", f"TMDB:themoviedb.org/movie/{NAMED}", f"(www.themoviedb.org/movie/{NAMED})",
+            f"Harbour Light\nhttp://themoviedb.org/movie/{NAMED}?language=en",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(ingest._id_link(text), ("movie", str(NAMED)))
+        for text, named in (
+            ("https://m.imdb.com/title/tt7654321/", ("imdb", "tt7654321")), ("IMDb:imdb.com/es/title/tt7654321", ("imdb", "tt7654321")),
+            ("[IMDb](https://www.imdb.com/title/tt7654321/)", ("imdb", "tt7654321")),
+            ("https://evil.example/imdb.com/title/tt0000022 https://imdb.com/title/tt7654321", ("imdb", "tt7654321")),
+            ("https://www.thetvdb.com/?tab=series&id=12345", ("tvdb", "12345")),
+            ("https://thetvdb.com/dereferrer/series/12345", ("tvdb", "12345")), ("thetvdb.com/series/some-show", ("tvdb_slug", "some-show")),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(ingest._id_link(text), named)
 
 
 if __name__ == "__main__":

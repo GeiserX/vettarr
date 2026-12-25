@@ -39,7 +39,7 @@ from vettarr.models import (
     record_torrent_origin,
 )
 from vettarr.searcher import providers
-from vettarr.searcher.fits import UNREADABLE, episode_asked, fits, too_small
+from vettarr.searcher.fits import UNREADABLE, episode_of, fits, too_small
 from vettarr.searcher.prowlarr_client import (
     ProwlarrClient,
     SearchResult,
@@ -147,7 +147,7 @@ def asked_of(row: Any, check: Any) -> SearchItem:
     return SearchItem(
         row.title, row.year, row.season, row.media_type,
         **{name: getattr(check, name, None) for name in ("tmdb_title", "tmdb_id", "imdb_id", "tmdb_original_title")},
-        episode=episode_asked(row.season, row.raw_text, row.title),
+        episode=episode_of(row),
     )
 
 

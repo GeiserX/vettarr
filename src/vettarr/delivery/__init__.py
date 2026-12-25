@@ -68,7 +68,7 @@ from vettarr.models import (
 )
 from vettarr.retry import HandoverError
 from vettarr.searcher import providers
-from vettarr.searcher.fits import episode_asked
+from vettarr.searcher.fits import episode_of
 
 log = logging.getLogger(__name__)
 
@@ -170,7 +170,7 @@ def whole_series_for(item: Any, config: Config | None = None) -> str | None:
     target = target_for(item.media_type, config)
     if target not in (SONARR, SEERR) or seasons_of(item.season):
         return None
-    episode = episode_asked(item.season, getattr(item, "raw_text", None), item.title)
+    episode = episode_of(item)
     if episode is None:
         return None
     return (
@@ -613,7 +613,7 @@ _HAND_OVER: dict[str, Callable[[Any, Config], Awaitable[Handed]]] = {
 }
 
 
-def _own_torrent(row: Any, item: Any, config: Config) -> str | None:
+def own_torrent_of(row: Any, item: Any, config: Config) -> str | None:
     """The torrent this post would have downloaded as it is, in words, or None."""
     carried = ingest.direct_add_of(row, config) if row is not None else None
     if carried:
@@ -793,7 +793,7 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
         return await _not_now(item, target, exc)
 
     notes = overruled
-    own = _own_torrent(row, item, config)
+    own = own_torrent_of(row, item, config)
     if own:
         notes.append(f"delivered by title: {label} picks its own release, not the {own}")
     if handed.in_library:
@@ -2199,7 +2199,7 @@ def where(item: Any, download: Any = None, config: Config | None = None) -> str 
             return f"Nothing can take it: {unlisted}. Approving it now brings it back here."
         return f"Approving records the decision and fetches nothing: deliver says none for {name}."
     line = f"Approving sends the title to {LABELS[target]}, which picks its own release."
-    own = _own_torrent(item, item, config)
+    own = own_torrent_of(item, item, config)
     if own:
         line += f" The {own} is not what downloads."
     doubt = _doubted_match(item)

@@ -28,13 +28,19 @@ import httpx
 
 from vettarr import bencode, dryrun
 from vettarr.checker.book_client import BookVerdict
-from vettarr.checker.content_rules import NAMED_BY_ID, identity_problem, identity_reason
+from vettarr.checker.content_rules import (
+    NAMED_BY_ID,
+    SET_BY_A_PERSON,
+    identity_problem,
+    identity_reason,
+)
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
     META_CERTIFICATIONS,
     META_DUPLICATE,
     META_EPISODE,
     META_IDENTITY,
+    META_MATCH_SET,
     META_MIN_VOTES,
     META_NO_TITLE,
     META_UNREAD,
@@ -157,9 +163,49 @@ def title_rule_hits(policy: Any, media_type: str, tmdb: TMDBResult | None, cfg: 
     return hits
 
 
+def match_set(item: Any) -> Mapping[str, Any] | None:
+    """What a person set the item's TMDB match to, or None when nobody did.
+
+    ``id``, ``title`` and ``year`` of the title they named, ``was`` (the id
+    matched before), ``post_title`` and ``post_year`` as the post was read.
+    Every decision hands it on to the next.
+    """
+    signals = getattr(item, "signals", None)
+    return signals.get(META_MATCH_SET) if isinstance(signals, Mapping) else None
+
+
+def posted_title(item: Any) -> str | None:
+    """The title as the post has it, which is not the item's once a person set another match."""
+    return (match_set(item) or {}).get("post_title") or getattr(item, "title", None)
+
+
+def _set_by_a_person(tmdb: TMDBResult, item: Any, chosen: Mapping[str, Any]) -> dict[str, Any]:
+    """The identity of a match a person set: theirs to say, and what the post says otherwise is told.
+
+    Except where the post's own torrent is what downloads: that is the post's
+    title, whatever the match says, so the two have to agree or a person approves it.
+    """
+    from vettarr import delivery
+    from vettarr.config import settings
+
+    problem = identity_problem(tmdb, chosen.get("post_title"), chosen.get("post_year"))
+    if not problem:
+        return {"ok": True, "text": SET_BY_A_PERSON}
+    to_client = delivery.target_for(item.media_type) == delivery.QBITTORRENT
+    own = delivery.own_torrent_of(item, item, settings.config) if to_client else None
+    if own:
+        return {"ok": False, "text": f"{SET_BY_A_PERSON}, but the {own} is downloaded as it is: {problem}"}
+    return {"ok": True, "text": f"{SET_BY_A_PERSON}, and the post may name another title: {problem}"}
+
+
 def identity(tmdb: TMDBResult | None, item: Any) -> dict[str, Any] | None:
     """Whether the TMDB match is the title the post asked for; None without a match."""
-    if tmdb is None or not tmdb.tmdb_id:
+    matched = tmdb is not None and bool(tmdb.tmdb_id)
+    if chosen := match_set(item):
+        # Also while TMDB gives nothing for it: what the person named stands, and so does what is wrong with it.
+        named = tmdb if matched else TMDBResult(tmdb_id=chosen["id"], title=chosen["title"], year=chosen["year"])
+        return _set_by_a_person(named, item, chosen)
+    if not matched:
         return None
     if tmdb.tmdb_id == getattr(item, "named_tmdb_id", None):
         return {"ok": True, "text": NAMED_BY_ID}
@@ -294,7 +340,7 @@ def release_signals(item: Any, words: ReleaseWords | None = None) -> dict[str, A
     """
     known = _compiled(words)
     raw = getattr(item, "raw_text", None) or ""
-    title = getattr(item, "title", None) or ""
+    title = posted_title(item) or ""
     text = f"{title}\n{raw}"
     out: dict[str, Any] = {}
 
@@ -344,11 +390,12 @@ def release_signals(item: Any, words: ReleaseWords | None = None) -> dict[str, A
 def series_signals(
     tmdb: TMDBResult | None, item: Any, *, tmdb_on: bool = True, words: ReleaseWords | None = None
 ) -> dict[str, Any]:
-    raw = f"{getattr(item, 'title', None) or ''}\n{getattr(item, 'raw_text', None) or ''}"
+    title, text = posted_title(item), getattr(item, "raw_text", None)
+    raw = f"{title or ''}\n{text or ''}"
     season = getattr(item, "season", None)
     full_season = _compiled(words).full_season
     out: dict[str, Any] = {}
-    single = EPISODE.search(raw) or one_episode(getattr(item, "title", None), getattr(item, "raw_text", None))
+    single = EPISODE.search(raw) or one_episode(title, text)
     if single:
         out["season_complete"] = False
     elif season or _PACK.search(raw) or (full_season is not None and full_season.search(raw)):
@@ -459,6 +506,8 @@ def base_signals(
         ident = identity(tmdb, item)
         if ident is not None:
             snapshot[META_IDENTITY] = ident
+        if (chosen := match_set(item)) is not None:
+            snapshot[META_MATCH_SET] = dict(chosen)
         if tmdb is not None and tmdb.tmdb_id and tmdb.released_on:
             snapshot[META_RELEASED_ON] = tmdb.released_on
         if media_type == "series":
@@ -657,7 +706,7 @@ async def _guarded(names: Iterable[str], lookup: Callable[[], Awaitable[dict[str
 
 async def costly_signals(
     session, item: Any, cfg: Any, needed: set[str], *, tmdb: TMDBResult | None, now: datetime,
-    size_known: bool = True,
+    size_known: bool = True, stored_search: bool = True,
 ) -> dict[str, Any]:
     """The signals a rule of this type reads that need a request to answer."""
     from sqlalchemy import func, select
@@ -765,7 +814,8 @@ async def costly_signals(
     if needed & _SEARCH_SIGNALS or ("size_gb" in needed and not size_known):
         # The size the post states is the one that counts.
         wanted = needed - {"size_gb"} if size_known else needed
-        lookups.append((needed & _SEARCH_SIGNALS, lambda: _search_signals(session, item, tmdb, wanted, cfg)))
+        lookups.append((needed & _SEARCH_SIGNALS, lambda: _search_signals(
+            session, item, tmdb, wanted, cfg, stored_search=stored_search)))
     if needed & _TORRENT_SIGNALS:
         lookups.append((set(_TORRENT_SIGNALS), lambda: _torrent_signals(item, cfg)))
 
@@ -775,18 +825,21 @@ async def costly_signals(
     return out
 
 
-async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: set[str], cfg: Any) -> dict[str, Any]:
+async def _search_signals(
+    session, item: Any, tmdb: TMDBResult | None, needed: set[str], cfg: Any, *, stored_search: bool = True,
+) -> dict[str, Any]:
     """Seeders (and a size the post did not state) of the release that would download.
 
     The item's stored search when it has one. Else the one search the worker
     runs after an approval (Prowlarr, then each provider's own search), so
     the rule reads the release that would be added. A post that carries or
     links its own torrent downloads that torrent, which no search describes:
-    its seeders are missing, not another release's.
+    its seeders are missing, not another release's. ``stored_search=False``
+    is for an item that just became another title: what is stored is not its.
     """
     from vettarr import ingest
     from vettarr.searcher import providers
-    from vettarr.searcher.fits import episode_asked, fits
+    from vettarr.searcher.fits import episode_of, fits
     from vettarr.searcher.search_service import NO_SEARCH, SearchItem, first_that_fits, search_for
 
     def gap(value: dict[str, str]) -> dict[str, Any]:
@@ -798,9 +851,9 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
         tmdb_title=tmdb.title if tmdb else None,
         tmdb_id=tmdb.tmdb_id if tmdb else None, imdb_id=tmdb.imdb_id if tmdb else None,
         tmdb_original_title=tmdb.original_title if tmdb else None,
-        episode=episode_asked(item.season, getattr(item, "raw_text", None), item.title),
+        episode=episode_of(item),
     )
-    stored = await _latest_search(session, item.id)
+    stored = await _latest_search(session, item.id) if stored_search else None
     if stored is not None and (stored.best_match_title or stored.prowlarr_results):
         if not fits(stored.best_match_title, asked)[0]:
             return none_fits
@@ -811,7 +864,8 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
             return gap(missing("the post's own torrent is what downloads, and no search describes it"))
         if not getattr(item, "title", None):
             return gap(missing("no title to search for"))
-        found = _recall(("search", item.id))
+        kept = ("search", item.id, asked.tmdb_id)  # Another match is another search.
+        found = _recall(kept)
         if found is None:
             result = await search_for(asked, cfg)
             if result.error == NO_SEARCH:
@@ -820,7 +874,7 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
                 return gap(missing("the search failed"))
             best = first_that_fits(result, asked)
             found = (len(result.results), best is not None, getattr(best, "seeders", None), getattr(best, "size", None))
-            _keep(("search", item.id), found, SEARCH_SECONDS)
+            _keep(kept, found, SEARCH_SECONDS)
         if not found[0]:
             return gap(missing("the search found nothing"))
         _count, any_fits, seeders, size = found
@@ -901,6 +955,7 @@ async def gather_signals(
     twin_of: str | None,
     now: datetime,
     lookups: bool = True,
+    stored_search: bool = True,
 ) -> dict[str, Any]:
     """The whole snapshot for one decision. ``lookups=False`` skips every request."""
     snapshot = base_signals(
@@ -911,6 +966,6 @@ async def gather_signals(
         needed = needed_signals(cfg.policy, _media_type(item), snapshot)
         size_known = not isinstance(snapshot.get("size_gb"), dict)
         snapshot.update(await costly_signals(
-            session, item, cfg, needed, tmdb=tmdb, now=now, size_known=size_known,
+            session, item, cfg, needed, tmdb=tmdb, now=now, size_known=size_known, stored_search=stored_search,
         ))
     return snapshot

@@ -28,7 +28,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import Select, and_, func, or_, select
 
 from vettarr import actions, delivery, dryrun, events, ingest
-from vettarr.checker import policy
+from vettarr.checker import gather, policy
 from vettarr.config.runtime import get_config
 from vettarr.config.schema import Policy
 from vettarr.database import async_session
@@ -241,6 +241,10 @@ REJECT_BULK_POSTS = {
 REJECT_BULK_MIXED = "Each post is deleted, gets a reaction or stays, as its source's on_reject says."
 
 
+def _titled(title: Any, year: Any) -> str:
+    return f"\u201c{title}\u201d ({year})" if year else f"\u201c{title}\u201d"
+
+
 def _value(enum_or_none: Any) -> Any:
     return getattr(enum_or_none, "value", enum_or_none)
 
@@ -348,9 +352,45 @@ class Card:
         identity = (self.item.signals or {}).get(policy.META_IDENTITY)
         if self.check is None or not isinstance(identity, Mapping) or identity.get("ok") is not False:
             return None
+        if self.match_set:
+            return None  # That line says whose word it is, and the reasons say what is wrong with it.
         name = self.check.tmdb_title or self.check.tmdb_original_title or "a title with no name"
         why = f" ({identity['text']})" if identity.get("text") else ""
         return f"TMDB matched this post to \u201c{name}\u201d, which may be another title{why}. The poster, plot and ratings are from that match."
+
+    @property
+    def match_id(self) -> int:
+        """The TMDB id a person set, 0 without one. Approve carries it, so it approves the title it is drawn beside."""
+        return (gather.match_set(self.item) or {}).get("id") or 0
+
+    @property
+    def match_set(self) -> str | None:
+        """Who says which title this is, when a person did: to what, from what, and what the post calls it."""
+        chosen = gather.match_set(self.item)
+        if chosen is None:
+            return None
+        before = f"instead of TMDB {chosen['was']}" if chosen.get("was") else "where TMDB had found none"
+        if chosen.get("was") == chosen["id"]:
+            before = "which TMDB had found too"
+        return (
+            f"A person set the TMDB match to {_titled(chosen.get('title'), chosen.get('year'))}, TMDB {chosen['id']}, "
+            f"{before}. The post was read as {_titled(chosen.get('post_title'), chosen.get('post_year'))}."
+        )
+
+    @property
+    def title_from(self) -> str:
+        """Whose word the title is, beside a torrent the post carried and approving adds as it is."""
+        if self.match_set:
+            return "the title is the one a person set, not what the post calls it"
+        return "the title is the name its sender gave it"
+
+    @property
+    def can_set_match(self) -> bool:
+        return self.can_rerun and actions.match_refusal(self.item) is None
+
+    @property
+    def match_placeholder(self) -> str:
+        return f"https://www.themoviedb.org/{'tv' if self.media_type == 'series' else 'movie'}/..."
 
     @property
     def seerr_request(self) -> bool:
@@ -725,6 +765,16 @@ def delivery_line(kind: str, payload: Mapping[str, Any]) -> str | None:
     return None
 
 
+def match_line(payload: Mapping[str, Any]) -> str:
+    """A ``match_set`` event as one line, with the old title and id and the new ones."""
+    old, old_title = payload.get("old_tmdb_id"), payload.get("old_title")
+    before = f"{_titled(old_title, None)}, TMDB {old}" if old_title else f"TMDB {old}"
+    return (
+        f"A person set the TMDB match to {_titled(payload.get('title') or 'a title', payload.get('year'))}, "
+        f"TMDB {payload.get('tmdb_id')}; before, {before if old else 'none'}"
+    )
+
+
 def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
     """An event as one line of an item's history."""
     payload = payload or {}
@@ -743,6 +793,8 @@ def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
         return "Sent to the review queue"
     if kind == events.BOT_ADDED:
         return "Sent to the bot"
+    if kind == events.MATCH_SET:
+        return match_line(payload)
     return delivery_line(kind, payload) or kind.replace("_", " ").capitalize()
 
 
@@ -999,19 +1051,35 @@ class Review:
 _INLINE = ("approve", "reject", "search")
 
 
-async def act(action: str, item_id: int, posts: Any) -> actions.ActionResult | None:
+def match_shown(value: str | None) -> dict[str, Any]:
+    """What an Approve button says its page showed (``Card.match_id``), as `actions.approve` takes it.
+
+    Nothing for a request that does not say. What is no id is no item's match.
+    """
+    if value is None:
+        return {}
+    known = value.isascii() and value.isdigit() and len(value) < 10
+    return {"card_match": (int(value) or None) if known else -1}
+
+
+async def act(action: str, item_id: int, posts: Any, match: str | None = None) -> actions.ActionResult | None:
     """Run approve, reject or search. None for any other word."""
     if action not in _INLINE:
         return None
     if action == "reject":
         return await actions.reject(item_id, posts)
-    return await getattr(actions, action)(item_id)
+    if action == "approve":
+        return await actions.approve(item_id, **match_shown(match))
+    return await actions.search(item_id)
 
 
 def refusal(result: actions.ActionResult) -> HTMLResponse | None:
     """The 409, 404 or 422 for an action that did not run; its body is the toast."""
     refused = ui.refused(result)
     if refused is not None:
+        if result.message == actions.CARD_CHANGED:
+            # The card, the row and the panel read the item again, so the next click is about what it is now.
+            refused.headers["HX-Trigger"] = json.dumps({f"item-{result.item_id}": True, f"over-{result.item_id}": True})
         return refused
     if isinstance(result, actions.SearchOutcome) and result.status is actions.Status.FAILED and not result.ran:
         # The search never ran: no title to search for, or nothing set up to search with.

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, Form, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from vettarr import actions
 from vettarr.web import cards
@@ -68,8 +68,8 @@ async def _answer(request: Request, item_id: int, result: actions.ActionResult):
 
 
 @router.post("/item/{item_id}/approve")
-async def approve_item(request: Request, item_id: ItemId):
-    return await _answer(request, item_id, await actions.approve(item_id))
+async def approve_item(request: Request, item_id: ItemId, match: str | None = Form(None)):
+    return await _answer(request, item_id, await actions.approve(item_id, **cards.match_shown(match)))
 
 
 @router.post("/item/{item_id}/reject")
@@ -90,3 +90,12 @@ async def download_torrent(request: Request, item_id: ItemId, search_id: ItemId,
 @router.post("/item/{item_id}/rerun")
 async def rerun_policy(request: Request, item_id: ItemId):
     return await _answer(request, item_id, await actions.rerun(item_id))
+
+
+@router.post("/item/{item_id}/match")
+async def set_match(request: Request, item_id: ItemId, tmdb: str = Form("")):
+    result = await actions.set_match(item_id, tmdb)
+    if result.status is actions.Status.FAILED:
+        # Nothing changed: the panel stays as it is, with what was typed still in the field.
+        return PlainTextResponse(result.message, status_code=422)
+    return await _answer(request, item_id, result)

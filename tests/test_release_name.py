@@ -38,7 +38,7 @@ from vettarr.models import ItemStatus, MediaItem, MediaType
 from vettarr.parser.formats import compile_format
 from vettarr.parser.regex_parser import has_release_structure, parse_message
 from vettarr.searcher.fits import episode_asked, fits
-from vettarr.searcher.search_service import SearchItem
+from vettarr.searcher.search_service import SearchItem, asked_of
 
 SETTINGS = settings_stub()
 FILMS_ONLY = settings_stub(auto_approve_types=frozenset({"movie"}))
@@ -713,6 +713,18 @@ class OneEpisodeTests(unittest.TestCase):
 
     def test_a_card_s_title_may_say_it(self) -> None:
         self.assertEqual(episode_asked(None, "NEW\nTitle: Some Show 2024-03-15", "Some Show 2024-03-15"), "2024-03-15")
+
+    def test_it_stays_one_under_the_title_a_person_set(self) -> None:
+        for post, episode in (("NEW\n[Group] Some Show - 05 [1080p]", "E05"), ("NEW\nTitle: Some Show 2024-03-15", "2024-03-15")):
+            title = "Some Show 2024-03-15" if "Title" in post else "Some Show"
+            item = make_item(
+                post, title="Another Name", media_type=S, named_tmdb_id=7,
+                signals={"_match_set": {"id": 7, "title": "Another Name", "year": None, "was": None,
+                                        "post_title": title, "post_year": None}})
+            with self.subTest(post=post):
+                self.assertEqual(asked_of(item, None).episode, episode)
+                self.assertIs(gather.series_signals(None, item)["season_complete"], False)
+                self.assertIn(episode, delivery.whole_series_for(item, config({"series": "sonarr"})) or "")
 
     def test_a_whole_series_stays_one(self) -> None:
         for post in self.WHOLE:

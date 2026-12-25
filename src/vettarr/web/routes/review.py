@@ -9,7 +9,7 @@ does, the confirm dialog included.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
 
 from vettarr import actions
@@ -50,13 +50,13 @@ async def review_page(
 
 
 @router.post("/review/{item_id}/{action}", response_class=HTMLResponse)
-async def act(request: Request, item_id: ItemId, action: str):
+async def act(request: Request, item_id: ItemId, action: str, match: str | None = Form(None)):
     if action == "grab":
         result = await actions.grab_best(item_id)
         if result is None:
             return HTMLResponse(NOTHING_STORED, status_code=422)
     else:
-        result = await cards.act(action, item_id, request.app.state.posts)
+        result = await cards.act(action, item_id, request.app.state.posts, match)
     if result is None:
         return HTMLResponse("Not found", status_code=404)
     refusal = cards.refusal(result)

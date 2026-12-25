@@ -1,4 +1,4 @@
-"""What a person can do to an item: approve, reject, search, grab, skip and rerun.
+"""What a person can do to an item: approve, reject, search, grab, skip, rerun and set its match.
 
 The web UI and the Telegram bot each carried their own copy of every action,
 and the copies drifted: the bot searched without the season, `/rescan` sent
@@ -16,27 +16,32 @@ same rows the same way.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from sqlalchemy import and_, or_, select, update
 
 from vettarr import delivery, dryrun, ingest, retry
-from vettarr.checker.policy import unread_torrent
+from vettarr.checker.policy import META_MATCH_SET, unread_torrent
+from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
     OP_APPROVAL,
     OP_MANUAL_DOWNLOAD,
     OP_MANUAL_SEARCH,
+    OP_RECHECK,
     REVIEWABLE_STATUSES,
     ContentCheck,
     Download,
     DownloadStatus,
     ItemStatus,
     MediaItem,
+    MediaType,
     TorrentSearch,
 )
 from vettarr.review import finish_rejection, reject_item
@@ -177,6 +182,18 @@ def _not_approvable(item: MediaItem) -> str:
     return BUSY_MESSAGE
 
 
+def _undecided():
+    """The items `rerun` and `set_match` take: held, waiting, or rejected by the policy. No person decided one."""
+    return or_(
+        MediaItem.status.in_([ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA]),
+        and_(
+            MediaItem.status == ItemStatus.REJECTED,
+            MediaItem.reviewed_at.is_(None),
+            MediaItem.policy_outcome == "reject",
+        ),
+    )
+
+
 def _approve_statement(item_ids: Iterable[int], *, overrule: bool = True):
     # A rejection the policy made is a person's to overrule: nobody has
     # looked at the item, and its post is still there. One a person made
@@ -240,16 +257,36 @@ async def _without_title(item_ids: list[int]) -> dict[int, str]:
     }
 
 
-async def approve(item_id: int) -> ActionResult:
-    """Queue the item for the worker, which hands it to its `deliver` target."""
+CARD_CHANGED = "This item has changed. Look at it again before you approve it."
+#: What `approve` takes for "nobody was shown a card that is kept".
+_ANY = object()
+
+
+def _match_is(tmdb_id: int | None):
+    """The TMDB id a person set for the item is this one; None: nobody set one."""
+    return MediaItem.signals[META_MATCH_SET]["id"].as_integer().is_not_distinct_from(tmdb_id)
+
+
+async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
+    """Queue the item for the worker, which hands it to its `deliver` target.
+
+    ``card_match`` is what the card or page showed: the TMDB id a person
+    had set when it was drawn, or None. It approves the title it showed, so
+    nothing is approved once a person set another one.
+    """
     if message := (await _without_title([item_id])).get(item_id):
         return ActionResult(item_id=item_id, status=Status.BUSY, message=message)
     async with async_session() as session:
-        row = (await session.execute(_approve_statement([item_id]))).one_or_none()
+        statement = _approve_statement([item_id])
+        if card_match is not _ANY:
+            statement = statement.where(_match_is(card_match))
+        row = (await session.execute(statement)).one_or_none()
         if row is None:
             item = await session.get(MediaItem, item_id)
             if item is None:
                 return _not_found(item_id)
+            if card_match is not _ANY and (item.status in REVIEWABLE_STATUSES or _may_match(item)):
+                return ActionResult(item_id=item_id, status=Status.BUSY, message=CARD_CHANGED)
             return ActionResult(item_id=item_id, status=Status.BUSY, message=_not_approvable(item))
         await delivery.forget_marks(session, [item_id])
         await session.commit()
@@ -263,12 +300,15 @@ async def approve(item_id: int) -> ActionResult:
     )
 
 
-async def approve_many(item_ids: Iterable[int], *, waiting: Iterable[int] = ()) -> list[int]:
+async def approve_many(
+    item_ids: Iterable[int], *, waiting: Iterable[int] = (), shown: Mapping[int, int | None] | None = None,
+) -> list[int]:
     """Approve every item that may be approved; return the ids that were.
 
     Never one the policy rejected: overruling it is a decision about that one item (`approve`).
     One that waits for data only when it is in `waiting`: the ids the person
-    was told are approved without that data.
+    was told are approved without that data. ``shown`` is ``card_match`` of
+    `approve` by item: one whose match was changed since is left.
     """
     ids = [int(i) for i in item_ids]
     if not ids:
@@ -280,7 +320,7 @@ async def approve_many(item_ids: Iterable[int], *, waiting: Iterable[int] = ()) 
     async with async_session() as session:
         rows = (await session.execute(_approve_statement(ids, overrule=False).where(or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
-        )))).all()
+        ), *(or_(MediaItem.id != i, _match_is(match)) for i, match in (shown or {}).items() if i in ids)))).all()
         await delivery.forget_marks(session, [row.id for row in rows])
         await session.commit()
     retry.forget_outages()
@@ -640,12 +680,15 @@ RERUN_ABREQ_DELETED = (
 )
 
 
-async def _put_back(item_id: int, status: ItemStatus, error_message: str | None) -> None:
-    """Return an item `rerun` moved to waiting to where it was, unless something took it since."""
+async def _put_back(item_id: int, status: ItemStatus, error_message: str | None, *held) -> None:
+    """Return an item an action took to where it was, unless something took it since.
+
+    ``held`` is what tells that nothing did; `rerun` moves its item to waiting.
+    """
     async with async_session() as session:
         await session.execute(
             update(MediaItem)
-            .where(MediaItem.id == item_id, MediaItem.status == ItemStatus.AWAITING_DATA)
+            .where(MediaItem.id == item_id, *(held or (MediaItem.status == ItemStatus.AWAITING_DATA,)))
             .values(status=status, error_message=error_message)
         )
         await session.commit()
@@ -677,11 +720,6 @@ async def rerun(item_id: int) -> ActionResult:
     """
     from vettarr.pipeline import recheck_waiting_items
 
-    rejected_by_policy = and_(
-        MediaItem.status == ItemStatus.REJECTED,
-        MediaItem.reviewed_at.is_(None),
-        MediaItem.policy_outcome == "reject",
-    )
     async with async_session() as session:
         item = await session.get(MediaItem, item_id)
         if item is None:
@@ -702,10 +740,7 @@ async def rerun(item_id: int) -> ActionResult:
                 .where(
                     MediaItem.id == item_id,
                     MediaItem.status == before,
-                    or_(
-                        MediaItem.status.in_([ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA]),
-                        rejected_by_policy,
-                    ),
+                    _undecided(),
                 )
                 .values(status=ItemStatus.AWAITING_DATA, error_message=None)
                 .returning(MediaItem.title)
@@ -741,3 +776,183 @@ async def rerun(item_id: int) -> ActionResult:
     if looked_up is not None and looked_up[0] is None:
         message += RERUN_NO_MATCH
     return ActionResult(item_id=item_id, status=Status.OK, title=row.title, message=message)
+
+
+# --- another TMDB match --------------------------------------------------------
+
+_KIND = {MediaType.MOVIE: ("movie", "film"), MediaType.SERIES: ("tv", "series")}
+_BARE_ID = re.compile(r"[0-9]+")
+#: A title's page on TMDB and nothing around it: this field names one title.
+_TITLE_PAGE = re.compile(
+    r"(?:https?://)?(?:www\.)?themoviedb\.org/(?:[a-z]{2}(?:-[a-z]{2})?/)?"
+    r"(?:(?P<movie>movie)|tv)/(?P<id>[0-9]+)(?:-[\w%.~-]*)?(?(movie)|(?:/season/[0-9]+)?)/?"
+    r"(?:\?[\w%&=.~-]*)?(?:#[\w%.~-]*)?",
+    re.IGNORECASE,
+)
+_LINK_MAX_CHARS = 500
+#: The id column is an int4: TMDB has no title past it, and the database no room.
+_TMDB_ID_MAX = 2**31 - 1
+
+MATCH_NOT_VIDEO = "Only a film or a series has a TMDB match."
+MATCH_REQUEST = "This item is a request, and the request itself names its title. Reject it and ask for the right one there."
+MATCH_UNREAD = "Its .torrent was not read, so a match would decide nothing. Approve or reject it yourself."
+MATCH_NO_TITLE = "This post has no title, so there is nothing to match."
+MATCH_TMDB_OFF = "TMDB is switched off in Setup, so no title can be looked up."
+MATCH_NOT_READ = "That is not a TMDB link or id. Paste the title's page from themoviedb.org, or its number."
+MATCH_TMDB_SILENT = "TMDB did not answer, so nothing was changed. Try again in a moment."
+MATCH_NOT_WAITING = "A match can only be set while the item waits for a decision. Nothing was changed."
+MATCH_MOVED = "This item changed in the meantime, so the match was not set. Look at it again."
+MATCH_NOT_RUN = "The item could not be checked on that title just now. Nothing was changed."
+MATCH_NOT_PUT_BACK = (
+    "The item could not be checked on that title, and the database did not answer to put it back. "
+    "That is done within the hour, before the next re-check."
+)
+
+
+def match_refusal(item: MediaItem) -> str | None:
+    """Why the item's kind takes no other TMDB match, whatever its status. The page asks it too."""
+    if item.media_type not in _KIND:
+        return MATCH_NOT_VIDEO
+    if delivery.request_kind(item.origin_key) is not None:
+        return MATCH_REQUEST
+    if unread_torrent(item.reasons) is not None:
+        return MATCH_UNREAD
+    if not item.title:
+        return MATCH_NO_TITLE
+    if not settings.config.integrations.enabled("tmdb"):
+        return MATCH_TMDB_OFF
+    return None
+
+
+def _asked_id(text: str, media_type: MediaType) -> tuple[int | None, str]:
+    """The TMDB id a person typed or pasted, or None and why it is refused."""
+    text = (text or "").strip()
+    if len(text) > _LINK_MAX_CHARS:
+        return None, MATCH_NOT_READ
+    kind, called = _KIND[media_type]
+    if _BARE_ID.fullmatch(text):
+        return int(text), ""
+    page = _TITLE_PAGE.fullmatch(text)
+    if page is None:
+        return None, MATCH_NOT_READ
+    if (kind == "movie") != bool(page["movie"]):
+        other = "film" if page["movie"] else "series"
+        return None, f"That link is a {other} on TMDB, and this item is a {called}. Nothing was changed."
+    return int(page["id"]), ""
+
+
+def _not_matchable(item: MediaItem) -> str:
+    """Why an item in this status takes no match now."""
+    if item.status in REVIEWABLE_STATUSES:
+        return MATCH_NOT_WAITING
+    return _not_approvable(item)
+
+
+def _may_match(item: MediaItem) -> bool:
+    """`_undecided`, read from a loaded row."""
+    if item.status is ItemStatus.REJECTED:
+        return item.reviewed_at is None and item.policy_outcome == "reject"
+    return item.status in (ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA)
+
+
+async def set_match(item_id: int, text: str) -> ActionResult:
+    """Say which TMDB title the item is, and have the policy decide it again on that title.
+
+    Never an approval by itself: the rules read the new title's data, and what
+    they say is done. Only for an item no person has decided, as `rerun`, and
+    never for a request, which names its title itself.
+
+    TMDB is asked before anything is claimed, and once: every refusal leaves
+    the item exactly as it was. The claim then holds only for the status and
+    the named id that were read first, so of two clicks one acts. What the
+    title brings and the decision are written together (`decide_with_match`),
+    and a run that breaks off, or whose request is cancelled, puts the item back.
+    """
+    from vettarr import pipeline
+
+    def refused(message: str, status: Status = Status.FAILED) -> ActionResult:
+        return ActionResult(item_id=item_id, status=status, title=item.title, message=message)
+
+    async with async_session() as session:
+        item = await session.get(MediaItem, item_id)
+    if item is None:
+        return _not_found(item_id)
+    if message := match_refusal(item):
+        return refused(message)
+    if not _may_match(item):
+        return refused(_not_matchable(item), Status.BUSY)
+    before, error_before, named_before = item.status, item.error_message, item.named_tmdb_id
+    tmdb_id, message = _asked_id(text, item.media_type)
+    if tmdb_id is None:
+        return refused(message)
+    if tmdb_id == named_before:
+        return refused(f"This item is already matched to TMDB {tmdb_id}. Rerun policy checks it again.")
+    called = _KIND[item.media_type][1]
+    unknown = f"TMDB knows no {called} with the id {tmdb_id}. Nothing was changed."
+    if not 0 < tmdb_id <= _TMDB_ID_MAX:
+        return refused(unknown)
+    match = await pipeline.tmdb_client.by_id(tmdb_id, item.media_type)
+    if match.lookup_failed:
+        return refused(MATCH_TMDB_SILENT)
+    if not match.tmdb_id or not (match.title or match.original_title):
+        return refused(unknown)
+
+    async def put_back() -> bool:
+        try:
+            await _put_back(
+                item_id, before, error_before,
+                MediaItem.status == ItemStatus.CHECKING, MediaItem.error_message == OP_RECHECK,
+            )
+            return True
+        except Exception:
+            log.exception("Item %d could not be put back; the next re-check does", item_id)
+            pipeline.give_back_later(item_id, before, error_before)
+            return False
+
+    outcome = None
+    try:
+        async with async_session() as session:
+            claimed = (
+                await session.execute(
+                    update(MediaItem)
+                    .where(
+                        MediaItem.id == item_id,
+                        MediaItem.status == before,
+                        MediaItem.named_tmdb_id.is_not_distinct_from(named_before),
+                        _undecided(),
+                    )
+                    .values(status=ItemStatus.CHECKING, error_message=OP_RECHECK)
+                    .returning(MediaItem.id)
+                )
+            ).one_or_none()
+            if claimed is None:
+                now = await session.get(MediaItem, item_id, populate_existing=True)
+                if now is None:
+                    return _not_found(item_id)
+                return refused(MATCH_MOVED if _may_match(now) else _not_matchable(now), Status.BUSY)
+            await session.commit()
+        outcome = await pipeline.decide_with_match(
+            item_id, match, was_held=before is ItemStatus.PENDING_REVIEW,
+        )
+    except asyncio.CancelledError:
+        # Shielded: a second cancellation must not leave it half way either.
+        await asyncio.shield(put_back())
+        raise
+    except Exception:
+        log.exception("Item %d could not be decided on the match a person set", item_id)
+    if outcome is None:
+        if not await asyncio.shield(put_back()):
+            return refused(MATCH_NOT_PUT_BACK)
+        async with async_session() as session:
+            now = await session.get(MediaItem, item_id)
+        if now is None:
+            return _not_found(item_id)
+        if not _may_match(now):
+            return refused(_not_matchable(now), Status.BUSY)
+        return refused(MATCH_NOT_RUN)
+    name = match.title or match.original_title
+    what = f"{name} ({match.year})" if match.year else name
+    return ActionResult(
+        item_id=item_id, status=Status.OK, title=name,
+        message=f"Matched to {what}. {_RERUN.get(outcome, 'The policy was run again.')}",
+    )

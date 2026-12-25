@@ -12,7 +12,10 @@ How a decision is reached, in order:
    the item's source, sender and clock gives the type policies and rules
    below; otherwise the base policy. Every reason list ends with the scope
    that decided.
-2. A duplicate of something already settled goes to a person.
+2. A TMDB match a person set goes to a person when what would download is
+   the post's own torrent and the post seems to name another title: in every
+   mode, because the type, the rules and the ratings all speak of the title
+   that was set. Then a duplicate of something already settled goes to a person.
 3. The type policy: ``always`` approves, ``never`` goes to a person. So
    does a type in mode ``rules`` that no rule applies to: nothing was
    checked, and nothing unchecked is approved.
@@ -61,8 +64,9 @@ A signal snapshot is a JSON-ready mapping, signal name to value:
 
 plus keys starting with ``_`` that are not signals: ``_duplicate``
 (what this item duplicates), ``_identity`` (``{"ok": bool, "text": str}``,
-whether the TMDB match is the title), ``_no_title``, ``_episode`` and
-``_film_or_series`` (step 9, each the reason in words), ``_released_on``
+whether the TMDB match is the title), ``_match_set`` (the title a person set
+as the match), ``_no_title``, ``_episode`` and ``_film_or_series`` (step 9,
+each the reason in words), ``_released_on``
 (the first day anyone could watch it) and ``_certifications``
 (``{"US": ["R", "PG-13"], ...}``, every rating a country lists, where
 ``certification`` holds the strictest; the rules read them all).
@@ -142,6 +146,8 @@ META_FILM_OR_SERIES = "_film_or_series"
 META_RELEASED_ON = "_released_on"
 #: Country -> every distinct rating TMDB lists for it.
 META_CERTIFICATIONS = "_certifications"
+#: The TMDB title a person set for the item, and what stood there before (``gather.match_set``).
+META_MATCH_SET = "_match_set"
 #: Effective minimum IMDb votes when the item was decided.
 META_MIN_VOTES = "_min_votes"
 
@@ -795,8 +801,16 @@ def _prepare(
     tp = type_policy(policy, media_type, scope)
 
     duplicate = signals.get(META_DUPLICATE)
-    if duplicate:
-        return scope, tp, [], False, (REVIEW, (Reason(DUPLICATE, None, str(duplicate)),), True)
+    copy = (Reason(DUPLICATE, None, str(duplicate)),) if duplicate else ()
+    identity = signals.get(META_IDENTITY)
+    doubted = isinstance(identity, Mapping) and not identity.get("ok")
+    another = (
+        Reason(IDENTITY, None, IDENTITY_UNCONFIRMED), Reason(IDENTITY, None, str(identity.get("text") or "")),
+    ) if doubted else ()
+    if doubted and signals.get(META_MATCH_SET):
+        return scope, tp, [], False, (REVIEW, (*another, *copy), True)
+    if copy:
+        return scope, tp, [], False, (REVIEW, copy, True)
     if tp.mode == "always":
         return scope, tp, [], False, (APPROVE, (Reason(TYPE, None, f"{media_type} is always approved"),), False)
     if tp.mode == "never":
@@ -814,13 +828,8 @@ def _prepare(
         SIGNALS[leaf.check].group in ("title", "parents_guide") or leaf.check in _TMDB_RECORD_SIGNALS
         for rule in rules for leaf in rule.leaves()
     )
-    identity = signals.get(META_IDENTITY)
-    if reads_title and isinstance(identity, Mapping) and not identity.get("ok"):
-        return scope, tp, rules, reads_title, (
-            REVIEW,
-            (Reason(IDENTITY, None, IDENTITY_UNCONFIRMED), Reason(IDENTITY, None, str(identity.get("text") or ""))),
-            True,
-        )
+    if reads_title and doubted:
+        return scope, tp, rules, reads_title, (REVIEW, another, True)
     return scope, tp, rules, reads_title, None
 
 
