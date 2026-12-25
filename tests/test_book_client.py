@@ -936,6 +936,16 @@ class LookupTests(unittest.TestCase):
             verdict = check_book_sync("El nombre del viento")
         self.assertFalse(verdict.matched)
 
+    def test_a_record_with_subjects_beats_an_earlier_one_without(self) -> None:
+        bodies = [
+            _openlibrary([{"title": "Dune", "author_name": ["Nombre Ejemplo"]}]),
+            _google([{"volumeInfo": {"title": "Dune", "authors": ["Nombre Ejemplo"], "categories": ["Fiction"]}}]),
+        ]
+        with mock.patch.object(book_client.urllib.request, "urlopen",
+                               side_effect=[_FakeResponse(b) for b in bodies]):
+            verdict = check_book_sync("Dune - Nombre Ejemplo")
+        self.assertEqual((verdict.source, verdict.subjects), ("googlebooks", ["Fiction"]))
+
     def test_a_match_with_no_subjects_is_reported_empty(self) -> None:
         bodies = [
             _openlibrary([{"title": "Dune", "author_name": ["Nombre Ejemplo"]}]),
@@ -1226,6 +1236,7 @@ class ThrottleTests(unittest.TestCase):
 
     def test_retry_after_is_read_as_seconds_or_a_date(self) -> None:
         for value, seconds in (("45", 45), (" 45 ", 45), ("0", 2), ("1", 2), ("86400", 86400),
+                               ("86401", 86400), ("9" * 308, 86400), ("Fri, 31 Dec 9999 23:59:59 GMT", 86400),
                                (None, 60), ("", 60), ("soon", 60), ("-5", 60), ("nan", 60), ("inf", 60),
                                ("9" * 400, 60), ("9" * 5000, 60), ("²", 60), ("12:30", 60),
                                ("Mon, 01 Jan 99999999999999 00:00:00 GMT", 60)):
@@ -1236,6 +1247,11 @@ class ThrottleTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertAlmostEqual(self._rest(value), 500, delta=30)
         self.assertEqual(self._rest("Wed, 21 Oct 2015 07:28:00 GMT"), 2, "a date in the past")
+
+    def test_a_cooldown_that_is_over_leaves_no_wait(self) -> None:
+        book_client._cool_down(self.OL, "5")
+        self.now += 9
+        self.assertEqual(book_client._cooldown_left(self.OL), 0)
 
     def test_a_cooldown_is_never_shortened(self) -> None:
         self.assertEqual(self._rest("100", "5"), 100)
