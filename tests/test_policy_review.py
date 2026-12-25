@@ -572,7 +572,7 @@ class SameSearchAsTheDownloadTests(GatherCase):
         """Prowlarr, then each provider's own search: a setup with no Prowlarr has seeders too."""
         from vettarr.searcher import search_service
 
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=7, size=3 * 1024 ** 3)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.2024.1080p", seeders=7, size=3 * 1024 ** 3)])
         search = mock.AsyncMock(return_value=found)
         cfg = without(policy_fixture.config(), "prowlarr")
         tmdb = TMDBResult(tmdb_id=99, imdb_id="tt99", title="Una Pelicula")
