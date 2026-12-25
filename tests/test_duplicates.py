@@ -211,6 +211,9 @@ class SameWorkTests(unittest.TestCase):
             with self.subTest(asked=asked.title, season=asked.season, other=getattr(other, "raw_text", other)):
                 self.assertIsNone(found(asked, other))
 
+    def both_ways(self, check, pairs) -> None:
+        check([pair for a, b in pairs for pair in ((a, b), (b, a))])
+
     def test_the_same_title_is_held_however_short(self) -> None:
         self.held([
             (media_item("Ox", M, 2021), media_item("Ox", M, 2021)),
@@ -288,13 +291,76 @@ class SameWorkTests(unittest.TestCase):
         asked = media_item("North Pier", S, season="S02")
         self.held([
             (asked, media_item("North Pier", S)),
-            (asked, media_item("North Pier", S, season="S01", raw_text="a link")),
-            (asked, "North Pier 1080p"),
+            (asked, "North Pier 1080p"), (media_item("Ox", S, season="S02"), "Ox 1080p"),
             # The two disagree.
             (asked, media_item("North Pier", S, season="S03", raw_text="North.Pier.S01.1080p-KITE")),
             # A film has none, whatever its post says.
             (media_item("Harbor Light", M, raw_text="S01"), media_item("Harbor Light", M, raw_text="S02")),
         ])
+
+    def test_a_text_that_names_no_season_leaves_the_items_own(self) -> None:
+        link = "https://www.themoviedb.org/tv/600"
+        for first, second in ((link, link), ("North Pier T01", "North Pier T02"), ("a link", "North Pier S02")):
+            with self.subTest(first=first):
+                one = media_item("North Pier", S, season="S01", raw_text=first)
+                two = media_item("North Pier", S, season="S02", raw_text=second)
+                self.assertIsNone(found(two, one))
+                self.assertIsNone(found(one, two))
+                self.assertIsNotNone(found(two, media_item("North Pier", S, season="S02", raw_text=first)))
+        two = media_item("North Pier", S, season="S02")
+        self.let_through([(two, "North Pier T01 1080p"), (two, "North.Pier.T01E05.1080p")])
+        self.held([(two, "North Pier T02 1080p"), (two, "North Pier T01-T03 1080p"),
+                   (media_item("Ox", S, season="S02"), "Ox.T02.1080p"),
+                   (two, media_item("North Pier", S, season="S01", raw_text="North Pier T01-T03"))])
+
+    def test_the_whole_series_has_every_season_however_it_is_said(self) -> None:
+        for title in ("Ox", "North Pier"):
+            asked = media_item(title, S, season="S02")
+            for words in ("Complete Collection", "All Seasons", "All.the.Seasons", "Box Set", "Complete.Box-Set",
+                          "Todas las Temporadas", "The Complete Series", "Serie Completa", "Integrale"):
+                self.held([(asked, f"{title} {words} 1080p"),
+                           (asked, media_item(title, S, season="S01", raw_text=f"{title} S01 {words}"))])
+
+    def test_a_dropped_article_is_the_same_title(self) -> None:
+        self.held([
+            (media_item("The Sopranos", S, season="S01"), "Sopranos.S01.1080p.BluRay"),
+            (media_item("La Casa de Papel", S, season="S01"), "Casa.de.Papel.S01.1080p.WEB-DL"),
+            (media_item("The Wire", S, 2002, "S05"), "Wire.S05.2008.1080p.BluRay"),
+            (media_item("The Wire", S, season="S02"), "Wire.Complete.Series.1080p"),
+            (media_item("The Room", M, 2003), "Room.2003.1080p.BluRay"),
+        ])
+        self.both_ways(self.held, [
+            (media_item("The Wire", S, season="S02"), media_item("Wire", S, season="S02")),
+            (media_item("The Room", M, 2003), media_item("Room", M, 2003)),
+        ])
+        self.both_ways(self.let_through, [
+            (media_item("The Wire", S, season="S02"), media_item("Wire", S, season="S03")),
+            (media_item("The Room", M, 2003), media_item("Room", M, 2015)),
+        ])
+        self.let_through([
+            (media_item("The Room", M, 2003), "Room.2015.1080p.BluRay"),
+            (media_item("The Sopranos", S, season="S01"), "Sopranos.S02.1080p.BluRay"),
+        ])
+
+    def test_two_spellings_of_a_part_are_one(self) -> None:
+        self.both_ways(self.held, [
+            (media_item("Kill Bill Vol. 1", M), media_item("Kill Bill Volume 1", M)),
+            (media_item("Dune: Part One", M), media_item("Dune Parte 1", M)),
+            (media_item("Ox Book 2", E), media_item("Ox Libro Dos", E)),
+        ])
+        self.held([
+            (media_item("Kill Bill Vol 2", M), "Kill.Bill.Volume.II.2004.1080p.BluRay"),
+            (media_item("Dune: Part One", M, 2021), "Dune.Parte.1.2021.1080p"),
+        ])
+        self.both_ways(self.let_through, [
+            (media_item("Kill Bill Vol. 1", M), media_item("Kill Bill Volume 2", M)),
+            (media_item("Dune: Part One", M), media_item("Dune Parte 2", M)),
+            (media_item("Ox Book 2", E), media_item("Ox Libro 3", E)),
+        ])
+
+    def test_an_umlaut_and_its_two_letters_are_the_same(self) -> None:
+        self.both_ways(self.held, [(media_item("Ueber Ox", M, 2019), media_item("Über Ox", M, 2019))])
+        self.held([(media_item("Ueber Ox", M, 2019), "Über.Ox.2019.1080p.WEB-DL-KITE")])
 
     def test_a_seerr_request_names_its_seasons_itself(self) -> None:
         request = media_item(
@@ -321,6 +387,10 @@ class SameWorkTests(unittest.TestCase):
             (media_item("North Pier", S, 2024), media_item("North Pier", S, 2018)),
         ])
 
+    def test_a_title_that_is_a_year_does_not_hide_the_years_of_two_films(self) -> None:
+        self.both_ways(self.let_through, [(media_item("1984", M, 1984), media_item("1984", M, 1956))])
+        self.held([(media_item("1984", M, 1956), "1984.1080p.BluRay"), (media_item("1984", M, 1956), "1984.1956.1080p")])
+
     def test_another_number_is_another_work(self) -> None:
         self.let_through([
             (media_item("Harbor Light", M), "Harbor.Light.2.1080p.WEB-DL-KITE"),
@@ -345,6 +415,21 @@ class SameWorkTests(unittest.TestCase):
             (asked, f"{LONG}.epub"), (asked, f"{LONG} - E. Vance.epub"), (asked, f"Vance, Elena - {LONG}.epub"),
             (asked, f"{LONG} - Kenji Sato, Elena Vance.epub"), (asked, f"{LONG} - Voz Humana.mp3"),
             (asked, f"{LONG} - Marco Vance.epub"), (asked, f"{LONG} - Planeta.epub"),
+        ])
+
+    def test_a_book_is_the_same_with_its_author_first(self) -> None:
+        self.both_ways(self.held, [
+            (media_item("Frank Herbert - Dune", E), media_item("Dune", E)),
+            (media_item("Frank Herbert - Dune", E), media_item("Dune - Frank Herbert", E)),
+            (media_item("Voltaire - Candide", A), media_item("Candide", A)),
+            (media_item("J.R.R. Tolkien - The Hobbit", E), media_item("John Ronald Reuel Tolkien - The Hobbit", E)),
+            (media_item("H. G. Wells - The Time Machine", E), media_item("Herbert George Wells - The Time Machine", E)),
+            (media_item("H. G. Wells - The Time Machine", E), media_item("The Time Machine - Herbert George Wells", E)),
+        ])
+        self.held([(media_item("Frank Herbert - Dune", E), "Dune.epub")])
+        self.both_ways(self.let_through, [
+            (media_item("Emma - Jane Austen", E), media_item("Jane Austen - Persuasion", E)),
+            (media_item("Frank Herbert - Dune", E), media_item("Dune - Otto Sample", E)),
         ])
 
     def test_a_periodical_goes_by_its_issue_alone(self) -> None:
@@ -415,6 +500,14 @@ class OneRuleTests(unittest.TestCase):
         out = self.signals(asked, [row], ["Harbor.Light.2019.1080p.WEB-DL-KITE"], tmdb)
         self.assertEqual((out["already_requested"], out["in_download_client"]), (True, True))
         self.assertEqual(asyncio.run(pipeline._check_in_flight_twin(_Rows(row), asked, tmdb=tmdb)), "Another Name")
+
+    def test_a_title_is_put_in_its_compared_form_once_for_all_items(self) -> None:
+        names = [f"Ox.{n}.S07.1080p.WEB-DL-KITE" for n in range(50)]
+        with mock.patch.object(pipeline, "drop_bracketed", mock.Mock(wraps=pipeline.drop_bracketed)) as read:
+            for asked in ("Harbor Light", "Copper Moon", "Amber Lantern"):
+                for name in names:
+                    titles_match(asked, name, M)
+        self.assertLessEqual(read.call_count, 2 * (3 + len(names)))
 
     def test_a_client_name_is_read_once_for_all_items(self) -> None:
         name = "Ox.S07.1080p.WEB-DL-KITE"
@@ -523,6 +616,45 @@ class DuplicatesAgainstPostgresTests(unittest.TestCase):
                 return [await pipeline._matching_title(session, a, (ItemStatus.COMPLETED,)) for a in asked]
 
         self.assertEqual(asyncio.run(go()), ["Faro Viejo", "Copper Moon"])
+
+    def test_a_new_id_is_never_read_with_the_answer_about_the_old_one(self) -> None:
+        """While the item is decided again, and after a run that broke off."""
+        async def copy_of(asked) -> str | None:
+            async with self.session() as session:
+                return await pipeline._matching_title(session, asked, pipeline._IN_FLIGHT_STATUSES)
+
+        async def go(title, before, ok, match, asked):
+            item_id = await self.add(title, M, ItemStatus.AWAITING_DATA, year=2024, signals={"_identity": {"ok": ok}, "size_gb": 4})
+            async with self.session() as session:
+                session.add(ContentCheck(media_item_id=item_id, tmdb_id=before))
+                await session.commit()
+            self.search.return_value = match
+            seen = []
+
+            async def broken(*_args, **_kwargs):
+                seen.append(await copy_of(asked))
+                raise RuntimeError("the next step failed")
+
+            with mock.patch.object(pipeline, "_check_duplicate", broken):
+                await pipeline.recheck_waiting_items(only_ids=[item_id])
+            row = await self.row(item_id)
+            self.assertEqual((row.status, row.signals["size_gb"]), (ItemStatus.AWAITING_DATA, 4))
+            seen.append(await copy_of(asked))
+            async with self.session() as session:
+                await session.delete(await session.get(MediaItem, item_id))
+                await session.commit()
+            return seen
+
+        wrong, right = record(999, "Copper Moon", 2024), record(500, "Luz del Puerto", 2024)
+        for case, (before, ok, match, asked, expected) in {
+            "a copy beside a wrong id": (500, True, wrong, ("Luz del Puerto", 500), "Luz del Puerto"),
+            "another film with the wrong id": (500, True, wrong, ("Copper Moon", 999), None),
+            "a copy beside a right id": (999, False, right, ("Harbor Light", 500), "Luz del Puerto"),
+            "no match any more": (500, True, TMDBResult(), ("Luz del Puerto", 999), "Luz del Puerto"),
+        }.items():
+            with self.subTest(case):
+                item = media_item(asked[0], M, 2024, named_tmdb_id=asked[1])
+                self.assertEqual(asyncio.run(go("Luz del Puerto", before, ok, match, item)), [expected] * 2)
 
     def test_the_fresh_match_reaches_both_checks_of_a_new_item(self) -> None:
         """Only the id says that these are one film."""

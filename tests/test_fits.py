@@ -379,6 +379,53 @@ OTHER += [(wanted, name) for wanted, names in (
     (ISSUE, ["Lanternjaw 004.exe", "Lanternjaw 001-012 (2024) TPB.cbz"]),
 ) for name in names]
 
+# --- two spellings of a part, and of the whole series
+FITS += [
+    (item(M, "Kill Bill: Vol. 1", 2003), "Kill.Bill.Volume.1.2003.1080p"),
+    (item(M, "Kill Bill Volume 2", 2004), "Kill.Bill.Vol.II.2004.1080p"),
+    (item(M, "Dune: Part One", 2021), "Dune.Parte.1.2021.1080p"),
+    (item(E, "Harbour Cycle Book 2 - Jane Example"), "Harbour Cycle Libro 2 - Jane Example.epub"),
+    *((S02, f"Some.Show.{words}.S01-S05.1080p") for words in (
+        "Complete.Series", "Complete.Collection", "All.Seasons", "Box.Set", "Todas.las.Temporadas")),
+]
+# Each is one word, one number or one name away from what was asked for.
+LOOKALIKES = [(wanted, name) for wanted, names in (
+    # sequels
+    (item(M, "Toy Story", 1995), ["Toy.Story.2.1995.1080p"]),
+    (item(M, "Toy Story 3", 2010), ["Toy.Story.4.2010.1080p"]),
+    (item(M, "Paddington", 2014), ["Paddington.2.2014.1080p"]),
+    (item(M, "Top Gun", 1986), ["Top.Gun.Maverick.1986.1080p"]),
+    (item(M, "The Matrix", 1999), ["The.Matrix.Reloaded.1999.1080p", "Matrix.Resurrections.1999.1080p"]),
+    (item(M, "Gladiator", 2000), ["Gladiator.II.2000.1080p"]),
+    # other parts and volumes
+    (item(M, "Kill Bill Vol. 1", 2003), [
+        "Kill.Bill.Volume.2.2004.1080p", "Kill.Bill.Volume.II.2003.1080p", "Kill.Bill.Part.1.2003.1080p", "Kill.Bill.2003.1080p"]),
+    (item(M, "Dune: Part One", 2021), ["Dune.Parte.2.2021.1080p", "Dune.Parte.Dos.2021.1080p", "Dune.Vol.1.2021.1080p"]),
+    (item(M, "The Godfather Part II", 1974), ["The.Godfather.Parte.III.1974.1080p", "The.Godfather.1974.1080p"]),
+    (item(M, "Nymphomaniac: Vol. I", 2013), ["Nymphomaniac.Volumen.II.2013.1080p"]),
+    (item(M, "Mesrine Part 1", 2008), ["Mesrine.Parte.2008.1080p"]),
+    # remakes
+    (item(M, "The Fly", 1986), ["The.Fly.1958.1080p", "Fly.1958.1080p"]),
+    (item(M, "Suspiria", 1977), ["Suspiria.2018.1080p"]),
+    (item(M, "1984", 1984), ["1984.1956.1080p"]),
+    (item(S, "Battlestar Galactica", 2004, "S01"), ["Battlestar.Galactica.1978.S01.1080p"]),
+    (item(S, "The Office", 2005, "S02"), ["The.Office.UK.S02.1080p"]),
+    # other seasons, and films that go by the name of a series
+    (item(S, "The Sopranos", 1999, "S01"), ["Sopranos.S02.1080p", "Sopranos.1080p", "The.Sopranos.Complete.Collection.S02-S06.1080p"]),
+    (item(S, "The Wire", 2002, "S02"), ["The.Wire.Complete.Collection.1080p", "The.Wire.All.Seasons.1080p", "The.Wire.T02.1080p"]),
+    (item(S, "Batman", 1966), ["Batman.Complete.Collection.1080p", "Batman.Box.Set.1080p", "Batman.1080p.Complete.Collection"]),
+    (item(M, "Police Academy", 1984), ["Police.Academy.Complete.Collection.1984.1080p"]),
+    # books: another volume, another author, the author's other book
+    (item(E, "Mistborn Book 1 - Brandon Sanderson"), ["Mistborn Libro 2 - Brandon Sanderson.epub"]),
+    (item(E, "Dune - Frank Herbert"), ["Dune - Brian Herbert.epub", "Frank Herbert - Children of Dune.epub"]),
+    (item(E, "The Stranger - Albert Camus"), ["The Stranger - Harlan Coben.epub"]),
+    (item(E, "Emma - Jane Austen"), ["Emma - Alexander McCall Smith.epub"]),
+    (item(E, "It - Stephen King"), ["It - Alexa Chung.epub"]),
+) for name in names]
+OTHER += LOOKALIKES
+# Without a number after it, the word is one of the title's own.
+OTHER.append((item(M, "Green Book", 2018), "Green.Libro.2018.1080p"))
+
 
 class FitsTable(unittest.TestCase):
     def setUp(self) -> None:
