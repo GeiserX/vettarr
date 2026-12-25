@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import and_, func, not_, or_, select, text
 
 from vettarr import dryrun, events
-from vettarr.delivery import LABELS as TARGET_LABELS
+from vettarr.delivery import ABREQ, LABELS as TARGET_LABELS
 from vettarr.checker.policy import AUTO_APPROVE_OFF, SCOPE_LEAD
 from vettarr.config.runtime import get_config
 from vettarr.database import async_session
@@ -661,6 +661,10 @@ def _sentence(kind: str, payload: dict[str, Any]) -> str:
     if kind == events.COMPLETED:
         if not where or target == "none":
             return f"Done: {note}." if note else "Done."
+        if target == ABREQ:
+            return f"{where} handed it to its download client."
+        if note.startswith("assumed complete"):
+            return f"{note.capitalize()}."
         return f"{where} has it: {note}." if note else f"{where} has it."
     if kind == events.DELIVERY_FAILED:
         if payload.get("retrying"):

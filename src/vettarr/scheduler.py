@@ -79,43 +79,50 @@ def _live_downloads_query():
     return select(Download).where(Download.status == DownloadStatus.DOWNLOADING)
 
 
-async def _complete_item(session, item_id: int, from_statuses=COMPLETABLE_STATUSES) -> bool:
-    """Mark the item done, unless somebody moved it out of DOWNLOADING. True when it was marked.
+async def _complete_item(
+    session, item_id: int, from_statuses=COMPLETABLE_STATUSES, *,
+    reason: str | None = None, resume: bool = False, error: str | None = None,
+) -> bool:
+    """Complete the item or resume a failed delivery, unless somebody moved it on.
 
     A poll iteration takes as long as qBittorrent takes to answer, and a
     rejection can land inside it. Rejecting cancels the download row, but this
-    poller is already holding the list it read before that happened.
+    poller is already holding the list it read before that happened. With
+    ``error``, the item must still carry that error: a newer one stays.
     """
+    values = {"error_message": None} if ItemStatus.ERROR in from_statuses else {}
+    if reason:
+        item = await session.get(MediaItem, item_id)
+        values["reasons"] = delivery._with_reasons(item, [reason])
     moved = await session.execute(
         update(MediaItem)
         .where(
             MediaItem.id == item_id,
             MediaItem.status.in_(list(from_statuses)),
+            *([MediaItem.error_message == error] if error else []),
         )
-        .values(
-            status=ItemStatus.COMPLETED,
-            **({"error_message": None} if ItemStatus.ERROR in from_statuses else {}),
-        )
+        .values(status=ItemStatus.DOWNLOADING if resume else ItemStatus.COMPLETED, **values)
         .returning(MediaItem.id)
     )
     return moved.scalar_one_or_none() is not None
 
 
-async def _complete(dl: Download) -> bool:
+async def _complete(dl: Download, *, reason: str | None = None) -> bool:
     """Mark a live download and its item done. False when a rejection got there first.
 
     The row is completed only while it is still DOWNLOADING: one a rejection
     cancelled during this poll stays cancelled, and nothing is reported as
-    completed for an item that was rejected.
+    completed for an item that was rejected. The row ends even when the item
+    moved on: left live, it would be asked about for ever.
     """
     async with async_session() as session:
         live = await session.execute(
             update(Download)
             .where(Download.id == dl.id, Download.status == DownloadStatus.DOWNLOADING)
-            .values(status=DownloadStatus.COMPLETED, progress=1.0)
+            .values(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
             .returning(Download.id)
         )
-        done = live.scalar_one_or_none() is not None and await _complete_item(session, dl.media_item_id)
+        done = live.scalar_one_or_none() is not None and await _complete_item(session, dl.media_item_id, reason=reason)
         await session.commit()
     return done
 
@@ -184,44 +191,62 @@ async def check_delivery(dl: Download, posts=None) -> None:
     await _settle(dl, await delivery.poll(dl), posts)
 
 
-async def _recover_seerr(posts=None) -> None:
-    """A Seerr delivery that went to a person still completes once Seerr has the files.
+async def _recover_remote(posts, live: set[int], silent: dict[str, Exception]) -> None:
+    """Follow an existing delivery again when the target resumes or finishes it.
 
-    An AudioBookRequest delivery too: it went to a person only because
-    AudioBookRequest could not be asked for an hour, and it was downloaded
-    there before it was recorded.
-
-    Seerr marks a request failed when Radarr or Sonarr turned the title away,
-    which they do when they already hold it, and then its availability sync
-    finds the files anyway. Seen live: two items stayed errors for days after
-    Seerr had them. Only the files clear it: an item a person moved on is
-    left alone, and a Seerr that cannot be asked is asked again next time.
+    Only an error this delivery wrote itself is cleared, never a newer one
+    (``delivery.still_waits_on``).
+    Skip rows checked as live this time, including ones that just failed.
+    Silence leaves an error alone. Only a healthy answer starts a fresh
+    run of live checks, without another hand-over or notification.
     """
     async with async_session() as session:
         failed = (await session.execute(
-            select(Download).where(
+            select(Download, MediaItem.error_message, MediaItem.origin_key, MediaItem.media_type)
+            .join(MediaItem, MediaItem.id == Download.media_item_id).where(
                 Download.status == DownloadStatus.ERROR,
-                Download.delivery_target.in_([delivery.SEERR, delivery.ABREQ]),
+                MediaItem.status == ItemStatus.ERROR,
+                Download.delivery_target.in_(delivery.REMOTE),
             )
-        )).scalars().all()
-    for dl in failed:
+        )).all()
+    for dl, error, origin_key, media_type in failed:
+        if dl.id in live or dl.delivery_target in silent:
+            continue
+        if not delivery.still_waits_on(dl, error, origin_key, media_type):
+            continue
         try:
-            if not (await delivery.poll(dl)).done:
+            state = await delivery.poll(dl)
+            if state.problem or state.declined:
                 continue
         except delivery.DeliveryError as exc:
+            if exc.status in (None, 401, 403):
+                silent[dl.delivery_target] = exc
             log.debug("Could not ask %s again about item %d: %s", dl.delivery_target, dl.media_item_id, exc)
             continue
         except Exception:
             log.exception("Re-checking the %s delivery of item %d failed", dl.delivery_target, dl.media_item_id)
             continue
         async with async_session() as session:
-            if not await _complete_item(session, dl.media_item_id, frozenset({ItemStatus.ERROR})):
+            if not await _complete_item(
+                session, dl.media_item_id, {ItemStatus.ERROR}, resume=not state.done, error=error,
+            ):
                 continue
-            await session.execute(
-                update(Download).where(Download.id == dl.id, Download.status == DownloadStatus.ERROR)
-                .values(status=DownloadStatus.COMPLETED, progress=1.0)
+            values = {"status": DownloadStatus.DOWNLOADING}
+            if state.done:
+                values.update(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
+            moved = await session.execute(
+                update(Download).where(
+                    Download.id == dl.id, Download.status == DownloadStatus.ERROR,
+                    # The answer is about this entry, not one a retry put on the row since.
+                    Download.remote_id.is_not_distinct_from(dl.remote_id),
+                )
+                .values(**values).returning(Download.id)
             )
+            if moved.scalar_one_or_none() is None:
+                continue  # Closing the session rolls back the item update too.
             await session.commit()
+        if not state.done:
+            continue
         await delivery.completed(dl)
         await delivery.arrived(dl, posts)
         log.info("%s has the files of item %d after all; its error is cleared", dl.delivery_target, dl.media_item_id)
@@ -260,15 +285,16 @@ async def _check_downloads(posts=None) -> None:
                     await session.commit()
             else:
                 if dl.started_at and datetime.now(timezone.utc) - dl.started_at > _GRACE_PERIOD:
-                    if await _complete(dl):
-                        await delivery.completed(dl)
+                    reason = "assumed complete after two hours because there was no torrent hash to confirm completion"
+                    if await _complete(dl, reason=reason):
+                        await delivery.completed(dl, note=reason)
                         log.info("Marked hashless download as complete for item %d (past grace period)", dl.media_item_id)
         except Exception:
             log.exception("Error checking download %d", dl.id)
     try:
-        await _recover_seerr(posts)
+        await _recover_remote(posts, live, silent)
     except Exception:
-        log.exception("Re-checking failed Seerr deliveries failed")
+        log.exception("Re-checking failed remote deliveries failed")
 
 
 async def _recheck_waiting() -> None:

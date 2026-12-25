@@ -556,6 +556,8 @@ async def record_download(
     `op` is the stamp the caller claimed the item with, so the item only moves
     on if nobody else took it in the meantime.
     """
+    from vettarr.models import OP_MANUAL_DOWNLOAD
+
     dl_result = await session.execute(
         select(Download).where(Download.media_item_id == item_id)
     )
@@ -572,7 +574,9 @@ async def record_download(
     dl.started_at = datetime.now(timezone.utc) if add_result else None
     # A failed add says why on the item. The claim marker it was taken with
     # is not a sentence, and was what the item showed as its error.
-    failed = {} if add_result else {"error_message": refusal_of(add_result)}
+    values: dict[str, Any] = {} if add_result else {"error_message": refusal_of(add_result)}
+    if op == OP_MANUAL_DOWNLOAD:
+        values["reviewed_at"] = datetime.now(timezone.utc)
     await session.execute(
         update(MediaItem).where(
             MediaItem.id == item_id,
@@ -581,8 +585,7 @@ async def record_download(
         )
         .values(
             status=ItemStatus.DOWNLOADING if add_result else ItemStatus.ERROR,
-            reviewed_at=datetime.now(timezone.utc),
-            **failed,
+            **values,
         )
     )
     await session.commit()
