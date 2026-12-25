@@ -63,8 +63,7 @@ class TelegramIngester:
 
     async def start(self) -> None:
         await self.client.start(phone=settings.telegram_phone)
-        me = await self.client.get_me()
-        log.info("Telethon connected as %s (id=%d)", me.first_name, me.id)
+        log.info("Telethon connected")
         await self.resolve_chats()
 
     async def resolve_chats(self) -> None:
