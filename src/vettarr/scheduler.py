@@ -235,7 +235,11 @@ async def _recover_remote(posts, live: set[int], silent: dict[str, Exception]) -
             if state.done:
                 values.update(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
             moved = await session.execute(
-                update(Download).where(Download.id == dl.id, Download.status == DownloadStatus.ERROR)
+                update(Download).where(
+                    Download.id == dl.id, Download.status == DownloadStatus.ERROR,
+                    # The answer is about this entry, not one a retry put on the row since.
+                    Download.remote_id.is_not_distinct_from(dl.remote_id),
+                )
                 .values(**values).returning(Download.id)
             )
             if moved.scalar_one_or_none() is None:

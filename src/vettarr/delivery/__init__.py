@@ -576,7 +576,9 @@ async def _record_handed(
             values["status"] = ItemStatus.COMPLETED
             if dl is not None:
                 # What an earlier delivery left there. The page would go on saying that it failed.
-                same = dl.delivery_target == target
+                same = dl.delivery_target == target and (
+                    handed.remote_id is None or str(handed.remote_id) == dl.remote_id
+                )
                 dl.status = DownloadStatus.COMPLETED if same else DownloadStatus.CANCELLED
                 dl.progress, dl.completed_at = (1.0, now) if same else (0.0, None)
         else:
@@ -1221,6 +1223,9 @@ async def _radarr_state(client: RadarrClient, download: Any, item: Any, tmdb_id:
     movie = await client.get(download.remote_id)
     if movie is None:
         return RemoteState(problem="Radarr no longer has this movie")
+    if tmdb_id and movie.get("tmdbId") and movie["tmdbId"] != tmdb_id:
+        # A rebuilt Radarr counts its ids from one again.
+        return RemoteState(problem="Radarr has another movie under the id this one had")
     if movie.get("hasFile"):
         return RemoteState(done=True)
     if not movie.get("monitored"):
@@ -1228,10 +1233,27 @@ async def _radarr_state(client: RadarrClient, download: Any, item: Any, tmdb_id:
     return RemoteState()
 
 
+async def _another_series(series: dict[str, Any], tmdb_id: int) -> bool:
+    """Whether Sonarr's entry is not the item's series. A rebuilt Sonarr counts its ids from one again.
+
+    Sonarr 3 gives no TMDB id, and Sonarr's own can differ from TMDB's, so
+    only the TVDB id the series was added by settles a difference.
+    """
+    if series.get("tmdbId") == tmdb_id or not series.get("tvdbId"):
+        return False
+    tvdb_id = await _tvdb_id(tmdb_id, required=False)
+    if tvdb_id is None:
+        # A status, because Sonarr did answer: its other series are still asked about.
+        raise DeliveryError("TMDB gave no TVDB id, so nothing can say whether Sonarr's series is this one", 502)
+    return series["tvdbId"] != tvdb_id
+
+
 async def _sonarr_state(client: SonarrClient, download: Any, item: Any, tmdb_id: int | None) -> RemoteState:
     series = await client.get(download.remote_id)
     if series is None:
         return RemoteState(problem="Sonarr no longer has this series")
+    if tmdb_id and await _another_series(series, tmdb_id):
+        return RemoteState(problem="Sonarr has another series under the id this one had")
     wanted = seasons_of(getattr(item, "season", None))
     if seasons_complete(series, wanted):
         return RemoteState(done=True)

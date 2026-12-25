@@ -1472,6 +1472,52 @@ class RadarrCompletionTests(CompletionCase):
         self.assertEqual(drain(), [])
         self.posts.after.assert_not_awaited()
 
+    def test_a_row_a_retry_pointed_elsewhere_is_not_completed_by_the_old_entry(self) -> None:
+        item, _ref, dl = self.unmonitored()
+        for done in (False, True):
+            now = Download(
+                id=dl.id, media_item_id=item.id, delivery_target=dl.delivery_target, remote_id="12",
+                status=DownloadStatus.ERROR,
+            )
+
+            async def moved(_dl):
+                self.store.put(now)
+                return delivery.RemoteState(done=done)
+
+            self.store.put(dl)
+            with mock.patch.object(delivery, "poll", moved):
+                self.poll()
+            self.assertEqual((now.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+        self.assertEqual(drain(), [])
+
+    def test_another_movie_under_the_same_id_completes_nothing(self) -> None:
+        """A rebuilt Radarr counts its ids from one again."""
+        for failed_before in (False, True):
+            with self.subTest(failed_before=failed_before):
+                if failed_before:
+                    item, _ref, dl = self.unmonitored()
+                else:
+                    item, ref = self.claimed()
+                    dl = self.delivered(ref)
+                self.radarr.movies[11].update(tmdbId=604, monitored=True, hasFile=True)
+                self.poll()
+                self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+                if not failed_before:
+                    self.assertIn("another movie under the id", item.error_message)
+                self.posts.after.assert_not_awaited()
+                self.doCleanups()
+                self.setUp()
+
+    def test_a_retry_that_finds_another_entry_cancels_the_failed_row(self) -> None:
+        item, ref, dl = self.unmonitored()
+        self.radarr.movies.clear()
+        held = self.radarr.hold(has_file=True)
+        self.assertNotEqual(str(held["id"]), dl.remote_id)
+        item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+        self.work(ref)
+        self.assertEqual((item.status, dl.status), (ItemStatus.COMPLETED, DownloadStatus.CANCELLED))
+        self.assertIsNone(dl.completed_at)
+
     def test_a_delivery_that_just_failed_waits_for_the_next_check(self) -> None:
         item, ref = self.claimed()
         self.delivered(ref)
@@ -1819,6 +1865,40 @@ class SonarrCompletionTests(CompletionCase):
         self.poll()
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assertIn("unmonitored in Sonarr", item.error_message)
+
+    def test_another_series_under_the_same_id_completes_nothing(self) -> None:
+        item, ref = self.series("S02")
+        dl = self.delivered(ref)
+        self.sonarr.series[21].update(tvdbId=TVDB_ID + 1, tmdbId=SERIES_TMDB_ID + 1)
+        self.sonarr.set_files(21, 2, fakes.EPISODES)
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
+        self.assertIn("another series under the id", item.error_message)
+        self.posts.after.assert_not_awaited()
+
+    def test_the_tvdb_id_settles_a_series_without_the_same_tmdb_id(self) -> None:
+        for theirs in (None, 0, SERIES_TMDB_ID + 1):
+            with self.subTest(theirs=theirs):
+                item, ref = self.series("S02")
+                self.delivered(ref)
+                self.sonarr.series[21]["tmdbId"] = theirs
+                self.sonarr.set_files(21, 2, fakes.EPISODES)
+                self.poll()
+                self.assertEqual(item.status, ItemStatus.COMPLETED)
+                self.doCleanups()
+                self.setUp()
+
+    def test_a_series_nothing_can_identify_waits(self) -> None:
+        item, ref = self.series("S02")
+        self.delivered(ref)
+        self.sonarr.series[21]["tmdbId"] = SERIES_TMDB_ID + 1
+        self.sonarr.set_files(21, 2, fakes.EPISODES)
+        self.tvdb.return_value = None
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+        self.tvdb.return_value = TVDB_ID
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.COMPLETED)
 
     def test_a_series_removed_from_sonarr_needs_a_person(self) -> None:
         item, ref = self.series("S02")
