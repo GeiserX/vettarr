@@ -827,20 +827,15 @@ def _throwaway_postgres() -> str | None:
 
     Same opt-in as the migration tests: set MIGRATION_TEST_DSN. Nothing here
     ever runs against a real deployment -- it builds its own schema and drops
-    it again.
+    it again. A DSN that does not answer raises, so it cannot turn into a skip.
     """
     dsn = os.environ.get("MIGRATION_TEST_DSN")
     if not dsn:
         return None
-    try:
-        import psycopg
-    except ImportError:
-        return None
-    try:
-        with psycopg.connect(dsn, connect_timeout=3):
-            return dsn
-    except Exception:
-        return None
+    import psycopg
+
+    with psycopg.connect(dsn, connect_timeout=3):
+        return dsn
 
 
 @unittest.skipUnless(

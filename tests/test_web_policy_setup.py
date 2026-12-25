@@ -25,7 +25,7 @@ from test_web_foundation import HASH, WebCase
 
 from vettarr import events, ingest
 from vettarr.checker.policy import APPROVE, REVIEW, Impact
-from vettarr.config import loader
+from vettarr.config import loader, runtime
 from vettarr.config.schema import Config
 from vettarr.searcher import search_service
 from vettarr.web import configfile, connections, shell, ui
@@ -250,6 +250,10 @@ class ConfigCase(WebCase):
         self.addCleanup(patched.stop)
         if not self.READONLY:
             os.environ.pop("CONFIG_READONLY", None)
+        # What a request reads through get_config() is this test's file, and no later test's.
+        cached = mock.patch.object(runtime, "_config", None)
+        cached.start()
+        self.addCleanup(cached.stop)
         self.running = Config()
         if self.CONFIG is not None:
             self.path.write_text(
