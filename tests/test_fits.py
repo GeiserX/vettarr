@@ -499,8 +499,8 @@ class FitsTable(unittest.TestCase):
             title, year, season = ingest.split_release_name(name)
             if _wanted.media_type not in (M, S) or year is None or "AKA" in name or "(The" in name:
                 continue
-            if name.startswith(("www.", "1917", "2012", "Wonder", "Blade", "1883")):
-                continue  # Two years, or a site: `split_release_name` reads another title there.
+            if name.startswith("www."):
+                continue  # A site: `split_release_name` reads another title there.
             read = item(S if season else _wanted.media_type, title, year, season, episode=episode_asked(season, name))
             with self.subTest(name=name, read=(title, year, season)):
                 self.assertEqual(fits(name, read), (True, ""))

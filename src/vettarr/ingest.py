@@ -56,7 +56,8 @@ from vettarr.checker.policy import unread_reason
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
-from vettarr.parser.regex_parser import drop_bracketed, has_release_structure, should_skip_message
+from vettarr.parser.regex_parser import has_release_structure, should_skip_message
+from vettarr.release_name import FILE_EXT, drop_bracketed, read_release_name
 
 if TYPE_CHECKING:
     from vettarr.config.schema import Config, Source
@@ -93,7 +94,7 @@ _TVDB_SLUG = re.compile(r"thetvdb\.com/series/([a-z0-9][a-z0-9-]*)", re.IGNORECA
 
 _YEAR = re.compile(r"\(?((?:19|20)\d{2})\)?")
 _SEASON = re.compile(r"S(\d{1,2})(?:E\d{1,3})*", re.IGNORECASE)
-# Tokens that end the title part of a release name.
+# Tokens that end the title of a name `read_release_name` does not take for a video's.
 _RELEASE_MARKER = re.compile(
     r"\d{3,4}[pi]|4K|UHD|WEB-?DL|WEB-?Rip|WEB|BluRay|BDRip|BRRip|HDTV|DVDRip|HDRip|REMUX"
     r"|AMZN|NF|DSNP|HMAX|ATVP|[xh]\.?26[45]|HEVC|AVC|AV1|HDR\d*|DV|MULTI|DUAL|PROPER|REPACK"
@@ -104,7 +105,6 @@ _VIDEO_MARKER = re.compile(
     r"\d{3,4}[pi]|4K|UHD|WEB-?DL|WEB-?Rip|BluRay|BDRip|BRRip|HDTV|DVDRip|HDRip|REMUX|[xh]\.?26[45]|HEVC",
     re.IGNORECASE,
 )
-_FILE_EXT = re.compile(r"\.(torrent|mkv|mp4|avi|epub|pdf|mobi|azw3|cbz|cbr|m4b|mp3|flac)$", re.IGNORECASE)
 _EXT_TYPES = {
     ".epub": MediaType.EBOOK, ".mobi": MediaType.EBOOK, ".azw3": MediaType.EBOOK,
     ".pdf": MediaType.EBOOK, ".m4b": MediaType.AUDIOBOOK,
@@ -345,13 +345,17 @@ def magnet_name(magnet: str) -> str | None:
     return (names[0].strip() or None) if names else None
 
 
-def split_release_name(name: str) -> tuple[str | None, int | None, str | None]:
+def split_release_name(name: str, *, video: bool | None = None) -> tuple[str | None, int | None, str | None]:
     """(title, year, season) of a release name or a typed title.
 
     ``Some.Film.2024.1080p.WEB-DL-GRP`` and ``Some Film 2024`` both read as
     ("Some Film", 2024, None); ``Show.S02E01.720p`` as ("Show", None, "S02").
+    A video release's name is read as the parser reads it; ``video`` is what
+    the files say (``_is_video``). The rest is for books and typed titles.
     """
-    text = _FILE_EXT.sub("", name.strip())
+    if (release := read_release_name(name, video=video)) is not None:
+        return release.title, release.year, release.season
+    text = FILE_EXT.sub("", name.strip())
     text = drop_bracketed(text, "[]", " ")
     tokens = re.sub(r"[._]+", " ", text).split()
     year = season = None
@@ -375,6 +379,15 @@ def split_release_name(name: str) -> tuple[str | None, int | None, str | None]:
                 break
     title = " ".join(tokens[:cut]).strip(" -–") or None
     return title, year, season
+
+
+def _is_video(files: list[str]) -> bool | None:
+    """Whether the files are a video's; None when they do not settle it."""
+    kinds = (_EXT_TYPES.get(Path(file).suffix.lower()) for file in files)
+    first = next((kind for kind in kinds if kind is not None), None)
+    if first == MediaType.MOVIE:
+        return True
+    return None if first is None or MediaType.MOVIE in kinds else False
 
 
 def _type_from_name(name: str, season: str | None, files: list[str]) -> MediaType:
@@ -491,9 +504,28 @@ async def resolve_title(text: str) -> Resolved | None:
     return None
 
 
+async def _film_with_a_season(name: str, title: str | None, video: bool | None) -> Resolved | None:
+    """The film whose own title ends in "Season 2", when a year follows that and TMDB knows it by that name."""
+    release = read_release_name(name, video=video)
+    film = read_release_name(name, video=video, seasons=False)
+    if not (release and release.season_in_words and film and film.year and film.title != title):
+        return None
+    try:
+        found = await resolve_title(f"{film.title} {film.year}")
+    except LookupFailed:
+        return None
+    if found is None or found.media_type != MediaType.MOVIE:
+        return None
+    return Resolved(title=film.title, year=film.year, media_type=MediaType.MOVIE)
+
+
 async def resolve_name(name: str, files: list[str] | None = None) -> Resolved:
     """Title, year and type from a torrent's name; TMDB names the type when the name does not."""
-    title, year, season = split_release_name(name)
+    video = await asyncio.to_thread(_is_video, files or [])
+    title, year, season = split_release_name(name, video=video)
+    film = await _film_with_a_season(name, title, video) if season else None
+    if film is not None:
+        return film
     media_type = _type_from_name(name, season, files or [])
     if media_type == MediaType.UNKNOWN and title:
         try:

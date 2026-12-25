@@ -367,9 +367,17 @@ Three ways a literal word fails to match:
 
 `kind: scene` reads `type_headers`, `type_hints`, `ignore_line_prefixes`, `ignore_hosts` and `media_words`; the card-only settings (`fields`, `header_markers`, `category_words`) are ignored there.
 
-How a post is read: it is tried against each format of its source in order, and the first format that reads a title and a media type wins. A source's formats are the profiles its `formats` lists, in that order; a source that lists none uses every profile in file order. When none does, the item lands in `parse_failed` with what the first format read. So does a post whose only candidate for a title is a size or a freeleech line. Within one format the type is decided in this order: a `type_headers` word (the non-video types only when the post carries no quality plus source); the category on a type line; a series signal (`SxxEyy`, `[PACK]`, a series hint); the other hints, film first; the category on a header line; a quality plus a source (a film, or a series with `Sxx`); a short `Author - Title` line (an ebook). Quality, source, size, release group, `SxxEyy`, `(YYYY)` and `[PACK]` are read by the app for every format.
+How a post is read: it is tried against each format of its source in order, and the first format that reads a title and a media type wins. A source's formats are the profiles its `formats` lists, in that order; a source that lists none uses every profile in file order. When none does, the item lands in `parse_failed` with what the first format read. So does a post whose only candidate for a title is a size or a freeleech line. Within one format the type is decided in this order: a `type_headers` word (the non-video types only when the post carries no quality plus source); the category on a type line; a series signal (`SxxEyy`, `[PACK]`, a series hint, or `S2` or `2x05` in a release name); the other hints, film first; the category on a header line; `Season 2` or `Temporada 2` in a release name (a series); a quality plus a source (a film); a short `Author - Title` line (an ebook). Quality, source, size, release group, `SxxEyy`, `(YYYY)` and `[PACK]` are read by the app for every format.
 
-A release name with no space in it, its words joined by dots (`Some.Film.2024.1080p.WEB-DL.x264-GROUP`), is read in every format when it is the whole of the post's first line: the name ends at the quality or the season (at the source when it has neither), the last year before that is the year, and what stands before the year is the title, `Some Film`. With no year after it, a year-like word of the title is taken as the year (`Blade.Runner.2049.1080p...` reads as *Blade Runner*, 2049). A dotted name on a card's title line, or followed by anything else on its line (`Some.Film.2024.1080p.WEB-DL.x264-GROUP (4.2 GB)`), is not split. A name with spaces is read as before.
+A video's release name is read the same way in every format, in a torrent's name and in a magnet's, with dots, underscores or spaces between its words. A quality, a source or a codec makes it one; for a torrent with no such tag, so do its video files. These are the rules:
+
+- The title ends at the last year before the first quality, source, codec or season. With no year there, it ends at that tag. `Wonder.Woman.1984.2020.1080p.WEB-DL` is *Wonder Woman 1984*, 2020. A year in round brackets wins over a bare one.
+- The first word is always the title's: *1917*, *2012*. So is a year more than two years ahead: `Blade.Runner.2049.1080p` is *Blade Runner 2049* with no year. With no other year after it, any other year-like word is taken as the year.
+- `WEB`, `PACK`, `PROPER`, `DUAL`, `COMPLETE` and other tags that are also words end the title only after its year: `The.Pack.2015.1080p` is *The Pack*. With no year, such a tag stays in the title (`Some.Film.PROPER.1080p` is *Some Film PROPER*).
+- `S02`, `S2`, `2x05`, `Season 2` and `Temporada 2` name a season, so the release is a series. `1920x1080` does not.
+- `Season 2` may also end a film's title. When a year follows it (`Open.Season.2.2008.1080p`), a torrent or a magnet is that film only if TMDB knows a film by exactly that name and year. A post is that film only if one of its format's words says it is a film. Otherwise it is read as a series, which TMDB does not know by that name.
+
+A name with a book's tag (`EPUB`, `PDF`, `CBZ` and the like), a title typed on its own and a card's title line are not read by these rules.
 
 Media types everywhere in this file: `movie`, `series`, `audiobook`, `ebook`, `magazine`, `comic`, `music`.
 
@@ -743,7 +751,7 @@ Rows decided before this have none of these. Their `auto_reasons` read as reason
 | `subject`, `language`, `publisher`, `pages` | the catalogue record (Open Library, then Google Books). Fewer than 3 subjects can flag a book but never clear one. See [which record is the book](#release_words) | no confident match, or the lookup failed (the reason names the catalogue) |
 | `format` | the post, e.g. `(EPUB, PDF)` | |
 | `issue_newer_than_owned` | the issue number, or month and year, against the issues of the same magazine already approved, downloading or done; true when none is owned | the title names no issue |
-| `season_complete`, `status`, `episode_count` | the post (`S01E03` is one episode; `S01`, `[PACK]` or a [`release_words.full_season`](#release_words) phrase a season) and the TMDB series record | |
+| `season_complete`, `status`, `episode_count` | the post (`S01E03` or `1x03` is one episode; `S01`, `[PACK]` or a [`release_words.full_season`](#release_words) phrase a season) and the TMDB series record | |
 
 ### `release_words`
 

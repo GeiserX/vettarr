@@ -38,6 +38,11 @@ class GrowthTests(unittest.TestCase):
 
     CASES = {
         "split_release_name, [": (ingest.split_release_name, lambda n: "[" * 10 * n),
+        "split_release_name, a video's [": (ingest.split_release_name, lambda n: "a 1080p " + "[" * 10 * n),
+        "split_release_name, years": (ingest.split_release_name, lambda n: "a " + "2019 " * n + "1080p"),
+        "split_release_name, Season then spaces": (
+            ingest.split_release_name, lambda n: "a " + "Season" + " " * 10 * n + "x 1080p"),
+        "parse_message, short lines": (_parse, lambda n: "a\n" * n + "1080p"),
         "normalize_title, (": (pipeline.normalize_title, lambda n: "(" * 10 * n),
         "normalize_title, [": (pipeline.normalize_title, lambda n: "[" * 10 * n),
         "normalize_title, spaces": (pipeline.normalize_title, lambda n: "a" + " " * n + "b"),
@@ -141,7 +146,7 @@ class SameResultTests(unittest.TestCase):
     def test_what_is_trimmed_off_a_title(self) -> None:
         pieces = ["a", " ", "(", "[", "-", "–", "\n", "("]
         for old, new in (
-            (r"[\s(]+$", regex_parser._OPEN_PAREN_END), (r"[\s(\[]+$", regex_parser._OPEN_END),
+            (r"[\s(]+$", regex_parser._OPEN_PAREN_END),
             (r"\s*[-–]+\s*$", regex_parser._DASH_END),
             (r"\s*(?<![-–])[-–]+\s*$", regex_parser._DASH_END),
         ):

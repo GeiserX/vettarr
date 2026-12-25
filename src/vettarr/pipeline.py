@@ -861,7 +861,8 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
             # title): that wins, and the parser fills in the rest.
             parsed.title, parsed.media_type = item.title, item.media_type
             parsed.year = item.year or parsed.year
-            parsed.season = item.season or parsed.season
+            # A film has none: TMDB told intake that "Open Season 2" is a film's title.
+            parsed.season = None if item.media_type == MediaType.MOVIE else item.season or parsed.season
         read = {
             "media_type": parsed.media_type,
             "title": parsed.title,

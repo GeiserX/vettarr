@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from vettarr.models import MediaType
 from vettarr.parser.formats import BARE, HINT_ORDER, VIDEO_TYPES, Format, formats_for
 from vettarr.parser.types import ParsedItem
+from vettarr.release_name import ReleaseName, drop_bracketed, read_release_name
 
 log = logging.getLogger(__name__)
 
@@ -34,20 +35,9 @@ _PACK_RE = re.compile(r"\[PACK\]", re.IGNORECASE)
 _FREELEECH_RE = re.compile(r"(?<!\d)(\d+)%\s*Free", re.IGNORECASE)
 
 _OPEN_PAREN_END = re.compile(r"(?<![\s(])[\s(]+$")
-_OPEN_END = re.compile(r"(?<![\s(\[])[\s(\[]+$")
 _DASH_END = re.compile(r"(?<!\s)\s*(?<![-–])[-–]+\s*$")
 
 _INSTAGRAM_RE = re.compile(r"(?:instagram\.com|instagr\.am)", re.IGNORECASE)
-
-
-def drop_bracketed(text: str, pair: str, instead: str) -> str:
-    """``text`` with every ``[...]`` or ``(...)`` replaced; ``pair`` is the two brackets.
-
-    What follows the last closing bracket holds no pair. It is left out of
-    the search, which would run to the end of the text from every open one.
-    """
-    end = text.rfind(pair[1]) + 1
-    return re.sub(rf"\{pair[0]}[^\{pair[1]}]*\{pair[1]}", instead, text[:end]) + text[end:]
 
 
 # --- Formats ---
@@ -303,6 +293,7 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     if (
         _PACK_RE.search(text)
         or _SEASON_RE.search(text)
+        or _names_season(text, in_words=False)
         or (series_hint is not None and series_hint.search(text))
     ):
         return MediaType.SERIES
@@ -316,15 +307,22 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
         if m:
             return fmt.category_type(m.group("cat"))
 
+    # Below the hints: "Open Season 2" is a film where the group says it is.
+    if _names_season(text, in_words=True):
+        return MediaType.SERIES
     if video:
-        if _SEASON_RE.search(text):
-            return MediaType.SERIES
         return MediaType.MOVIE
 
     if _is_plain_book(text):
         return MediaType.EBOOK
 
     return MediaType.UNKNOWN
+
+
+def _names_season(text: str, *, in_words: bool) -> bool:
+    """Whether a release name in the text has a season: "S2" and "2x05", or ``in_words`` "Season 2"."""
+    names = (read_release_name(line) for line in _without_links(text).split("\n"))
+    return any(name and name.season and name.season_in_words == in_words for name in names)
 
 
 def _is_plain_book(text: str) -> bool:
@@ -440,38 +438,15 @@ def _read_type_line(fmt: Format, text: str, item: ParsedItem) -> None:
         item.size_text = type_m.group("size")
 
 
-# A scene release name: no space in it, its words joined by dots.
-_DOTTED_NAME = re.compile(r"^[^\s.]+(?:\.+[^\s.]+){2,}$")
-_BARE_YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
-
-
-def _dotted_title(line: str, item: ParsedItem) -> str | None:
-    """The title of a dotted release name, with its year and season read off.
-
-    ``Some.Film.2024.1080p.WEB-DL.x264-GROUP``: the name ends where the tags
-    start (the quality or the season; without either, the source), the last
-    year before that is the year, and what stands before the year is the
-    title. None when the line is not such a name; it is then read as words
-    with spaces between them.
-    """
-    if not _DOTTED_NAME.match(line):
+def _release_name(line: str, media_type: MediaType) -> ReleaseName | None:
+    """The line as a video release's name. A season is part of the title of what the post calls a film."""
+    if "magnet:?" in line:
+        return None  # Its name is inside an address, and intake has read it.
+    # Words joined by dots, with a tag, are a release name whatever else they say.
+    dotted = not re.search(r"\s", line) and any(p.search(line) for p in (_QUALITY_RE, _SOURCE_RE, _SEASON_RE))
+    if not dotted and media_type not in (*VIDEO_TYPES, MediaType.UNKNOWN):
         return None
-    name = re.sub(r"\.+", " ", line)
-    season_m = _SEASON_RE.search(name)
-    ends = [m.start() for m in (_QUALITY_RE.search(name), season_m) if m]
-    if not ends:
-        # A source word that opens the name is a word of the title.
-        ends = [m.start() for m in _SOURCE_RE.finditer(name) if m.start() > 0][:1]
-    if not ends:
-        return None
-    if season_m and not item.season:
-        item.season = f"S{season_m.group(1)}"
-    name = name[: min(ends)]
-    years = [m for m in _BARE_YEAR.finditer(name) if m.start() > 0]
-    if years:
-        item.year = int(years[-1].group(1))
-        name = name[: years[-1].start()]
-    return _OPEN_END.sub("", name)
+    return read_release_name(line, video=dotted or None, seasons=media_type != MediaType.MOVIE)
 
 
 def _extract_release_from_line(line: str, item: ParsedItem) -> None:
@@ -488,13 +463,15 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     if m:
         item.release_group = m.group(1)
 
-    title = drop_bracketed(line, "[]", "").strip()
+    release = _release_name(line, item.media_type)
+    if release is not None and release.title:
+        item.title, item.year = release.title, release.year
+        item.season = item.season or release.season
+        return
 
-    dotted = _dotted_title(title, item)
+    title = drop_bracketed(line, "[]", "").strip()
     year_m = _YEAR_PAREN_RE.search(title)
-    if dotted is not None:
-        title = dotted
-    elif year_m:
+    if year_m:
         item.year = int(year_m.group(1))
         title = title[: year_m.start()].strip()
     else:

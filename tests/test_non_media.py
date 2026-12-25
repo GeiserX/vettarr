@@ -309,7 +309,7 @@ class StillMediaTests(unittest.TestCase):
         self.assertIsNone(regex_parser.classify_non_media(text, HEADER_CARD))
         item = regex_parser.parse_message(text, HEADER_CARD)
         self.assertTrue(item.is_valid)
-        self.assertEqual(item.title, "Another Film 2023")
+        self.assertEqual((item.title, item.year), ("Another Film", 2023))
 
     def test_a_header_line_the_parser_cannot_read_a_title_from(self) -> None:
         """The marked header line and nothing to call the post by: it is a
