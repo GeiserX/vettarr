@@ -114,7 +114,7 @@ The Policy and Setup checks need a config file the page may write: the demo one,
 
 It answers every request that would change something itself, so the demo rows stay as they are. Run it on every pull request that touches a template, `static/app.js` or `app.css`, and add a check there when your page adds a control that destroys something. It takes about a minute: the download check waits through two polls.
 
-No workflow runs this script yet, so a green CI run says nothing about the keys, the dialogs or the phone layout. The unit tests that read `app.js` and `app.css` check their text only. To see a check fail, take `e.repeat ||` out of the key handler in `static/app.js` and run the script: "a held A approves once" then reports eight requests.
+The `browser` job in `.github/workflows/test.yml` runs this script and `scripts/axe.js` on every pull request. The unit tests that read `app.js` and `app.css` check their text only. To see a check fail, take `e.repeat ||` out of the key handler in `static/app.js` and run the script: "a held A approves once" then reports eight requests.
 
 ## 7. Accessibility check
 
@@ -223,7 +223,7 @@ Policy and Setup add their own in [`static/src/forms.css`](../src/vettarr/web/st
 
 **Auth.** Every route and both static mounts are behind the gate, and a page does nothing for it. `request.state.auth` says who is signed in. The gate refuses every POST, PUT, PATCH and DELETE another site sent, so a GET must never change anything. It sends every page behind the sign-in with `Cache-Control: no-store`. It closes every websocket, because no page has one: the page that adds the first adds its session and origin check to `GateMiddleware` in [`web/auth.py`](../src/vettarr/web/auth.py). Read a request's path from `request.scope["path"]`, never from `request.url`, which is built from a header the client writes. The modes and the cookie are described under [`web` in CONFIG.md](CONFIG.md#web).
 
-**Script budget.** [`static/app.js`](../src/vettarr/web/static/app.js) stays under 150 lines, and a test holds it there. A page's behaviour is htmx attributes first. The file is at 150 now: the keys, the swipe, the slide-over and the selection took what was left, so the next behaviour has to come as attributes or replace something.
+**Script budget.** [`static/app.js`](../src/vettarr/web/static/app.js) stays small, and a test holds its size. A page's behaviour is htmx attributes first, so new behaviour should come as attributes or replace something rather than grow the script.
 
 ## When you are done
 

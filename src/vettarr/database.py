@@ -12,7 +12,11 @@ from vettarr.models import Base
 
 log = logging.getLogger(__name__)
 
-engine = create_async_engine(settings.database_url, pool_size=10, max_overflow=5)
+engine = create_async_engine(
+    settings.database_url, pool_size=10, max_overflow=5,
+    # A failed statement is logged, and its values are posts and who sent them.
+    hide_parameters=True,
+)
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 # The image ships alembic.ini and alembic/ next to the package source.
@@ -168,8 +172,3 @@ async def init_db() -> None:
         return
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-
-
-async def get_session() -> AsyncSession:
-    async with async_session() as session:
-        yield session

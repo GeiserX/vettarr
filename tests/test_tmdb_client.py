@@ -32,7 +32,6 @@ from vettarr.checker.tmdb_client import (
     MATCH_WITH_YEAR,
     MATCH_YEAR_DROPPED,
     TMDBClient,
-    TMDBResult,
     normalise,
 )
 from vettarr.models import MediaType
