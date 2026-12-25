@@ -569,12 +569,17 @@ async def _record_handed(
         values: dict[str, Any] = {"error_message": None}
         if notes:
             values["reasons"] = _with_reasons(row, notes)
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item.id))
+        ).scalar_one_or_none()
         if handed.in_library:
             values["status"] = ItemStatus.COMPLETED
+            if dl is not None:
+                # What an earlier delivery left there. The page would go on saying that it failed.
+                same = dl.delivery_target == target
+                dl.status = DownloadStatus.COMPLETED if same else DownloadStatus.CANCELLED
+                dl.progress, dl.completed_at = (1.0, now) if same else (0.0, None)
         else:
-            dl = (
-                await session.execute(select(Download).where(Download.media_item_id == item.id))
-            ).scalar_one_or_none()
             if dl is None:
                 dl = Download(media_item_id=item.id)
                 session.add(dl)
@@ -589,7 +594,6 @@ async def _record_handed(
             dl.progress = 0.0
             dl.started_at = now
             values["status"] = ItemStatus.DOWNLOADING
-            values["reviewed_at"] = now
         await session.execute(_claimed(item.id).values(**values))
         await session.commit()
 
@@ -1309,15 +1313,15 @@ async def poll(download: Any, config: Config | None = None) -> RemoteState:
     return await _STATE[target](client, download, item, tmdb_id)
 
 
-async def completed(download: Any) -> None:
-    """The event of a delivery that finished, whatever its target."""
+async def completed(download: Any, *, note: str | None = None) -> None:
+    """The event of a delivery that finished, whatever its target. ``note`` says why, when nothing confirmed it."""
     async with async_session() as session:
         item = await session.get(MediaItem, download.media_item_id)
     target = download.delivery_target or QBITTORRENT
     events.emit(
         events.COMPLETED, download.media_item_id,
         title=getattr(item, "title", None), media_type=_type_name(getattr(item, "media_type", None)),
-        target=target, remote_id=download.remote_id,
+        target=target, remote_id=download.remote_id, **({"note": note} if note else {}),
     )
 
 
@@ -1336,6 +1340,19 @@ async def arrived(download: Any, posts: Any = None) -> None:
         await posts.after("download", download.media_item_id)
     except Exception:
         log.exception("on_download failed for item %d", download.media_item_id)
+
+
+def still_waits_on(download: Any, error: str | None, origin_key: str | None, media_type: Any) -> bool:
+    """Whether an item's error is the one this delivery's own stall wrote, at the target the item still goes to.
+
+    A row outlives the approval that made it. When a later approval fails
+    before it is handed over, the item carries that newer error beside the
+    older row, and the older target's recovery says nothing about it. Only
+    ``stalled`` writes an error that starts with the target's name and a colon.
+    """
+    target = download.delivery_target
+    current = request_kind(origin_key) or target_for(media_type)
+    return target == current and (error or "").startswith(f"{LABELS[target]}: ")
 
 
 async def stalled(download: Any, state: RemoteState) -> None:
@@ -1585,7 +1602,10 @@ def where(item: Any, download: Any = None, config: Config | None = None) -> str 
     ]
     sent = getattr(download, "delivery_target", None)
     if sent in REMOTE:
-        line = f"{LABELS[sent]}: {_STATES.get(download.status, 'sent')}"
+        state = _STATES.get(download.status, "sent")
+        if sent == ABREQ and download.status in (DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED):
+            state = "it handed the book to its download client. Its arrival is not tracked here"
+        line = f"{LABELS[sent]}: {state}"
         if download.remote_id:
             line += f" (id {download.remote_id})"
         return "; ".join([line, *notes])
