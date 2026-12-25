@@ -35,7 +35,7 @@ _FREELEECH_RE = re.compile(r"(?<!\d)(\d+)%\s*Free", re.IGNORECASE)
 
 _OPEN_PAREN_END = re.compile(r"(?<![\s(])[\s(]+$")
 _OPEN_END = re.compile(r"(?<![\s(\[])[\s(\[]+$")
-_DASH_END = re.compile(r"\s*(?<![-–])[-–]+\s*$")
+_DASH_END = re.compile(r"(?<!\s)\s*(?<![-–])[-–]+\s*$")
 
 _INSTAGRAM_RE = re.compile(r"(?:instagram\.com|instagr\.am)", re.IGNORECASE)
 

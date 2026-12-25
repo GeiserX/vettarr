@@ -220,7 +220,10 @@ def compile_format(profile: FormatProfile) -> Format:
     # as an opener too, it would be tried at each of them.
     worded = [w for w in profile.header_markers if w.startswith("/") or re.search(r"[^\W_]", w)]
     openers = [p for p in (_alternation(worded, ("header_markers",)) if card else None, type_) if p]
-    opener = rf"(?:(?:{'|'.join(openers)})\s*:?{_SYMBOLS})?" if openers else ""
+    # What follows an opener is any space, line ends too, then symbols. A space
+    # is a symbol as well: only up to the last line end is it read as space, or
+    # a run of them would be divided between the two in every way there is.
+    opener = rf"(?:(?:{'|'.join(openers)})(?:\s*\n)?{_SYMBOLS})?" if openers else ""
     hints = []
     for media_type in HINT_ORDER:
         parts = []

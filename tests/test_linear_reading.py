@@ -49,6 +49,10 @@ class GrowthTests(unittest.TestCase):
         "parse_message, dashes": (_parse, lambda n: "a" + "-" * n + "x"),
         "parse_message, a title of (": (_parse, lambda n: "Title: a" + "(" * n + "x"),
         "parse_message, marker emoji": (_parse, lambda n: "\U0001f4c1" * n),
+        "parse_message, a marker then spaces": (_parse, lambda n: "Category" + " " * n + "x"),
+        "parse_message, a type label then spaces": (_parse, lambda n: "Type" + " " * n + "x"),
+        "parse_message, a marker then empty lines": (_parse, lambda n: "Category" + "\n " * n + "x"),
+        "_DASH_END, spaces": (lambda t: regex_parser._DASH_END.sub("", t), lambda n: "a" + " " * n + "b"),
         "parse_message, type line spaces and digits": (
             _parse, lambda n: "Type: Movie - 1080p - x" + " " * n + "-" + "1" * n),
         "parse_message, type line spaces": (_parse, lambda n: "Type: Movie - 1080p -" + " " * n + "x" * n),
@@ -139,6 +143,7 @@ class SameResultTests(unittest.TestCase):
         for old, new in (
             (r"[\s(]+$", regex_parser._OPEN_PAREN_END), (r"[\s(\[]+$", regex_parser._OPEN_END),
             (r"\s*[-–]+\s*$", regex_parser._DASH_END),
+            (r"\s*(?<![-–])[-–]+\s*$", regex_parser._DASH_END),
         ):
             with self.subTest(old=old):
                 self.compare(lambda t: re.sub(old, "", t), lambda t: new.sub("", t), pieces)
@@ -163,6 +168,20 @@ class SameResultTests(unittest.TestCase):
             word = media_type.value.capitalize()
             old = re.compile(rf"(?m:^{symbols}{opener}(?:(?<!\w){word}(?!\w))\s*{formats._ARROWS})", re.IGNORECASE)
             self.compare(lambda t: bool(old.search(t)), lambda t: bool(new.search(t)), pieces)
+
+    def test_the_space_after_what_opens_a_line(self) -> None:
+        """A category may be a pattern that takes the space before it: that space is still left to it."""
+        spaced = formats.compile_format(FormatProfile.model_validate({
+            "key": "card", "kind": "card", "header_markers": ["Category"], "fields": {"type": ["Type"]},
+            "category_words": {"movie": ["/ Movie/", "/\\s+Film/"], "series": ["Series"]},
+        }))
+        new_opener = rf"(?:\s*\n)?{formats._SYMBOLS}"
+        pieces = ["Category", "Type", ":", " ", "  ", "\t", "\n", "\r", "\u2003", "_", "Movie", "Film", "Series", "->", "x"]
+        for media_type, new in [*CARD.hints, *spaced.hints]:
+            self.assertIn(new_opener, new.pattern)
+            old = re.compile(new.pattern.replace(new_opener, rf"\s*:?{formats._SYMBOLS}"), re.IGNORECASE)
+            with self.subTest(media_type=media_type):
+                self.compare(self.first(old), self.first(new), pieces)
 
 
 if __name__ == "__main__":
