@@ -39,8 +39,8 @@ _FIRST_SEERR_POLL = timedelta(seconds=20)
 # Long enough for a restart or an upgrade of the target, short enough that a
 # rotated API key is not a silent stall.
 UNANSWERED_LIMIT = 12
-# Download id -> checks in a row its target left unanswered, the download client included. In memory: a
-# restart starts the hour again.
+# Download id -> checks in a row its target, the download client too, left
+# unanswered. In memory: a restart starts the hour again.
 _unanswered: dict[int, int] = {}
 # How many checks in a row the download client may answer without the torrent
 # before a person is told: one that restarts lists its torrents bit by bit.
@@ -119,8 +119,9 @@ async def _complete(dl: Download, *, reason: str | None = None) -> bool:
 
     The row is completed only while it is still this delivery and still
     DOWNLOADING: one a rejection cancelled during this poll stays cancelled,
-    and nothing is reported as completed for an item that was rejected. The row ends even when the item
-    moved on: left live, it would be asked about for ever.
+    and nothing is reported as completed for an item that was rejected. The
+    row ends even when the item moved on: left live, it would be asked about
+    for ever.
     """
     async with async_session() as session:
         # The item first, as a rejection locks them.

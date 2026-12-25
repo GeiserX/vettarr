@@ -1084,7 +1084,7 @@ async def no_release(item_id: int) -> None:
     """
     async with async_session() as session:
         row = await session.get(MediaItem, item_id, with_for_update=True)
-        if row is None or (row.status, row.error_message) != (ItemStatus.SEARCHING, OP_APPROVAL):
+        if not held_by(row, OP_APPROVAL):
             return
         # With no title there is nothing to ask for.
         values = retry.ask_tomorrow(row) if row.title else dict(retry.CLEARED)
