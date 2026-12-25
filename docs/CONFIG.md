@@ -130,7 +130,7 @@ Every message of a userbot or bot source that `allowed_senders` lets in is read 
 
 | The message | What becomes of it |
 |---|---|
-| A `.torrent` attachment, up to 20 MB | An item named by the torrent's name. A [direct add](#direct-adds) when `direct_adds` allows its sender. A file that is not a torrent is not read. |
+| A `.torrent` attachment, up to 20 MB | An item named by the torrent's name. A [direct add](#direct-adds) when `direct_adds` allows its sender. A file that is not a torrent is not read. One too large to check (over 1,500,000 entries, or a name over 4,096 characters) is held for a person, with the reason. |
 | A `magnet:` link anywhere in the text | An item named by the magnet's display name (`dn`). A direct add when `direct_adds` allows its sender. |
 | A post one of the source's formats reads | Stored as written, and the parser reads it. |
 | A link to IMDb, TMDB or TVDB | TMDB names the title and the type. This needs [`integrations.tmdb`](#integrations). Without it the parser reads the message. |

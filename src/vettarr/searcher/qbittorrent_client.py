@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from vettarr import dryrun
+from vettarr import bencode, dryrun
 from vettarr.config import settings
 from vettarr.models import MediaType
 from vettarr.searcher.providers import shown
@@ -40,54 +40,13 @@ class AddOutcome:
     created: bool = False
 
 
-def _skip_bencoded_value(data: bytes, pos: int) -> int:
-    if pos >= len(data):
-        raise ValueError("truncated bencoded value")
-    token = data[pos:pos + 1]
-    if token == b"i":
-        end = data.index(b"e", pos + 1)
-        int(data[pos + 1:end])
-        return end + 1
-    if token in (b"l", b"d"):
-        pos += 1
-        while pos < len(data) and data[pos:pos + 1] != b"e":
-            pos = _skip_bencoded_value(data, pos)
-            if token == b"d":
-                pos = _skip_bencoded_value(data, pos)
-        if pos >= len(data):
-            raise ValueError("unterminated bencoded container")
-        return pos + 1
-    if token.isdigit():
-        colon = data.index(b":", pos)
-        length = int(data[pos:colon])
-        end = colon + 1 + length
-        if end > len(data):
-            raise ValueError("truncated bencoded string")
-        return end
-    raise ValueError("invalid bencoded value")
-
-
 def torrent_info_hash(data: bytes) -> str | None:
     """The info hash of a bencoded .torrent, or None if `data` is not one."""
     try:
-        if not data.startswith(b"d"):
-            return None
-        pos = 1
-        while data[pos:pos + 1] != b"e":
-            colon = data.index(b":", pos)
-            key_length = int(data[pos:colon])
-            key_start = colon + 1
-            key_end = key_start + key_length
-            key = data[key_start:key_end]
-            value_start = key_end
-            value_end = _skip_bencoded_value(data, value_start)
-            if key == b"info":
-                return hashlib.sha1(data[value_start:value_end]).hexdigest()
-            pos = value_end
-    except (IndexError, ValueError, RecursionError):
-        # RecursionError: containers nested deeper than any torrent's are.
+        _, span = bencode.decode(data, until_info=True)
+    except ValueError:
         return None
-    return None
+    return hashlib.sha1(data[span[0]:span[1]]).hexdigest() if span else None
 
 
 def _magnet_info_hash(magnet_url: str) -> str | None:
@@ -574,8 +533,9 @@ class QBittorrentClient:
         async with _ADD_LOCK:
             # The .torrent names its own hash, so whether the client already
             # held it is one question, asked before anything is added.
+            # One with no hash to ask about may have been there all along.
             info_hash = torrent_info_hash(torrent_data)
-            held_before = bool(info_hash) and await self._torrent_exists(info_hash)
+            held_before = info_hash is None or await self._torrent_exists(info_hash)
 
             resp = await self._request(
                 "POST", "/api/v2/torrents/add", files=files, data=data

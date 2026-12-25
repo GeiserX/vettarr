@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from vettarr import dryrun
+from vettarr import bencode, dryrun
 from vettarr.checker.book_client import BookVerdict
 from vettarr.checker.content_rules import identity_problem, identity_reason
 from vettarr.checker.imdb_client import ParentsGuide
@@ -157,7 +157,8 @@ def identity(tmdb: TMDBResult | None, item: Any) -> dict[str, Any] | None:
 
 # --- the release, from the post ----------------------------------------------
 
-_SIZE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB)\b", re.IGNORECASE)
+# A number is read from its first digit: trying each digit of a long run costs its square.
+_SIZE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB)\b", re.IGNORECASE)
 _SIZE_FACTOR = {"tb": 1024.0, "tib": 1024.0, "gb": 1.0, "gib": 1.0, "mb": 1 / 1024, "mib": 1 / 1024}
 _RESOLUTION = re.compile(r"\b(2160p|1080p|1080i|720p|576p|480p|4k|uhd)\b", re.IGNORECASE)
 _RELEASE_SOURCES = (
@@ -175,7 +176,7 @@ _RELEASE_HINT = re.compile(
     r"\b(?:2160p|1080p|720p|480p|web-?dl|web-?rip|blu-?ray|bdrip|remux|hdtv|x26[45]|h\.?26[45]|hevc)\b",
     re.IGNORECASE,
 )
-_FREELEECH = re.compile(r"(\d+)\s*%\s*free|\bfree-?leech\b", re.IGNORECASE)
+_FREELEECH = re.compile(r"(?<!\d)(\d+)\s*%\s*free|\bfree-?leech\b", re.IGNORECASE)
 _EPISODE = re.compile(r"\bS\d{1,2}\s*E\d{1,3}\b|\b\d{1,2}x\d{2}\b", re.IGNORECASE)
 _PACK = re.compile(r"\[PACK\]", re.IGNORECASE)
 _SEASON_NUMBER = re.compile(r"S(\d{1,2})", re.IGNORECASE)
@@ -517,56 +518,15 @@ def forget_kept() -> None:
     _kept.clear()
 
 
-def _bdecode(data: bytes, pos: int = 0) -> tuple[Any, int]:
-    """Decode one bencoded value. Raises ValueError on a malformed torrent."""
-    lead = data[pos:pos + 1]
-    if lead == b"i":
-        end = data.index(b"e", pos)
-        return int(data[pos + 1:end]), end + 1
-    if lead == b"l":
-        pos += 1
-        items = []
-        while data[pos:pos + 1] != b"e":
-            value, pos = _bdecode(data, pos)
-            items.append(value)
-        return items, pos + 1
-    if lead == b"d":
-        pos += 1
-        mapping = {}
-        while data[pos:pos + 1] != b"e":
-            key, pos = _bdecode(data, pos)
-            mapping[key], pos = _bdecode(data, pos)
-        return mapping, pos + 1
-    if lead.isdigit():
-        colon = data.index(b":", pos)
-        length = int(data[pos:colon])
-        start = colon + 1
-        if start + length > len(data):
-            raise ValueError("truncated string")
-        return data[start:start + length], start + length
-    raise ValueError("not bencode")
-
-
 def torrent_files(data: bytes) -> list[str] | None:
     """The file names a .torrent holds; None when it cannot be read."""
     try:
-        meta, _ = _bdecode(data)
-        info = meta[b"info"]
-    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+        meta, _ = bencode.decode(data)
+    except ValueError:
         return None
     # The file may be one a stranger posted: every shape is checked.
-    if not isinstance(info, dict):
-        return None
-    files = info.get(b"files")
-    if isinstance(files, list):
-        names = []
-        for entry in files:
-            path = entry.get(b"path") if isinstance(entry, dict) else None
-            if isinstance(path, list) and path and isinstance(path[-1], bytes):
-                names.append(path[-1].decode("utf-8", "replace"))
-        return names
-    name = info.get(b"name")
-    return [name.decode("utf-8", "replace")] if isinstance(name, bytes) else None
+    info = meta.get(b"info") if isinstance(meta, dict) else None
+    return bencode.file_names(info) if isinstance(info, dict) else None
 
 
 def _extension(name: str) -> str | None:

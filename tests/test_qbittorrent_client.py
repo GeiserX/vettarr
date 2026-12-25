@@ -24,6 +24,7 @@ for name, value in {
 }.items():
     os.environ.setdefault(name, value)
 
+from vettarr import bencode
 from vettarr.config import runtime
 from vettarr.config.schema import Config
 from vettarr.searcher.qbittorrent_client import (
@@ -639,6 +640,16 @@ class AddTorrentFileTests(unittest.TestCase):
         )
 
         result = asyncio.run(client.add_torrent_file(_TORRENT, MediaType.MAGAZINE))
+
+        self.assertEqual(result.hash, _TORRENT_HASH)
+        self.assertFalse(result.created)
+
+    def test_a_file_add_with_no_hash_of_its_own_is_not_provably_ours(self) -> None:
+        """A torrent over a reading limit has no hash here, so nobody asked
+        whether the client held it: a reject must not delete its files."""
+        client = _url_add_client(httpx.Response(200, json=_ACCEPTED_BODY), _seeding_duplicate())
+        with patch.object(bencode, "MAX_NODES", 2):
+            result = asyncio.run(client.add_torrent_file(_TORRENT, MediaType.MAGAZINE))
 
         self.assertEqual(result.hash, _TORRENT_HASH)
         self.assertFalse(result.created)
