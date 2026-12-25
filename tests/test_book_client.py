@@ -336,6 +336,20 @@ class MatchTests(unittest.TestCase):
         self.assertIsNone(best_match(records, BookQuery(raw="Dune", title="Dune")))
 
 
+class AuthorTests(unittest.TestCase):
+    def test_who_is_the_same_author(self) -> None:
+        for asked, listed, same in (
+            ("Vance", "Marcus Vance", True), ("J. Vance", "Jane Vance", True), ("J. K. Vance", "Jane Vance", True),
+            ("Vance, Jane", "Jane Vance", True), ("Ána López", "Ana Lopez", True), ("Ana Lopez", "Ana M. Lopez", True),
+            ("Ana Lopez", "Eva Lopez", False), ("J. K. Vance", "R. L. Vance", False),
+            ("J. K. Vance", "Jane R. Vance", False), ("Marcus Vance", "Jane Vance", False),
+        ):
+            for one, other in ((asked, listed), (listed, asked)):
+                with self.subTest(asked=one, listed=other):
+                    match = best_match([BookRecord("Saga", [other])], BookQuery("x", "Saga", one))
+                    self.assertEqual(match is not None, same)
+
+
 AUTHOR = "Nombre Ejemplo"
 
 
@@ -438,6 +452,35 @@ class NumberRuleTests(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(_pick(title, "Otra cosa", title.upper()), 1)
 
+    def test_punctuation_ends_a_marker(self) -> None:
+        for title in ("The Red Book", "El gran libro", "Vigía, Part One"):
+            with self.subTest(title=title):
+                self.assertEqual(_pick(title, f"{title}: A Novel"), 0)
+                self.assertEqual(_pick(title, (title, "A Novel")), 0)
+        self.assertEqual(_pick("Crónica Vol. V Las noches", "Crónica Vol. 5 Las noches"), 0)
+
+    def test_an_ordinary_word_is_not_a_roman_numeral(self) -> None:
+        for subtitle in ("Mi vida con los lobos", "Lo que vi en el mar", "Historia di Roma", "A mix of tales",
+                         "The dc years", "MI VIDA EN EL MAR"):
+            with self.subTest(subtitle=subtitle):
+                self.assertEqual(_pick("Crónica", ("Crónica", subtitle)), 0)
+        self.assertEqual(_pick("CRÓNICA", "CRÓNICA: LO QUE VI EN EL MAR"), 0, "capitals of the whole title say nothing")
+
+    def test_a_roman_numeral_is_still_a_number(self) -> None:
+        for asked, listed in (
+            ("Crónica II", "Crónica"), ("Crónica II", "Crónica III"), ("crónica ii", "crónica"),
+            ("Crónica II: Las noches", "Crónica III: Las noches"), ("Crónica", "Crónica: Las noches II"),
+            (f"{self.LONG} II de la costa", f"{self.LONG} de la costa"),
+            (f"{self.LONG} II de la costa", f"{self.LONG} III de la costa"),
+            # Nothing says these are numerals, but they still tell two titles apart.
+            (f"{self.LONG} II de la costa".upper(), f"{self.LONG} III de la costa".upper()),
+            (f"{self.LONG} ii de la costa", f"{self.LONG} de la costa"),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                self.assertIsNone(_pick(asked, listed))
+                self.assertIsNone(_pick(listed, asked))
+        self.assertEqual(_pick("Crónica II las noches largas", "Crónica 2 las noches largas"), 0)
+
     def test_no_text_raises(self) -> None:
         odd = (
             "A Book in Time", "Libro ilustrado", "Crónica: Volume XL", "Part", "Vol.", "#", "()", "(", "]:[",
@@ -471,6 +514,33 @@ class BracketTests(unittest.TestCase):
         self.assertIsNone(_pick("Crónica (2nd Edition)", "Crónica 2"))
         self.assertIsNone(_pick("Crónica (Spanish Edition) (Study Guide)", "Crónica"))
 
+    def test_an_edition_bracket_on_the_listed_side_is_ignored_too(self) -> None:
+        for bracket in ("(Spanish Edition)", "(2nd Edition)", "(Unabridged)"):
+            with self.subTest(bracket=bracket):
+                self.assertEqual(_pick("Crónica", f"Crónica {bracket}"), 0)
+                self.assertEqual(_pick("Crónica (Spanish Edition)", "Crónica: Las noches", f"Crónica {bracket}"), 1)
+                self.assertIsNone(_pick("Crónica", f"Crónica {bracket} (Study Guide)"))
+        self.assertIsNone(_pick("Crónica (2nd Edition)", "Crónica (3rd Edition)"))
+        self.assertEqual(_pick("Crónica (2nd Edition)", "Crónica (Second Edition, Revised)"), 0)
+        self.assertIsNone(_pick("Crónica 2", "Crónica (2nd Edition)"))
+        self.assertIsNone(_pick("(2nd Edition)", "(Unabridged)"))
+
+    def test_a_bracket_ends_where_it_closes(self) -> None:
+        self.assertEqual(_pick("Crónica", "Crónica (1871): A Novel"), 0)
+        self.assertEqual(_pick("Crónica [Saga 1]: A Novel", "Crónica (Saga 1)"), 0)
+        self.assertIsNone(_pick("Crónica", "Crónica (1871) Otra vez en la casa"))
+        self.assertIsNone(_pick("Crónica", "Crónica (1871: A Novel"), "an unclosed one runs to the end")
+
+    def test_any_expression_of_the_operator_is_quick(self) -> None:
+        for word in ("/.*/", "/.*x/", "/.+ .+z/", r"/\w+/"):
+            for text in ("Crónica (" + "a b, " * 2000, "Crónica (" + "a b, " * 19 + "c)", "(a b c) " * 1200,
+                         "Crónica (" + "a b, " * 2000 + ")"):
+                with self.subTest(word=word, text=text[:20]):
+                    step = lambda: build_query(text, ["mp3", word], ["mp3", word]).bare
+                    self.assertLess(LongTitleTests._seconds(step), 0.1)
+        self.assertEqual(build_query("Crónica (Study Guide)", ["/.*/"]).title, "Crónica")
+        self.assertEqual(build_query("Crónica (azw3, full cast)", ["azw", "azw3", "full", "full cast"]).title, "Crónica")
+
 
 class OtherScriptTests(unittest.TestCase):
     """The fold keeps Latin letters only, so what it drops is compared apart."""
@@ -500,6 +570,7 @@ class ChoiceTests(unittest.TestCase):
     def test_an_exact_record_with_subjects_beats_one_without(self) -> None:
         self.assertEqual(_pick("Crónica", _listed("Crónica", ()), "Crónica"), 1)
         self.assertEqual(_pick("Crónica", _listed("Crónica", ()), _listed("Crónica", ())), 0)
+        self.assertEqual(_pick("Crónica", _listed("Crónica", ()), "Crónica (2nd Edition)"), 0)
 
     def test_a_single_other_title_matches_and_two_do_not(self) -> None:
         self.assertEqual(_pick("Crónica", "Crónica: Las noches"), 0)
@@ -524,30 +595,95 @@ class ChoiceTests(unittest.TestCase):
 
 
 class JoinedTitleTests(unittest.TestCase):
-    def test_a_whole_part_matches(self) -> None:
-        joined = "La casa del mar / Viaje a otra orilla"
-        self.assertEqual(_pick("La casa del mar", joined), 0)
-        self.assertEqual(_pick("Viaje a Otra Orilla", joined), 0)
-        self.assertEqual(_pick("The House", "La casa = The house"), 0)
-        self.assertEqual(_pick(joined, joined), 0)
+    def test_a_title_in_two_languages_matches_either(self) -> None:
+        for asked in ("La casa", "The House", "La casa = The house"):
+            with self.subTest(asked=asked):
+                self.assertEqual(_pick(asked, "La casa  =  The house"), 0)
+        self.assertEqual(_pick("La casa 2", "La casa 2 = The house 2"), 0)
+        self.assertIsNone(best_match([_listed("La casa = The house")], build_query("La casa - Distinta Persona")))
 
-    def test_a_part_is_equal_not_similar(self) -> None:
-        self.assertEqual(_pick("La casa del mar", "La casa del mar / Otro"), 0)
-        self.assertIsNone(_pick("Casa del mar", "La casa del mar / Otro"))
-        self.assertIsNone(_pick("La casa", "La casa del mar / Otro"))
-        self.assertIsNone(best_match([_listed("La casa / Otro")], build_query("La casa - Distinta Persona")))
-
-    def test_a_joined_title_with_a_subtitle_is_no_match(self) -> None:
-        self.assertIsNone(_pick("La casa", ("La casa / Otro libro", "Las noches")))
-        self.assertIsNone(_pick("La casa", ("La casa / Otro libro", "Part Two")))
-
-    def test_what_is_not_a_whole_title_is_not_a_part(self) -> None:
+    def test_two_books_in_one_volume_are_neither_of_them(self) -> None:
+        long = "Una historia bastante larga que no acaba nunca"
         for asked, listed in (
-            ("Odio", "Relatos: amor / Odio"), ("Odio", "Relatos (amor / Odio)"), ("Relatos", "Relatos/Otro libro"),
-            ("Relatos", "Relatos / Part Two"), ("Relatos", "Relatos / 2"),
+            ("La casa", "La casa / Otro libro"), ("Otro libro", "La casa / Otro libro"),
+            ("La casa", "La casa / Study Guide"), (long, f"{long} / Sal"), (long, f"{long}/Sal"),
+            ("La casa", ("La casa / Otro", "Las noches")),
         ):
             with self.subTest(asked=asked, listed=listed):
                 self.assertIsNone(_pick(asked, listed))
+        self.assertEqual(_pick("La casa / Otro libro", "La casa / Otro libro"), 0)
+
+    def test_what_is_not_a_whole_title_is_not_a_part(self) -> None:
+        for asked, listed in (
+            ("Casa", "La casa = The house"), ("Odio", "Relatos: amor = Odio"), ("Odio", "Relatos (amor = Odio)"),
+            ("Relatos", "Relatos=Tales"), ("Relatos", "Relatos = Part Two"), ("Relatos", "Relatos = Study Guide"),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                self.assertIsNone(_pick(asked, listed))
+
+
+class SubtitleTests(unittest.TestCase):
+    def test_two_subtitles_must_agree(self) -> None:
+        for asked, listed in (
+            ("Saga: The Red Dawn", "Saga: The Black Night"),
+            ("Saga: A Tale of the North", "Saga: A Tale of the South"),
+            ("Saga: The Red Dawn", "Saga: The Mix"),
+            ("Saga: The Red Dawn", "Saga: 1871"),
+            ("Saga 1: El alba roja", "Saga 1: La noche negra"),
+            ("Saga: Part One: The Red Dawn", "Saga: Part One: The Black Night"),
+            ("Saga (Dawn)", "Saga: Black Dawn"),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                self.assertIsNone(_pick(asked, listed))
+                self.assertIsNone(_pick(listed, asked))
+                self.assertIsNone(_pick(asked, tuple(listed.split(": ", 1))))
+
+    def test_the_same_subtitle_written_another_way_agrees(self) -> None:
+        for asked, listed in (
+            ("La vieja crónica: The Red Dawn", ("Vieja crónica", "Red dawn")),
+            ("La vieja crónica: Amor y guerra", "Vieja crónica: Amor & guerra"),
+            ("Saga: The Red Dawn", ("Saga: The Red Dawn", "A Novel")),
+            ("Crónica 1: The Red Dawn", "Crónica: Book One: The Red Dawn"),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                self.assertEqual(_pick(asked, listed), 0)
+
+
+class CompanionTests(unittest.TestCase):
+    LONG = "Una historia bastante larga que no acaba nunca"
+
+    def test_a_companion_word_on_one_side_is_another_work(self) -> None:
+        for word in ReleaseWords().companion_words:
+            for listed in (f"{self.LONG}: A {word}", (self.LONG, word.upper()), f"{self.LONG} [{word}]",
+                           f"{self.LONG} {word}", f"{self.LONG}: {word.replace(' ', '-')} for all"):
+                with self.subTest(listed=listed):
+                    self.assertIsNone(_pick(self.LONG, listed))
+                    if isinstance(listed, str):
+                        self.assertIsNone(_pick(listed, self.LONG))
+        self.assertIsNone(_pick("Crónica", ("Crónica", "Analisis de la obra")), "an accent does not count")
+
+    def test_a_word_both_titles_have_blocks_nothing(self) -> None:
+        for title in ("The Collection", "La colección", "The Companion", "El resumen", "Trivia"):
+            with self.subTest(title=title):
+                self.assertEqual(_pick(title, title), 0)
+                self.assertEqual(_pick(title, f"{title}: A Novel"), 0)
+
+    def test_only_a_whole_word_counts(self) -> None:
+        for listed in ("Crónica: Unabridged Tales", "Crónica: The Companions", "Crónica: Mangal"):
+            with self.subTest(listed=listed):
+                self.assertEqual(_pick("Crónica", listed), 0)
+
+    def test_a_guide_does_not_hide_the_book_beside_it(self) -> None:
+        self.assertEqual(_pick("Crónica", "Crónica: A Study Guide", "Crónica: A Novel"), 1)
+
+    def test_the_words_are_the_operators(self) -> None:
+        def pick(words, listed):
+            return best_match([_listed(listed)], build_query(f"Crónica - {AUTHOR}", companion_words=words))
+        self.assertIsNotNone(pick([], "Crónica: A Study Guide"))
+        self.assertIsNotNone(pick(["relectura"], "Crónica: A Study Guide"))
+        self.assertIsNone(pick(["Relectúra"], "Crónica: relectura"))
+        self.assertIsNone(pick(["/gu[ií]as?/"], "Crónica: Guías"))
+        self.assertIsNone(pick(["/guías?/"], "Crónica: Guías"))
 
 
 class LongTitleTests(unittest.TestCase):
@@ -645,6 +781,9 @@ class EditionSearchTests(_LookupCase):
                 self.assertEqual(verdict.subjects, ["A"])
         self._check("Crónica (Spanish Edition)", self.NONE, _google([]), **words)
         self._check("Crónica (Spanish Edition)", self.NONE, _google([]), edition_tags=())
+        guide = self._doc("Crónica", "A", subtitle="A Study Guide")
+        self.assertFalse(self._check("Crónica", guide, _google([])).matched)
+        self.assertTrue(self._check("Crónica", guide, companion_words=()).matched)
 
     def test_a_record_an_error_or_an_empty_title_means_no_second_search(self) -> None:
         self._check("Crónica (Spanish Edition)", self._doc("Otro"), _google([]))
@@ -719,8 +858,15 @@ class ConfigTests(unittest.TestCase):
     def test_edition_tags_are_optional_and_checked_like_the_other_words(self) -> None:
         old = Config.model_validate({"release_words": {"format_tags": ["mp3"]}}).release_words
         self.assertEqual(old.edition_tags, ReleaseWords().edition_tags)
-        with self.assertRaises(ValueError):
-            Config.model_validate({"release_words": {"edition_tags": ["/(a)/"]}})
+        self.assertEqual(old.companion_words, ReleaseWords().companion_words)
+        for key in ("edition_tags", "companion_words"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                Config.model_validate({"release_words": {key: ["/(a)/"]}})
+            self.assertEqual(getattr(ReleaseWords.model_validate({key: []}), key), [])
+
+    def test_the_default_words_are_the_schema_default(self) -> None:
+        self.assertEqual(list(BookQuery("x", "x").edition_tags), ReleaseWords().edition_tags)
+        self.assertEqual(list(BookQuery("x", "x").companion_words), ReleaseWords().companion_words)
 
 
 class LookupTests(unittest.TestCase):

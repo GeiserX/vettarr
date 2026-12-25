@@ -410,6 +410,15 @@ release_words:
     - '/(?:english|spanish|french|german|italian|portuguese|japanese|korean|catalan)\s+edition/'
     - '/(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth)\s+edition/'
     - '/(?:revised|updated|expanded|unabridged)(?:\s+edition)?/'
+  # A book's title with one of these (English and Spanish) is another work than
+  # the title without it: "X: A Study Guide" is not "X".
+  companion_words: [
+    study guide, summary, analysis, workbook, companion, key takeaways,
+    trivia, parody, coloring book, graphic novel, manga, screenplay, abridged,
+    young readers, box set, boxed set, omnibus, trilogy, collection, sequel,
+    guía, resumen, análisis, cuaderno, parodia, novela gráfica, guion,
+    edición infantil, trilogía, edición integral, colección,
+  ]
 
 # --- Notifications -----------------------------------------------------------
 # An Apprise API /notify endpoint or a plain http(s) webhook; gets each

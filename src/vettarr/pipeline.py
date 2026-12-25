@@ -506,6 +506,7 @@ async def _lookup_book(item: MediaItem) -> BookVerdict | None:
         words = settings.config.release_words
         return await check_book(
             item.title, settings.google_books_api_key or None, words.format_tags, words.edition_tags,
+            words.companion_words,
         )
     except Exception:
         log.exception("Book lookup failed for item %d", item.id)

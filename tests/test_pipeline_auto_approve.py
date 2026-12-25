@@ -423,7 +423,8 @@ class ProcessItemTests(unittest.TestCase):
         lookup = mock.AsyncMock(return_value=BookVerdict())
         stub = settings_stub()
         words = stub.config.release_words.model_copy(
-            update={"format_tags": ["mp3", "narrated"], "edition_tags": ["tapa dura"]})
+            update={"format_tags": ["mp3", "narrated"], "edition_tags": ["tapa dura"],
+                    "companion_words": ["relectura"]})
         stub = Settings(stub.config.model_copy(update={"release_words": words}))
         session = FakeSession(item)
         with (
@@ -439,6 +440,7 @@ class ProcessItemTests(unittest.TestCase):
         lookup.assert_awaited_once()
         self.assertEqual(list(lookup.await_args.args[2]), ["mp3", "narrated"])
         self.assertEqual(list(lookup.await_args.args[3]), ["tapa dura"])
+        self.assertEqual(list(lookup.await_args.args[4]), ["relectura"])
 
 
 class NonMediaTests(unittest.TestCase):

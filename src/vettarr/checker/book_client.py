@@ -83,7 +83,11 @@ _AUTHOR_SEP = re.compile(r"\s+[-–—]\s+")
 # line of its config, not of this file.
 DEFAULT_FORMAT_TAGS: tuple[str, ...] = tuple(ReleaseWords().format_tags)
 DEFAULT_EDITION_TAGS: tuple[str, ...] = tuple(ReleaseWords().edition_tags)
-_TAG_JOIN = r"(?:\s*[-,/+&]\s*|\s+(?:y|and)\s+|\s+)"
+DEFAULT_COMPANION_WORDS: tuple[str, ...] = tuple(ReleaseWords().companion_words)
+_TAG_JOIN = re.compile(r"\s*[-,/+&]\s*|\s+(?:y|and)\s+|\s+")
+_CLOSED_BRACKET = re.compile(r"[(\[]([^()\[\]]*)[)\]]")
+# A longer bracket is never a list of tags, which bounds the cost of reading one.
+_LONGEST_TAG = 100
 
 
 def _word_source(word: str) -> str:
@@ -94,18 +98,30 @@ def _word_source(word: str) -> str:
 
 
 @functools.lru_cache(maxsize=8)
-def _bracket_of(words: tuple[str, ...]) -> re.Pattern[str] | None:
+def _any_of(words: tuple[str, ...]) -> re.Pattern[str] | None:
     sources = [_word_source(word) for word in words if word.strip()]
-    if not sources:
-        return None
-    one = "(?:" + "|".join(sources) + ")"
-    return re.compile(rf"[(\[]\s*{one}(?:{_TAG_JOIN}{one})*\s*[)\]]", re.IGNORECASE)
+    return re.compile("|".join(sources), re.IGNORECASE) if sources else None
 
 
-def _without(words: Iterable[str], text: str) -> str:
-    """The text without the brackets made only of these words."""
-    tag = _bracket_of(tuple(words))
-    return _MULTI_SPACE.sub(" ", tag.sub(" ", text) if tag else text).strip()
+def _lists_only(words: tuple[str, ...], text: str) -> bool:
+    """The text is a list of these words. Each run of pieces is tried once, so no word is slow."""
+    word = _any_of(words)
+    if word is None or len(text) > _LONGEST_TAG:
+        return False
+    joins = [m.span() for m in _TAG_JOIN.finditer(text)]
+    starts, ends = [0, *(end for _, end in joins)], [*(start for start, _ in joins), len(text)]
+    reached = {0}
+    for n, start in enumerate(starts):
+        if n in reached:
+            reached |= {m for m, end in enumerate(ends[n:], n + 1) if word.fullmatch(text, start, end)}
+    return len(starts) in reached
+
+
+def _split_tags(words: tuple[str, ...], text: str) -> tuple[str, str]:
+    """The text without the brackets made only of these words, and those brackets."""
+    tags = dict.fromkeys(m[0] for m in _CLOSED_BRACKET.finditer(text) if _lists_only(words, m[1].strip()))
+    bare = _CLOSED_BRACKET.sub(lambda m: " " if m[0] in tags else m[0], text)
+    return _MULTI_SPACE.sub(" ", bare).strip(), " ".join(tags)
 
 
 def fold(text: str) -> str:
@@ -128,14 +144,15 @@ def similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
-# What ``similarity`` cannot see: letters of other scripts, numbers, and what a
-# bracket says. Each has to agree on its own, and a doubt is no match.
+# What ``similarity`` cannot see: letters of other scripts, numbers, subtitles
+# and what a bracket says. Each has to agree on its own, and a doubt is no match.
 
-_LATIN_ACCENT = re.compile(r"([a-z])[\u0300-\u036f]+")
+_LATIN_ACCENT = re.compile(r"([A-Za-z])[\u0300-\u036f]+")
 _NOT_WORD = re.compile(r"[\W_]")
 _TOKEN = re.compile(r"[^\W_]+|[^\w\s'’]")
-_BRACKET = re.compile(r"[(\[].*", re.DOTALL)
+_BRACKET = re.compile(r"[(\[][^)\]]*[)\]]?")
 _MARKERS = tuple("part parte pt volume volumen vol tome tomo book libro number numero no".split())
+_UNCOUNTED = (*_MARKERS, *"a an the el la los las un una and y".split())
 _NUMBER_WORDS = tuple(frozenset(words.split()) for words in (
     "one uno first primer primero primera", "two dos second segundo segunda",
     "three tres third tercer tercero tercera", "four cuatro fourth cuarto cuarta",
@@ -152,14 +169,13 @@ _YEAR = re.compile(r"[12]\d{3}")
 
 
 def _letters(text: str) -> str:
-    """Lowercase, and accent-free where the letter is Latin."""
-    text = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text).lower())
-    return unicodedata.normalize("NFC", _LATIN_ACCENT.sub(r"\1", text))
+    """Accent-free where the letter is Latin."""
+    return _LATIN_ACCENT.sub(r"\1", unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text)))
 
 
 def _plain(text: str) -> str:
     """``fold``, with the letters and vowel signs of every script kept."""
-    text = _NOT_WORD.sub(lambda m: m[0] if unicodedata.category(m[0])[0] == "M" else " ", _letters(text))
+    text = _NOT_WORD.sub(lambda m: m[0] if unicodedata.category(m[0])[0] == "M" else " ", _letters(text).lower())
     return " ".join(text.split())
 
 
@@ -176,62 +192,75 @@ def _value(word: str) -> str | None:
     return str(sum(-v if v < after else v for v, after in zip(values, [*values[1:], 0], strict=True)))
 
 
-def _numbers(title: str) -> tuple[str, ...]:
-    """The numbers a full title states, in order."""
-    found, before = [], ""
-    tokens = _TOKEN.findall(_letters(title))
-    for token, after in zip(tokens, [*tokens[1:], "."], strict=True):
+def _read(title: str) -> tuple[tuple[str, ...], str]:
+    """The numbers a title states, in order, and the title without them, but with its years."""
+    found, rest, before = [], [], ""
+    text = _letters(title)
+    tokens = _TOKEN.findall(text)
+    for raw, after in zip(tokens, [*tokens[1:], "."], strict=False):
+        token = raw.lower()
         if not token[0].isalnum():
+            rest.append(token)
+            before = before if token == "." else ""
             continue
-        # One letter is a number in "Vol. V", "Part B", "Title V" and "Title V: More".
+        # One letter is a number in "Vol. V", "Part B", "Title V" and "Title V: More". A longer
+        # Roman numeral is one there too, and in "Title II more" when the capitals are its own.
         letter, marked = len(token) == 1 and token.isalpha(), before in _MARKERS
-        value = None if letter and not marked and after[0].isalnum() else _value(token)
-        if value or (letter and marked):
-            found.append(value or token)
+        stated = marked or not after[0].isalnum() or (not letter and raw.isupper() and not text.isupper())
+        value = _value(token) if stated or not _ROMAN.fullmatch(token) else None
+        if letter and marked:
+            value = value or token
+        if value:
+            found.append(value)
+        if _YEAR.fullmatch(value or "") or (not value and token not in _UNCOUNTED):
+            rest.append(token)
         before = token
-    return tuple(found)
+    return tuple(found), " ".join(rest)
 
 
-def _same_numbers(a: str, b: str) -> bool:
+def _same_numbers(na: tuple[str, ...], nb: tuple[str, ...]) -> bool:
     """A year counts only when both sides state one: it is often the edition's."""
-    na, nb = _numbers(a), _numbers(b)
     if not (any(map(_YEAR.fullmatch, na)) and any(map(_YEAR.fullmatch, nb))):
         na, nb = (tuple(n for n in side if not _YEAR.fullmatch(n)) for side in (na, nb))
     return na == nb
 
 
-def _bracket_fits(title: str, other: str) -> bool:
-    """The other title has every word this one puts in a bracket, numbers apart."""
-    bracket = _BRACKET.search(title)
-    words = _plain(bracket[0]).split() if bracket else []
-    return {w for w in words if w not in _MARKERS and not _value(w)} <= set(_plain(other).split())
-
-
-def _main(title: str) -> str:
-    return _plain(_SUBTITLE_CUT.sub(" ", title))
-
-
-def _dropped(title: str) -> list[str]:
-    """The letters of the main title that ``fold`` drops."""
-    return [c for c in _main(title) if not c.isascii()]
+def _parts(rest: str) -> tuple[list[str], list[str], set[str]]:
+    """What ``similarity`` cannot see in the main title, the subtitles, and the brackets."""
+    main, *subtitles = (_plain(part) for part in _BRACKET.sub(" ", rest).split(":"))
+    unseen = [w for w in main.split() if not w.isascii() or (len(w) > 1 and set(w) <= set("ivxlcdm"))]
+    return unseen, [s for s in subtitles if s], {_plain(_YEAR.sub("", b)) for b in _BRACKET.findall(rest)} - {""}
 
 
 def _same_book(asked: str, listed: str) -> bool:
+    if (similarity(_BRACKET.sub(" ", asked), _BRACKET.sub(" ", listed)) < MATCH_THRESHOLD
+            or ("/" in asked) != ("/" in listed)):
+        return False
+    (na, rest_a), (nb, rest_b) = _read(asked), _read(listed)
+    (unseen_a, subs_a, brackets_a), (unseen_b, subs_b, brackets_b) = _parts(rest_a), _parts(rest_b)
     return (
-        similarity(asked, listed) >= MATCH_THRESHOLD
-        and _dropped(asked) == _dropped(listed)
-        and _same_numbers(asked, listed)
-        and _bracket_fits(asked, listed)
-        and _bracket_fits(listed, asked)
+        _same_numbers(na, nb)
+        and unseen_a == unseen_b
+        and all(a == b for a, b in zip(subs_a, subs_b, strict=False))
+        and brackets_a <= {*brackets_b, *subs_b}
+        and brackets_b <= {*brackets_a, *subs_a}
     )
 
 
-def _joins(record: BookRecord, asked: str) -> bool:
-    """ "One book / Another book", "Título = Title": one whole part is the title asked."""
-    if record.subtitle or _SUBTITLE_CUT.search(record.title):
-        return False
-    parts = re.split(r" [/=] ", " ".join(record.title.split()))
-    return _plain(asked) in map(_plain, parts) and _same_numbers(asked, record.title)
+def _translated(asked: str, listed: str) -> bool:
+    """ "Título = Title" states one title in two languages, and one of them is the title asked."""
+    parts = [] if _SUBTITLE_CUT.search(listed) else " ".join(listed.split()).split(" = ")
+    return _plain(asked) in map(_plain, parts) and set(_read(asked)[0]) == set(_read(listed)[0])
+
+
+@functools.lru_cache(maxsize=8)
+def _companion(words: tuple[str, ...]) -> re.Pattern[str]:
+    """These words as they stand in a ``_plain`` title. No word matches nothing."""
+    sources = [
+        _LATIN_ACCENT.sub(r"\1", unicodedata.normalize("NFD", source))
+        for word in words if (source := _word_source(word if word.startswith("/") else _plain(word)))
+    ]
+    return re.compile(rf"(?<!\w)(?:{'|'.join(sources) or '(?!)'})(?!\w)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -245,22 +274,28 @@ class BookQuery:
     raw: str
     title: str
     author: str | None = None
-    #: The title without its edition brackets, when it has one.
-    bare: str | None = None
+    edition_tags: tuple[str, ...] = DEFAULT_EDITION_TAGS
+    companion_words: tuple[str, ...] = DEFAULT_COMPANION_WORDS
+
+    @property
+    def bare(self) -> str:
+        """The title without its edition brackets."""
+        return _split_tags(self.edition_tags, self.title)[0]
 
 
 def build_query(
     raw_title: str, format_tags: Iterable[str] | None = None, edition_tags: Iterable[str] | None = None,
+    companion_words: Iterable[str] | None = None,
 ) -> BookQuery:
     """Split "Title - Author", which is the order the group writes.
 
     Backwards for a long time, which put the author in the title field and
     searched catalogues for a person's name. ``format_tags`` and
     ``edition_tags`` are the words a bracket of file formats or of an edition
-    is made of; ``None`` is the English default.
+    is made of, and ``companion_words`` name another work; ``None`` is the default.
     """
     raw = (raw_title or "").strip()
-    text = _without(DEFAULT_FORMAT_TAGS if format_tags is None else format_tags, raw)
+    text = _split_tags(DEFAULT_FORMAT_TAGS if format_tags is None else tuple(format_tags), raw)[0]
     # The *last* separator, because a title may carry one of its own
     # ("Sobrevivi. El gran incendio, 1871 - Nombre Ejemplo") while the author
     # is always what comes after the final one.
@@ -271,8 +306,11 @@ def build_query(
         left, right = text[: cut.start()].strip(), text[cut.end():].strip()
         if left and right:
             title, author = left, right
-    bare = _without(DEFAULT_EDITION_TAGS if edition_tags is None else edition_tags, title)
-    return BookQuery(raw=raw, title=title, author=author, bare=bare if bare != title else None)
+    return BookQuery(
+        raw, title, author,
+        DEFAULT_EDITION_TAGS if edition_tags is None else tuple(edition_tags),
+        DEFAULT_COMPANION_WORDS if companion_words is None else tuple(companion_words),
+    )
 
 
 @dataclass
@@ -316,44 +354,52 @@ def _authors_agree(query: BookQuery, record: BookRecord) -> bool:
     """
     if not query.author or not record.authors:
         return False
-    wanted = {w for w in normalise(query.author).split() if len(w) >= 4}
+    asked = normalise(query.author).split()
+    wanted = {w for w in asked if len(w) >= 4}
     if not wanted:
         # Nothing long enough to compare. Unconfirmed, which is a no.
         return False
     for author in record.authors:
-        got = {w for w in normalise(author).split() if len(w) >= 4}
+        listed = normalise(author).split()
+        got = {w for w in listed if len(w) >= 4}
         if not got:
             continue
         # The shorter name has to sit entirely inside the longer one, so
         # "Rothfuss" agrees with "Patrick Rothfuss" while "Frank Herbert" and
         # "Brian Herbert" do not: a shared surname is not the same author.
-        if wanted <= got or got <= wanted:
+        # What is left on both sides must pair up, as "J. K." does with "Jane".
+        left = zip([w for w in asked if w not in listed], [w for w in listed if w not in asked], strict=False)
+        if (wanted <= got or got <= wanted) and all(a.startswith(b) or b.startswith(a) for a, b in left):
             return True
     return False
 
 
-def _pick(records: list[BookRecord], asked: str) -> BookRecord | None:
-    key = _plain(asked)
-    if not key:
-        return None
-    exact = [r for r in records if _plain(r.full_title) == key]
-    rest = [r for r in records if r not in exact and max(len(asked), len(r.full_title)) <= _LONGEST_COMPARED]
-    others = [r for r in rest if _same_book(asked, r.full_title)]
-    one_other = len({_plain(r.full_title) for r in others}) == 1
-
-    if exact:
-        # Never the subjects of a record with a subtitle: it can be a study guide.
-        return next((r for r in exact if r.subjects), exact[0])
-    if joined := [r for r in rest if _joins(r, asked)]:
-        return joined[0]
-    # With two titles left, nothing says which one was meant.
-    return next((r for r in others if r.subjects), others[0]) if one_other else None
-
-
 def best_match(records: list[BookRecord], query: BookQuery) -> BookRecord | None:
     """The one record that can be told to be the book asked for, or None."""
-    records = [r for r in records if _authors_agree(query, r)]
-    return _pick(records, query.title) or (_pick(records, query.bare) if query.bare else None)
+    asked, key = query.title, _plain(query.title)
+    records = [r for r in records if key and _authors_agree(query, r)]
+    same = [r for r in records if _plain(r.full_title) == key]
+    bare, edition = _split_tags(query.edition_tags, asked)
+    if not same and _plain(bare):
+        companions = _companion(query.companion_words).findall
+        similar: dict[str, list[BookRecord]] = {}
+        for record in records:
+            title = record.full_title
+            if max(len(asked), len(title)) > _LONGEST_COMPARED:
+                continue
+            listed, other_edition = _split_tags(query.edition_tags, title)
+            editions = {_read(edition)[0], _read(other_edition)[0]} - {()}
+            if len(editions) > 1 or set(companions(key)) != set(companions(_plain(title))):
+                continue
+            if _plain(listed) == _plain(bare) or _translated(bare, listed):
+                same.append(record)
+            elif _same_book(bare, listed):
+                similar.setdefault(_plain(listed), []).append(record)
+        # With two titles left, nothing says which one was meant.
+        if not same and len(similar) == 1:
+            same = similar.popitem()[1]
+    # An exact record without subjects never takes those of one with a subtitle.
+    return next((r for r in same if r.subjects), same[0] if same else None)
 
 
 # ---------------------------------------------------------------------------
@@ -528,14 +574,14 @@ def _verdict_from(record: BookRecord) -> BookVerdict:
 
 def check_book_sync(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
-    edition_tags: Iterable[str] | None = None,
+    edition_tags: Iterable[str] | None = None, companion_words: Iterable[str] | None = None,
 ) -> BookVerdict:
-    query = build_query(raw_title, format_tags, edition_tags)
+    query = build_query(raw_title, format_tags, edition_tags, companion_words)
     if not query.raw:
         return BookVerdict()
 
     records, error = search_openlibrary(query)
-    if query.bare and not records and error is None:
+    if query.bare not in ("", query.title) and not records and error is None:
         records, error = search_openlibrary(replace(query, title=query.bare))
     if _backs_off(error):
         return BookVerdict(error=_failure(error, "Open Library"))
@@ -564,7 +610,7 @@ def check_book_sync(
 
 async def check_book(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
-    edition_tags: Iterable[str] | None = None,
+    edition_tags: Iterable[str] | None = None, companion_words: Iterable[str] | None = None,
 ) -> BookVerdict:
     """Classify a book by its catalogue subjects. Never raises."""
     try:
@@ -573,6 +619,7 @@ async def check_book(
             _executor, check_book_sync, raw_title, google_api_key,
             None if format_tags is None else tuple(format_tags),
             None if edition_tags is None else tuple(edition_tags),
+            None if companion_words is None else tuple(companion_words),
         )
     except Exception:
         log.exception("Book lookup failed for '%s'", raw_title)
