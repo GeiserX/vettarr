@@ -35,6 +35,7 @@ from vettarr.searcher.qbittorrent_client import (
     torrent_info_hash,
 )
 from vettarr.models import MediaType
+from vettarr.retry import HandoverError
 
 
 class ResponseTests(unittest.TestCase):
@@ -594,11 +595,18 @@ class OwnershipTests(unittest.TestCase):
         self.assertFalse(outcome.created)
 
     def test_a_failed_add_reports_nothing_at_all(self) -> None:
-        client = _url_add_client(httpx.Response(500, text="boom"), [])
+        client = _url_add_client(httpx.Response(415, text="boom"), [])
 
         self.assertIsNone(
             asyncio.run(client.add_torrent(MediaType.MOVIE, magnet_url=self._MAGNET))
         )
+
+    def test_an_add_the_client_failed_at_is_worth_another_try(self) -> None:
+        client = _url_add_client(httpx.Response(500, text="boom"), [])
+
+        with self.assertRaises(HandoverError) as caught:
+            asyncio.run(client.add_torrent(MediaType.MOVIE, magnet_url=self._MAGNET))
+        self.assertTrue(caught.exception.again)
 
 
 class AddTorrentFileTests(unittest.TestCase):

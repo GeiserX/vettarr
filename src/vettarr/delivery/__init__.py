@@ -35,15 +35,14 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable
 
 from sqlalchemy import select, update
 
-from vettarr import dryrun, events, ingest
+from vettarr import dryrun, events, ingest, retry
 from vettarr.checker.policy import META_IDENTITY, legacy_reasons
 from vettarr.config import settings
 from vettarr.config.schema import Config
@@ -66,6 +65,7 @@ from vettarr.models import (
     MediaItem,
     record_delivery,
 )
+from vettarr.retry import HandoverError
 from vettarr.searcher import providers
 
 log = logging.getLogger(__name__)
@@ -91,11 +91,13 @@ IN_LIBRARY = "in_library"
 #: ``deliver`` says none for the type, or does not list it.
 NOT_DELIVERED = "not_delivered"
 ERROR = "error"
+#: Nothing has a release of it yet. It is asked for again once a day (`no_release`).
+NO_MATCH = "no_match"
 #: The item is a Seerr request that somebody declined or removed in Seerr
 #: before the approval got there. The item is rejected, with that reason.
 DECIDED_ELSEWHERE = "decided_elsewhere"
-#: The item is a Seerr request and Seerr could not be asked. The item stays
-#: approved and the worker comes back to it (``held_back``).
+#: Something the hand-over needs did not answer. The item stays approved and
+#: the worker comes back to it (``retry.py``).
 RETRY_LATER = "retry_later"
 
 #: How every reason starts that reports a decision somebody took in Seerr.
@@ -203,6 +205,9 @@ async def _tvdb_id(tmdb_id: int, *, required: bool = True) -> int | None:
     except Exception as exc:
         # Never the error's text: a TMDB address carries the API key.
         log.warning("TMDB could not be asked for the TVDB id of series %s: %s", tmdb_id, type(exc).__name__)
+        failure = retry.failure_of("TMDB", exc)
+        if required and failure.again:
+            raise DeliveryError(str(failure), unanswered=True, retry_after=failure.retry_after) from None
         tvdb = None
     if tvdb is None and required:
         raise DeliveryError("TMDB gave no TVDB id for this series, and Sonarr adds a series by it")
@@ -226,6 +231,8 @@ class Handed:
     #: Sonarr only: which monitoring flags this hand-over turned on
     #: (``Download.remote_changes``).
     changes: dict[str, Any] | None = None
+    #: Seerr only: the request was there and failed, and Seerr was asked to hand it on again.
+    asked_again: bool = False
 
 
 def _need(block: Any, target: str, field: str) -> str:
@@ -235,8 +242,91 @@ def _need(block: Any, target: str, field: str) -> str:
     return value
 
 
+@dataclass
+class _Marked:
+    """What an earlier try was about to make at the target, and never heard back about (`_mark`)."""
+
+    remote_id: str | None
+    changes: dict[str, Any] | None
+
+
+#: The columns of a download row a hand-over's mark writes.
+_MARK = ("delivery_target", "remote_id", "qbittorrent_hash", "created_torrent", "remote_changes", "status")
+
+
+async def _marked(item: Any, target: str) -> _Marked | None:
+    async with async_session() as session:
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item.id))
+        ).scalar_one_or_none()
+    if dl is None or dl.status != DownloadStatus.PENDING or dl.delivery_target != target:
+        return None
+    return _Marked(dl.remote_id, dl.remote_changes)
+
+
+async def _mark(
+    item: Any, target: str, remote_id: Any = None, changes: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Write down what is about to be made at the target, before it is asked. Returns what the row said.
+
+    An add whose answer is lost, or a stop right after it, would leave there
+    an entry that reads as somebody else's: the next try would call it "had
+    it before", and a rejection would leave it fetching. ``remote_id`` is
+    None for an entry that is not there yet.
+    """
+    if dryrun.active():
+        return None
+    async with async_session() as session:
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item.id))
+        ).scalar_one_or_none()
+        if dl is None:
+            dl = Download(media_item_id=item.id)
+            session.add(dl)
+            before = {**dict.fromkeys(_MARK), "created_torrent": False, "status": DownloadStatus.ERROR}
+        else:
+            before = {name: getattr(dl, name) for name in _MARK}
+        record_delivery(dl, target, remote_id, True, changes)
+        dl.status = DownloadStatus.PENDING
+        await session.commit()
+    return before
+
+
+async def _unmark(item: Any, before: dict[str, Any] | None) -> None:
+    """The target refused: nothing was made there, and the row says what it said before."""
+    if before is None:
+        return
+    async with async_session() as session:
+        await session.execute(update(Download).where(Download.media_item_id == item.id).values(**before))
+        await session.commit()
+
+
+async def _add_once(
+    item: Any, target: str, add: Awaitable[dict[str, Any]], find: Callable[[], Awaitable[dict[str, Any] | None]],
+    changes: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Add an entry the target does not have. (the entry, whether this item's add made it).
+
+    It was not there a moment ago, so after an add that got no answer an
+    entry that is there is this item's. After a refusal it is somebody
+    else's: the arrs answer 400 for one they already have, which somebody
+    added between the two calls, and that is not a failure.
+    """
+    before = await _mark(item, target, changes=changes)
+    try:
+        return await add, True
+    except DeliveryError as exc:
+        if not exc.again:
+            await _unmark(item, before)
+        found = await find() if exc.again or exc.status == 400 else None
+        if found is None:
+            raise
+        return found, exc.again
+
+
 async def _to_radarr(item: Any, config: Config) -> Handed:
     client, block = client_for(RADARR, config), config.integrations.radarr
+    marked = await _marked(item, RADARR)
     movie = await client.find(item.tmdb_id)
     if movie is None:
         root = _need(block, RADARR, "root_folder")
@@ -244,22 +334,27 @@ async def _to_radarr(item: Any, config: Config) -> Handed:
         found = await client.lookup(item.tmdb_id)
         if found is None:
             raise DeliveryError(f"Radarr finds no movie for TMDB id {item.tmdb_id}")
-        try:
-            added = await client.add(found, root, profile)
-        except DeliveryError as exc:
-            # Radarr refuses a movie it already has. Somebody added it between
-            # the two calls, and a movie that is there is not a failure.
-            movie = await client.find(item.tmdb_id) if exc.status == 400 else None
-            if movie is None:
-                raise
-        else:
-            return Handed(remote_id=added["id"], created=True)
+        movie, ours = await _add_once(
+            item, RADARR, client.add(found, root, profile), lambda: client.find(item.tmdb_id),
+        )
+        if ours:
+            return Handed(remote_id=movie["id"], created=True)
     if movie.get("hasFile"):
         return Handed(in_library=True, remote_id=movie["id"])
-    if movie.get("monitored"):
-        return Handed(remote_id=movie["id"])
-    # There, with no file, and nobody is looking for one.
-    await client.set_monitored(movie, True)
+    turned_on = marked is not None and marked.remote_id == str(movie["id"])
+    if movie.get("monitored") and not turned_on:
+        # An earlier try's add made it when that try was the one to find none.
+        return Handed(remote_id=movie["id"], created=marked is not None and marked.remote_id is None)
+    # There, with no file, and nobody is looking for one, or an earlier try
+    # turned it on and its search was not answered.
+    if not movie.get("monitored"):
+        before = await _mark(item, RADARR, movie["id"])
+        try:
+            await client.set_monitored(movie, True)
+        except DeliveryError as exc:
+            if not exc.again:
+                await _unmark(item, before)
+            raise
     await client.search(movie["id"])
     return Handed(remote_id=movie["id"], created=True)
 
@@ -292,6 +387,7 @@ def _to_turn_on(series: dict[str, Any], wanted: list[int] | None) -> dict[str, A
 
 async def _to_sonarr(item: Any, config: Config) -> Handed:
     client, block = client_for(SONARR, config), config.integrations.sonarr
+    marked = await _marked(item, SONARR)
     tvdb_id = await _tvdb_id(item.tmdb_id)
     wanted = seasons_of(item.season)
     series = await client.find(tvdb_id)
@@ -302,24 +398,32 @@ async def _to_sonarr(item: Any, config: Config) -> Handed:
         if found is None:
             raise DeliveryError(f"Sonarr finds no series for TVDB id {tvdb_id}")
         _check_seasons(found, wanted)
-        try:
-            added = await client.add(found, root, profile, wanted)
-        except DeliveryError as exc:
-            # Sonarr refuses a series it already has, as Radarr does a movie.
-            series = await client.find(tvdb_id) if exc.status == 400 else None
-            if series is None:
-                raise
-        else:
-            # The entry is new, so every flag that is on is this hand-over's.
-            seasons = sorted(season_numbers(found) if wanted is None else wanted)
-            return Handed(remote_id=added["id"], created=True, changes={"series": True, "seasons": seasons})
+        # The entry is new, so every flag that is on is this hand-over's.
+        changes = {"series": True, "seasons": sorted(season_numbers(found) if wanted is None else wanted)}
+        series, ours = await _add_once(
+            item, SONARR, client.add(found, root, profile, wanted), lambda: client.find(tvdb_id), changes,
+        )
+        if ours:
+            return Handed(remote_id=series["id"], created=True, changes=changes)
     _check_seasons(series, wanted)
     if seasons_complete(series, wanted):
         return Handed(in_library=True, remote_id=series["id"])
     off = _to_turn_on(series, wanted)
-    if not off["series"] and not off["seasons"]:
-        return Handed(remote_id=series["id"])
-    await client.monitor(series, wanted)
+    turned_on = marked is not None and marked.remote_id == str(series["id"])
+    if not off["series"] and not off["seasons"] and not turned_on:
+        # An earlier try's add made it when that try was the one to find none.
+        ours = marked is not None and marked.remote_id is None
+        return Handed(remote_id=series["id"], created=ours, changes=marked.changes if ours else None)
+    if off["series"] or off["seasons"]:
+        before = await _mark(item, SONARR, series["id"], off)
+        try:
+            await client.monitor(series, wanted)
+        except DeliveryError as exc:
+            if not exc.again:
+                await _unmark(item, before)
+            raise
+    await client.search(series["id"])
+    # What an earlier try turned on is on the row already, and is added to there.
     return Handed(remote_id=series["id"], created=True, changes=off)
 
 
@@ -336,7 +440,10 @@ def _seerr_available(info: dict[str, Any], wanted: list[int] | None, key: str = 
     return all(seasons.get(n) == seerr_api.AVAILABLE for n in wanted)
 
 
-def _open_requests(info: dict[str, Any], wanted: list[int] | None = None) -> list[dict[str, Any]]:
+def _open_requests(
+    info: dict[str, Any], wanted: list[int] | None = None,
+    statuses: Iterable[int] = (seerr_api.REQUEST_PENDING, seerr_api.REQUEST_APPROVED),
+) -> list[dict[str, Any]]:
     """The requests Seerr still works on: pending or approved, for the seasons asked.
 
     A declined, failed or completed request is over and is nothing to wait
@@ -344,7 +451,7 @@ def _open_requests(info: dict[str, Any], wanted: list[int] | None = None) -> lis
     """
     live = [
         r for r in info.get("requests") or []
-        if isinstance(r, dict) and r.get("status") in (seerr_api.REQUEST_PENDING, seerr_api.REQUEST_APPROVED)
+        if isinstance(r, dict) and r.get("status") in statuses
     ]
     if not wanted:
         return live
@@ -376,6 +483,11 @@ async def _to_seerr(item: Any, config: Config) -> Handed:
     if _seerr_available(info, wanted):
         return Handed(in_library=True)
     existing = _open_requests(info, wanted)
+    failed = [] if existing else _open_requests(info, wanted, (seerr_api.REQUEST_FAILED,))
+    if failed:
+        # Seerr makes no second request beside one it failed to hand on: that one is asked again.
+        await client.retry(failed[0]["id"])
+        return Handed(remote_id=failed[0]["id"], asked_again=True)
     if not existing:
         raise DeliveryError(
             "Seerr took no request and holds no open one for it: what was asked for already has "
@@ -497,7 +609,9 @@ async def _no_target(item: Any, why: str) -> str:
         "decided), then approve the item again"
     )
     async with async_session() as session:
-        await session.execute(_claimed(item.id).values(status=ItemStatus.ERROR, error_message=message))
+        await session.execute(_claimed(item.id).values(
+            status=ItemStatus.ERROR, error_message=message, **retry.CLEARED,
+        ))
         await session.commit()
     _emit(events.DELIVERY_FAILED, item, NONE, reason=why)
     _emit(events.NEEDS_YOU, item, NONE, reasons=[message])
@@ -513,6 +627,7 @@ async def _not_delivered(item: Any, config: Config) -> str:
         await session.execute(
             _claimed(item.id).values(
                 status=ItemStatus.COMPLETED, error_message=None, reasons=_with_reasons(row, [why]),
+                **retry.CLEARED,
             )
         )
         await session.commit()
@@ -525,9 +640,12 @@ async def _not_delivered(item: Any, config: Config) -> str:
 
 async def _failed(item: Any, target: str, problem: str) -> str:
     """The target would not take it: the item goes back to a person, with why."""
-    message = f"{LABELS[target]} delivery failed: {problem}"
+    # The download client's path asks Prowlarr and the trackers too, and the problem names which it was.
+    message = f"{'Download' if target == QBITTORRENT else f'{LABELS[target]} delivery'} failed: {problem}"
     async with async_session() as session:
-        await session.execute(_claimed(item.id).values(status=ItemStatus.ERROR, error_message=message))
+        await session.execute(_claimed(item.id).values(
+            status=ItemStatus.ERROR, error_message=message, **retry.CLEARED,
+        ))
         await session.commit()
     _emit(events.DELIVERY_FAILED, item, target, reason=problem)
     _emit(events.NEEDS_YOU, item, target, reasons=[message])
@@ -548,7 +666,7 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
         overruled = _check_identity(row, label)
         handed = await _HAND_OVER[target](item, config)
     except DeliveryError as exc:
-        return await _failed(item, target, str(exc))
+        return await _not_now(item, target, exc)
 
     notes = [overruled] if overruled else []
     own = _own_torrent(row, item, config)
@@ -556,7 +674,14 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
         notes.append(f"delivered by title: {label} picks its own release, not the {own}")
     if handed.in_library:
         notes.append(f"already in the library ({label})")
+    if handed.asked_again:
+        notes.append(_ASKED_AGAIN)
     return await _record_handed(item, row, target, handed, notes, by_title=bool(own))
+
+
+async def _not_now(item: Any, target: str, exc: HandoverError) -> str:
+    """A hand-over that did not happen: tried again later when that can help, up to ``retry.TRIES`` times."""
+    return await (_retry_later(item, exc, target) if exc.again else _failed(item, target, str(exc)))
 
 
 async def _record_handed(
@@ -566,7 +691,7 @@ async def _record_handed(
     label = LABELS[target]
     now = datetime.now(timezone.utc)
     async with async_session() as session:
-        values: dict[str, Any] = {"error_message": None}
+        values: dict[str, Any] = {"error_message": None, **(_asked_again(0) if handed.asked_again else retry.CLEARED)}
         if notes:
             values["reasons"] = _with_reasons(row, notes)
         dl = (
@@ -611,6 +736,12 @@ async def _record_handed(
     return DELIVERED
 
 
+async def _error_of(item_id: int) -> str | None:
+    async with async_session() as session:
+        row = await session.get(MediaItem, item_id)
+    return getattr(row, "error_message", None)
+
+
 async def deliver(
     item: Any,
     config: Config | None = None,
@@ -623,13 +754,14 @@ async def deliver(
     the download client, run as it is when the target is ``qbittorrent``.
     Answers 'downloading', 'no_match' or 'error' from that path, and
     ``DELIVERED``, ``IN_LIBRARY``, ``NOT_DELIVERED`` or ``ERROR`` from the
-    others. The item's row is written by the time it returns.
+    others, and ``RETRY_LATER`` from both when something did not answer. The
+    item's row is written by the time it returns.
 
     An item that is a Seerr request (a ``seerr`` source made it) is not sent
     anywhere by ``deliver``: its request is approved in Seerr. That answers
     ``DELIVERED``, ``ERROR``, ``DECIDED_ELSEWHERE`` or ``RETRY_LATER``. The same
     goes for an AudioBookRequest request, which AudioBookRequest is asked to
-    download.
+    download, and which answers 'no_match' when it found no release.
 
     ``none`` completes the item with nothing fetched. A type the map does
     not list at all is not completed: it comes back to a person (``ERROR``).
@@ -644,11 +776,17 @@ async def deliver(
         return await _answer_abreq(item, book[1], config)
     target = target_for(item.media_type, config)
     if target == QBITTORRENT:
-        result = await download_client(item)
+        try:
+            result = await download_client(item)
+        except HandoverError as exc:
+            return await _not_now(item, target, exc)
         if result == "downloading":
             _emit(events.DELIVERED, item, target)
         elif result == "error":
-            _emit(events.DELIVERY_FAILED, item, target)
+            # That path wrote why on the item.
+            reason = await _error_of(item.id) or "the download client did not take it"
+            _emit(events.DELIVERY_FAILED, item, target, reason=reason)
+            _emit(events.NEEDS_YOU, item, target, reasons=[reason])
         return result
     if target == NONE:
         unlisted = no_target_reason(item.media_type, config)
@@ -660,29 +798,9 @@ async def deliver(
 
 # --- an item that is a Seerr request ----------------------------------------
 
-#: The wait before an approval Seerr could not be asked about is tried again,
-#: doubled after each try that fails, up to the longest.
-RETRY_FIRST_SECONDS = 30.0
-RETRY_MAX_SECONDS = 1800.0
-# Item id -> (tries that failed, when the next one may run). In memory: a
-# restart tries every waiting approval at once, and starts counting again.
-_retries: dict[int, tuple[int, float]] = {}
-_clock = time.monotonic
-
 # The statuses an item waits for a decision in, and so the ones a decision
 # taken in Seerr may still be written on.
 _UNDECIDED = (ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA)
-
-
-def held_back() -> list[int]:
-    """The approved items the worker leaves alone for now: Seerr did not answer for them."""
-    now = _clock()
-    return [item_id for item_id, (_tries, at) in _retries.items() if at > now]
-
-
-def _is_outage(exc: DeliveryError) -> bool:
-    """No answer, or a server's own failure: nothing about the request, so worth asking again."""
-    return exc.status is None or exc.status == 429 or exc.status >= 500
 
 
 #: How far apart Seerr's date of a request and the item's own may be and still be the same request.
@@ -726,29 +844,87 @@ async def request_status(client: SeerrClient, request_id: int, item: Any = None)
     return request.get("status")
 
 
-async def _retry_later(item: Any, problem: str, target: str = SEERR) -> str:
-    """Seerr (or AudioBookRequest) could not be asked: the item stays approved, and the worker comes back to it.
+async def _retry_later(item: Any, exc: HandoverError, target: str, *, unlimited: bool = False) -> str:
+    """Something did not answer: the item stays approved, and the worker comes back to it.
 
-    Never an error and never completed. An approval that only this app knows
-    of is not one: the request still waits in Seerr, so the item keeps
-    asking, with a longer wait each time.
+    Never completed, and an error only after ``retry.TRIES`` tries: then a
+    person is told. An approval of a Seerr or AudioBookRequest request is
+    ``unlimited``. The request still waits there and only this app knows that
+    it was approved, so the item keeps asking.
     """
-    tries = _retries.get(item.id, (0, 0.0))[0] + 1
-    wait = min(RETRY_FIRST_SECONDS * 2 ** min(tries - 1, 16), RETRY_MAX_SECONDS)
-    _retries[item.id] = (tries, _clock() + wait)
-    label = LABELS[target]
-    message = f"{label} could not be told yet ({problem}). Its request is still pending there; this is tried again"
+    problem, label = str(exc), LABELS[target]
     async with async_session() as session:
-        await session.execute(_claimed(item.id).values(status=ItemStatus.APPROVED, error_message=message))
+        row = await session.get(MediaItem, item.id)
+    values = retry.try_again(row, exc.retry_after)
+    tries = retry.counts(row)[1] + 1
+    if unlimited:
+        message = f"{label} could not be told yet ({problem}). Its request is still pending there; this is tried again"
+    elif tries >= retry.TRIES:
+        return await _failed(item, target, f"{problem}. It was tried {tries} times; approve the item to try again")
+    else:
+        message = f"Not delivered yet: {problem}. This is tried again (try {tries} of {retry.TRIES})"
+    async with async_session() as session:
+        await session.execute(
+            _claimed(item.id).values(status=ItemStatus.APPROVED, error_message=message, **values)
+        )
         await session.commit()
-    if tries == 1:
+    if unlimited and tries == 1:
         # Once an outage, not once a try.
         _emit(events.DELIVERY_FAILED, item, target, reason=problem, retrying=True)
     log.warning(
-        "%s could not be asked about the request of item %d (try %d, next in %.0f s): %s",
-        label, item.id, tries, wait, problem,
+        "Item %d was not handed to %s (try %d, next at %s): %s",
+        item.id, label, tries, values["retry_after"].isoformat(timespec="seconds"), problem,
     )
     return RETRY_LATER
+
+
+async def no_release(item_id: int) -> None:
+    """An approved item nothing has a release of: it is asked for again tomorrow, ``retry.ASKS`` times in all.
+
+    Only one the worker just left in ``NO_MATCH``: a person who acted on it
+    since has the last word. The event says it the first and the last time.
+    """
+    async with async_session() as session:
+        row = await session.get(MediaItem, item_id, with_for_update=True)
+        if row is None or row.status != ItemStatus.NO_MATCH or row.retry_after is not None:
+            return
+        # With no title there is nothing to ask for.
+        values = retry.ask_tomorrow(row) if row.title else dict(retry.CLEARED)
+        asks = retry.counts(row)[0] + 1
+        kind = request_kind(row.origin_key)
+        why = _ABREQ_NOTHING if kind == ABREQ else "no release was found"
+        last = values["retry_after"] is None
+        then = (
+            f"after {asks} tries it is not asked for again by itself. Approve the item to ask again"
+            if last else f"it is asked for again in a day (try {asks} of {retry.ASKS})"
+        )
+        await session.execute(
+            update(MediaItem).where(MediaItem.id == item_id, MediaItem.status == ItemStatus.NO_MATCH)
+            .values(error_message=f"{why[0].upper()}{why[1:]}; {then}", **values)
+        )
+        await session.commit()
+    if asks == 1 or last:
+        _emit(events.DELIVERY_FAILED, row, kind or QBITTORRENT, reason=f"{why}; {then}", retrying=not last)
+
+
+async def ask_for_releases() -> int:
+    """Hand the worker every item whose day is over and that still has no release. How many.
+
+    Only what a decision approved (``reviewed_at``): a person's own search
+    leaves items in ``NO_MATCH`` that nobody approved.
+    """
+    async with async_session() as session:
+        moved = await session.execute(
+            update(MediaItem)
+            .where(
+                MediaItem.status == ItemStatus.NO_MATCH,
+                MediaItem.reviewed_at.is_not(None),
+                MediaItem.retry_after <= retry.now(),
+            )
+            .values(status=ItemStatus.APPROVED, error_message=None, retry_after=None)
+        )
+        await session.commit()
+    return moved.rowcount
 
 
 _APPROVED_IN_SEERR = f"{DECIDED_IN_SEERR}: its request was approved there"
@@ -797,7 +973,7 @@ async def _answer_request(item: Any, request_id: int, config: Config) -> str:
         return await _failed(item, SEERR, "integrations.seerr is off, so its request cannot be approved")
     async with async_session() as session:
         row = await session.get(MediaItem, item.id)
-    ours = False
+    ours = asked_again = False
     try:
         status = await request_status(client, request_id, row)
         if status == seerr_api.REQUEST_PENDING:
@@ -810,12 +986,20 @@ async def _answer_request(item: Any, request_id: int, config: Config) -> str:
                 status = await request_status(client, request_id, row)
             else:
                 ours, status = True, seerr_api.REQUEST_APPROVED
+        elif status == seerr_api.REQUEST_FAILED:
+            try:
+                await client.retry(request_id)
+            except DeliveryError as exc:
+                if exc.status not in (404, 409):
+                    raise
+                # Somebody retried or removed it between the two calls.
+                status = await request_status(client, request_id, row)
+            else:
+                asked_again = True
     except DeliveryError as exc:
-        if _is_outage(exc):
-            return await _retry_later(item, str(exc))
-        _retries.pop(item.id, None)
+        if exc.again:
+            return await _retry_later(item, exc, SEERR, unlimited=True)
         return await _failed(item, SEERR, str(exc))
-    _retries.pop(item.id, None)
     if status == seerr_api.REQUEST_PENDING:
         return await _failed(item, SEERR, "Seerr would not approve the request, and it is still pending there")
 
@@ -828,15 +1012,65 @@ async def _answer_request(item: Any, request_id: int, config: Config) -> str:
             await session.execute(_claimed(item.id).values(
                 status=ItemStatus.REJECTED, error_message=reason[0].upper() + reason[1:],
                 reviewed_at=datetime.now(timezone.utc), reasons=_with_reasons(row, [reason]),
+                **retry.CLEARED,
             ))
             await session.commit()
         _emit(events.DECLINED, item, SEERR, remote_id=str(request_id), reason=reason)
         log.info("Item %d ('%s'): %s", item.id, item.title, reason)
         return DECIDED_ELSEWHERE
-    note = "its Seerr request was approved" if ours else _APPROVED_IN_SEERR
+    note = "its Seerr request was approved" if ours else _ASKED_AGAIN if asked_again else _APPROVED_IN_SEERR
     # Not this item's making: the request was there first, so a later
     # rejection takes nothing back from Seerr.
-    return await _record_handed(item, row, SEERR, Handed(remote_id=request_id), [note])
+    return await _record_handed(item, row, SEERR, Handed(remote_id=request_id, asked_again=asked_again), [note])
+
+
+_ASKED_AGAIN = "Seerr had failed to hand its request on, and was asked again"
+#: The wait after each time Seerr is asked again to hand a failed request on.
+#: The first is asked at once, and a person is told when the last wait is over.
+_SEERR_WAITS = (timedelta(hours=1), timedelta(hours=6), timedelta(minutes=15))
+
+
+def _asked_again(tries: int) -> dict[str, Any]:
+    """The retry columns once Seerr was asked again, after ``tries`` earlier times."""
+    return {"retry_count": tries + 1, "retry_after": retry.now() + _SEERR_WAITS[tries]}
+
+
+async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
+    """Have Seerr hand a FAILED request on again, when it is time. What is left of ``state`` after it.
+
+    Three times, with the waits of ``_SEERR_WAITS``; then the failure stands
+    and a person is told. Raises ``DeliveryError`` when Seerr cannot be asked,
+    which counts as no try.
+    """
+    async with async_session() as session:
+        item = await session.get(MediaItem, download.media_item_id)
+    tries = getattr(item, "retry_count", None) or 0
+    after = getattr(item, "retry_after", None)
+    if item is None or item.status != ItemStatus.DOWNLOADING or (after is not None and after > retry.now()):
+        return RemoteState()
+    if tries >= len(_SEERR_WAITS):
+        return replace(state, problem=(
+            f"{state.problem}, and asking it again {tries} times did not help. "
+            "Look at the request in Seerr, then approve the item again"
+        ))
+    try:
+        await client_for(SEERR).retry(state.failed_request)
+    except DeliveryError as exc:
+        if exc.again:
+            raise
+        if exc.status == 409:
+            # It is not failed any more: the next check reads what it is.
+            return RemoteState()
+        return replace(state, problem=f"{state.problem}, and it could not be asked again: {exc}")
+    async with async_session() as session:
+        await session.execute(
+            update(MediaItem)
+            .where(MediaItem.id == item.id, MediaItem.status == ItemStatus.DOWNLOADING)
+            .values(reasons=_with_reasons(item, [_ASKED_AGAIN]), **_asked_again(tries))
+        )
+        await session.commit()
+    log.info("Item %d: %s (%d of %d)", item.id, _ASKED_AGAIN, tries + 1, len(_SEERR_WAITS))
+    return RemoteState()
 
 
 _GONE = "Its Seerr request was already gone from Seerr."
@@ -959,6 +1193,7 @@ async def _reflect(
         else:
             held = list(approvable)
             values = {"status": ItemStatus.APPROVED, "error_message": None}
+        values.update(retry.CLEARED)
         moved = await session.execute(
             update(MediaItem)
             .where(MediaItem.id == item_id, MediaItem.status.in_(held))
@@ -995,8 +1230,8 @@ _ABREQ_DELETED_HERE = (
     "asked for again in AudioBookRequest"
 )
 _ABREQ_NOTHING = (
-    "AudioBookRequest found no release it would download, or was already searching for the book; "
-    "the request still waits there. Approve the item again to ask again"
+    "AudioBookRequest found no release it would download, or was already searching for the book, "
+    "and the request still waits there"
 )
 
 
@@ -1039,8 +1274,9 @@ async def _answer_abreq(item: Any, asin: str, config: Config) -> str:
     one already downloaded there is recorded as handed over, with nothing
     sent. Otherwise AudioBookRequest is asked to download it, and the book
     is read again, because that call answers the same whether a release was
-    grabbed or none was found. A book still not downloaded goes back to a
-    person.
+    grabbed or none was found. A book with no release yet answers
+    ``NO_MATCH`` and is asked for again once a day (``no_release``); one whose
+    download failed there goes back to a person.
     """
     client = client_for(ABREQ, config)
     if client is None:
@@ -1068,11 +1304,9 @@ async def _answer_abreq(item: Any, asin: str, config: Config) -> str:
             else:
                 entry = await client.entry(asin)
     except DeliveryError as exc:
-        if _is_outage(exc):
-            return await _retry_later(item, str(exc), ABREQ)
-        _retries.pop(item.id, None)
+        if exc.again:
+            return await _retry_later(item, exc, ABREQ, unlimited=True)
         return await _failed(item, ABREQ, str(exc))
-    _retries.pop(item.id, None)
 
     if entry is None:
         reason = _ABREQ_DELETED_HERE if deleted_here(row) else _ABREQ_REMOVED
@@ -1080,15 +1314,17 @@ async def _answer_abreq(item: Any, asin: str, config: Config) -> str:
             await session.execute(_claimed(item.id).values(
                 status=ItemStatus.REJECTED, error_message=reason[0].upper() + reason[1:],
                 reviewed_at=datetime.now(timezone.utc), reasons=_with_reasons(row, [reason]),
+                **retry.CLEARED,
             ))
             await session.commit()
         _emit(events.DECLINED, item, ABREQ, remote_id=asin, reason=reason)
         log.info("Item %d ('%s'): %s", item.id, item.title, reason)
         return DECIDED_ELSEWHERE
     if not abreq_api.fulfilled(entry):
+        if refused is not None:
+            return await _not_now(item, ABREQ, refused)
         said = str(entry.get("download_error") or "").strip()
-        problem = str(refused) if refused is not None else (said[:200] if said else _ABREQ_NOTHING)
-        return await _failed(item, ABREQ, problem)
+        return await _failed(item, ABREQ, said[:200]) if said else NO_MATCH
     note = "AudioBookRequest started the download" if ours else _ABREQ_DOWNLOADED_THERE
     # Never this item's making to undo: AudioBookRequest cannot take a download back.
     return await _record_handed(item, row, ABREQ, Handed(remote_id=asin), [note])
@@ -1215,6 +1451,9 @@ class RemoteState:
     problem: str | None = None
     #: The problem is a refusal by a person at the target, not a failure.
     declined: bool = False
+    #: Seerr's id of the request when the problem is that Seerr failed to hand
+    #: it on: Seerr can be asked to do that again (``ask_seerr_again``).
+    failed_request: Any = None
 
 
 async def _radarr_state(client: RadarrClient, download: Any, item: Any, tmdb_id: int | None) -> RemoteState:
@@ -1262,7 +1501,10 @@ async def _seerr_state(client: SeerrClient, download: Any, item: Any, tmdb_id: i
         if ours.get("status") == seerr_api.REQUEST_DECLINED:
             return RemoteState(problem="the request was declined in Seerr", declined=True)
         if ours.get("status") == seerr_api.REQUEST_FAILED:
-            return RemoteState(problem="Seerr could not hand the request on to its own download service")
+            return RemoteState(
+                problem="Seerr could not hand the request on to its own download service",
+                failed_request=ours["id"],
+            )
     elif not _open_requests(info):
         return RemoteState(problem="Seerr has no open request for it any more", declined=True)
     return RemoteState()
@@ -1361,7 +1603,7 @@ async def stalled(download: Any, state: RemoteState) -> None:
     Only while the item is still the live delivery it was: a rejection that
     landed in the meantime stands.
     """
-    target = download.delivery_target
+    target = download.delivery_target or QBITTORRENT
     message = f"{LABELS[target]}: {state.problem}"
     async with async_session() as session:
         item = await session.get(MediaItem, download.media_item_id)
@@ -1385,7 +1627,7 @@ async def stalled(download: Any, state: RemoteState) -> None:
         moved = await session.execute(
             update(MediaItem)
             .where(MediaItem.id == download.media_item_id, MediaItem.status == ItemStatus.DOWNLOADING)
-            .values(**values)
+            .values(**values, **retry.CLEARED)
             .returning(MediaItem.id)
         )
         held = moved.scalar_one_or_none() is not None
@@ -1440,6 +1682,32 @@ def _said(note: str, label: str) -> str:
     return f"Dry run: {label} was not told. Live, this would say: {note}"
 
 
+async def _cancelled(note: str, label: str, cancel: Awaitable[int]) -> TakenBack:
+    """``note``, with what became of the downloads the target was running for it."""
+    try:
+        count = await cancel
+    except DeliveryError as exc:
+        log.warning("Could not cancel the downloads of a rejected delivery at %s: %s", label, exc)
+        return TakenBack(
+            f"{_said(note, label)} Its running download could not be cancelled: {exc}. Cancel it in {label}.",
+            failed=True,
+        )
+    return TakenBack(_said(f"{note} Its running download was cancelled." if count else note, label))
+
+
+async def _entry_of(item_id: int, target: str) -> Any:
+    """The id at the target of the entry a hand-over may have added without hearing back (`_mark`), or None."""
+    async with async_session() as session:
+        tmdb_id = (
+            await session.execute(select(ContentCheck.tmdb_id).where(ContentCheck.media_item_id == item_id))
+        ).scalar_one_or_none()
+    client = client_for(target)
+    if not tmdb_id or client is None:
+        return None
+    found = await client.find(tmdb_id if target == RADARR else await _tvdb_id(tmdb_id))
+    return found["id"] if found else None
+
+
 async def withdraw(
     target: str | None,
     remote_id: str | None,
@@ -1450,7 +1718,8 @@ async def withdraw(
     """Take back what delivering a now-rejected item made, or None when there is nothing to say.
 
     Radarr and Sonarr are told to stop monitoring it: a PUT with ``monitored``
-    false, which deletes no file and no entry. A Seerr request is deleted
+    false, which deletes no file and no entry. What they are downloading for
+    it is cancelled. A Seerr request is deleted
     while it is still pending. Only what this item's own delivery made: an
     entry or a request that was there before is left as it is. In Sonarr
     that goes flag by flag (``changes``): the seasons this delivery turned
@@ -1478,7 +1747,10 @@ async def withdraw(
             if movie is None:
                 return None
             await client.set_monitored(movie, False)
-            return TakenBack(_said("Radarr no longer monitors it; its entry and files are untouched.", label))
+            return await _cancelled(
+                "Radarr no longer monitors it; its entry and files are untouched.", label,
+                client.cancel_downloads(movie["id"]),
+            )
         if target == SONARR:
             series = await client.get(remote_id)
             if series is None:
@@ -1488,12 +1760,11 @@ async def withdraw(
             if not seasons and not series_too:
                 return TakenBack("Sonarr had it before this item did, so it is left as it is there.")
             await client.unmonitor(series, seasons, series_too=series_too)
-            if series_too:
-                return TakenBack(_said("Sonarr no longer monitors it; its entry and files are untouched.", label))
-            return TakenBack(_said(
+            note = "Sonarr no longer monitors it; its entry and files are untouched." if series_too else (
                 f"Sonarr no longer monitors {_season_words(seasons)} of it. The series was monitored "
-                "before this item and stays so; nothing was deleted.", label,
-            ))
+                "before this item and stays so; nothing was deleted."
+            )
+            return await _cancelled(note, label, client.cancel_downloads(series["id"], seasons))
         request = await client.get_request(remote_id)
         if request is None:
             return None
@@ -1520,6 +1791,14 @@ async def take_back(
     told still holds the title: that is a ``delivery_failed`` event, which
     notifies.
     """
+    if target in (RADARR, SONARR) and created and not remote_id:
+        try:
+            remote_id = await _entry_of(item_id, target)
+        except DeliveryError as exc:
+            taken = TakenBack(f"{LABELS[target]} could not be told, and may still have it: {exc}.", failed=True)
+            await _note_taken_back(item_id, taken, target, None)
+            return taken
+        remote_id = str(remote_id) if remote_id is not None else None
     taken = await withdraw(target, remote_id, created, changes)
     if taken is None:
         return None
@@ -1583,6 +1862,7 @@ async def in_library(item: Any, tmdb_id: int, config: Config | None = None) -> b
 # --- what a person is shown -------------------------------------------------
 
 _STATES = {
+    DownloadStatus.PENDING: "it did not answer yet, and is tried again",
     DownloadStatus.DOWNLOADING: "it has the title and is fetching it",
     DownloadStatus.COMPLETED: "the files are there",
     DownloadStatus.ERROR: "it will not finish",

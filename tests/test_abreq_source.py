@@ -52,6 +52,7 @@ from vettarr import (
     events,
     ingest,
     pipeline,
+    retry,
     review,
     scheduler,
     search_jobs,
@@ -156,8 +157,10 @@ class SourceCase(unittest.TestCase):
             mock.patch.object(
                 delivery, "client_for", lambda target, config=None: self.client if target == "abreq" else None,
             ),
-            mock.patch.object(delivery, "_clock", lambda: self.now[0]),
-            mock.patch.dict(delivery._retries, clear=True),
+            # The real time, moved by however far a test turned `self.now` on.
+            mock.patch.object(
+                retry, "now", lambda: datetime.now(timezone.utc) + timedelta(seconds=self.now[0] - 1000.0),
+            ),
             mock.patch.object(ingest, "_insert", insert),
             mock.patch.object(ingest, "TORRENTS_DIR", self.data / "torrents"),
             mock.patch.object(pipeline, "check_book", self.check_book),
@@ -481,7 +484,7 @@ class PolicyTests(SourceCase):
     def test_no_release_comes_back_to_a_person_and_a_second_approval_asks_again(self) -> None:
         item = self.taken()
         self.work()
-        self.assertEqual(item.status, ItemStatus.ERROR)
+        self.assertEqual(item.status, ItemStatus.NO_MATCH)
         self.assertIn("found no release", item.error_message)
         self.assertEqual(len(self.grabs()), 1)
         self.abr.releases.add(BOOK)
@@ -494,7 +497,7 @@ class PolicyTests(SourceCase):
         # running), and that search grabbed the book after.
         item = self.taken()
         self.work()
-        self.assertEqual(item.status, ItemStatus.ERROR)
+        self.assertEqual(item.status, ItemStatus.NO_MATCH)
         self.abr.books[BOOK]["downloaded"] = True
         self.assertEqual(self.poll().reflected, 1)
         self.assertEqual((item.status, item.error_message), (ItemStatus.APPROVED, None))
@@ -512,6 +515,8 @@ class PolicyTests(SourceCase):
                 asin = OTHER if said == "Indexer said no" else "B0CCCCCC33"
                 setup()
                 item = self.taken(asin)
+                # ABR answers a refused grab with a 500, so it is asked a few times before a person is.
+                item.retry_count = retry.TRIES - 1
                 self.work()
                 self.assertEqual(item.status, ItemStatus.ERROR)
                 self.assertIn(said, item.error_message)
@@ -531,7 +536,8 @@ class PolicyTests(SourceCase):
         self.work()
         self.assertEqual(item.status, ItemStatus.APPROVED)
         self.assertIn("AudioBookRequest could not be told yet", item.error_message)
-        self.assertEqual(delivery.held_back(), [item.id])
+        self.assertGreater(item.retry_after, retry.now())
+        self.assertEqual(self.work(), [])
         self.abr.down = None
         self.now[0] += 31
         self.work()

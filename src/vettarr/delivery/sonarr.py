@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from vettarr.delivery.http import Api, DeliveryError, arr_profile_id, arr_version
+from vettarr.delivery.http import Api, DeliveryError, arr_cancel, arr_profile_id, arr_queue, arr_version
 
 
 def season_numbers(series: dict[str, Any]) -> list[int]:
@@ -116,13 +116,15 @@ class SonarrClient:
         return await self._api.request("GET", f"/api/v3/series/{series_id}", missing_ok=True)
 
     async def monitor(self, series: dict[str, Any], seasons: list[int] | None) -> None:
-        """Turn monitoring on for the series and the wanted seasons, and search them."""
+        """Turn monitoring on for the series and the wanted seasons."""
         await self._api.request(
             "PUT", f"/api/v3/series/{series['id']}",
             json={**series, "monitored": True, "seasons": _with_seasons(series, seasons, True)},
         )
+
+    async def search(self, series_id: int | str) -> None:
         await self._api.request(
-            "POST", "/api/v3/command", json={"name": "SeriesSearch", "seriesId": series["id"]},
+            "POST", "/api/v3/command", json={"name": "SeriesSearch", "seriesId": int(series_id)},
         )
 
     async def unmonitor(
@@ -137,6 +139,23 @@ class SonarrClient:
         if series_too:
             body["monitored"] = False
         await self._api.request("PUT", f"/api/v3/series/{series['id']}", json=body)
+
+    async def cancel_downloads(self, series_id: int | str, seasons: list[int]) -> int:
+        """Cancel what Sonarr is downloading for the named seasons. How many episodes that was.
+
+        A pack is a row an episode, all with one ``downloadId``, and leaves
+        as a whole. One that also brings another season stays, and so does a
+        download Sonarr could not place in a season.
+        """
+        rows = await arr_queue(self._api, "seriesId", series_id)
+
+        def download(row: dict[str, Any]) -> Any:
+            return row.get("downloadId") or row["id"]
+
+        others = {download(row) for row in rows if row.get("seasonNumber") not in seasons}
+        ours = [row for row in rows if download(row) not in others]
+        await arr_cancel(self._api, ours)
+        return len(ours)
 
     async def has_tvdb_id(self, tvdb_id: int, seasons: list[int] | None = None) -> bool | None:
         """True when Sonarr holds the wanted seasons with their files, False when not.

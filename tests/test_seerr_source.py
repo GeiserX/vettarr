@@ -53,6 +53,7 @@ from vettarr import (
     events,
     ingest,
     pipeline,
+    retry,
     review,
     scheduler,
     search_jobs,
@@ -229,8 +230,10 @@ class SourceCase(unittest.TestCase):
             mock.patch.object(
                 delivery, "client_for", lambda target, config=None: self.client if target == "seerr" else None,
             ),
-            mock.patch.object(delivery, "_clock", lambda: self.now[0]),
-            mock.patch.dict(delivery._retries, clear=True),
+            # The real time, moved by however far a test turned `self.now` on.
+            mock.patch.object(
+                retry, "now", lambda: datetime.now(timezone.utc) + timedelta(seconds=self.now[0] - 1000.0),
+            ),
             mock.patch.object(ingest, "_insert", insert),
             mock.patch.object(ingest, "resolve_id", self.resolve_id),
             mock.patch.object(ingest, "TORRENTS_DIR", self.data / "torrents"),
@@ -536,6 +539,12 @@ class WebhookUpdateTests(HookCase):
         request_id, item = self.approved()
         self.seerr.set_request(request_id, fakes.REQUEST_FAILED)
         drain()
+        # Seerr is asked again first; the call after the last of those is a person's.
+        self.send(default_payload("MEDIA_FAILED", request_id=request_id))
+        self.assertEqual((item.status, self.status(request_id)), (ItemStatus.DOWNLOADING, fakes.REQUEST_APPROVED))
+        self.assertEqual(drain(), [])
+        self.seerr.set_request(request_id, fakes.REQUEST_FAILED)
+        item.retry_count, item.retry_after = len(delivery._SEERR_WAITS), None
         self.send(default_payload("MEDIA_FAILED", request_id=request_id))
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assertIn("could not hand the request on", item.error_message)
@@ -1020,20 +1029,20 @@ class SeerrDownTests(SourceCase):
             [(kind, p.get("retrying")) for kind, _id, p in drain()], [(events.DELIVERY_FAILED, True)],
         )
         # Not asked again every two seconds: the worker leaves it for 30 s...
-        self.assertEqual(delivery.held_back(), [item.id])
+        self.assertGreater(item.retry_after, retry.now())
         self.assertEqual(self.work(), [])
-        self.now[0] += delivery.RETRY_FIRST_SECONDS + 1
+        self.now[0] += retry.FIRST_SECONDS + 1
         self.assertEqual(len(self.work()), 1)
         # ...then for 60, and says so once an outage, not once a try.
         self.assertEqual(drain(), [])
-        self.now[0] += delivery.RETRY_FIRST_SECONDS + 1
+        self.now[0] += retry.FIRST_SECONDS + 1
         self.assertEqual(self.work(), [])
-        self.now[0] += delivery.RETRY_FIRST_SECONDS
+        self.now[0] += retry.FIRST_SECONDS
         self.seerr.down = None
         self.assertEqual(len(self.work()), 1)
         self.assertEqual((item.status, self.status(request_id)), (ItemStatus.DOWNLOADING, fakes.REQUEST_APPROVED))
         self.assertIsNone(item.error_message)
-        self.assertEqual(delivery.held_back(), [])
+        self.assertEqual((item.retry_count, item.retry_after), (None, None))
         self.assert_download_client_untouched()
 
     def test_the_wait_between_tries_stops_growing_at_half_an_hour(self) -> None:
@@ -1042,10 +1051,11 @@ class SeerrDownTests(SourceCase):
         waits = []
         for _ in range(9):
             self.assertEqual(len(self.work()), 1)
-            waits.append(delivery._retries[item.id][1] - self.now[0])
-            self.now[0] = delivery._retries[item.id][1] + 1
+            wait = (item.retry_after - retry.now()).total_seconds()
+            waits.append(float(round(wait)))
+            self.now[0] += wait + 1
         self.assertEqual(waits[:4], [30.0, 60.0, 120.0, 240.0])
-        self.assertEqual(waits[-1], delivery.RETRY_MAX_SECONDS)
+        self.assertEqual(waits[-1], retry.MAX_SECONDS)
         self.assertEqual(item.status, ItemStatus.APPROVED)
 
     def test_a_server_error_is_an_outage_too(self) -> None:
@@ -1053,7 +1063,7 @@ class SeerrDownTests(SourceCase):
         with mock.patch.object(self.seerr, "route", lambda *a: httpx.Response(502, json={"message": "Bad Gateway"})):
             self.work()
         self.assertEqual(item.status, ItemStatus.APPROVED)
-        self.assertEqual(delivery.held_back(), [item.id])
+        self.assertGreater(item.retry_after, retry.now())
 
     def test_a_refused_key_needs_a_person_and_the_request_stays_pending(self) -> None:
         request_id = self.ask()
@@ -1062,7 +1072,7 @@ class SeerrDownTests(SourceCase):
         self.work()
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assertIn("refused the API key", item.error_message)
-        self.assertEqual(delivery.held_back(), [])
+        self.assertEqual((item.retry_count, item.retry_after), (None, None))
         self.assertEqual(self.status(request_id), fakes.REQUEST_PENDING)
         # Once the key is right, the reviewer's approve goes through.
         self.seerr.accepts = API_KEY
@@ -1283,12 +1293,12 @@ class ProxyNotFoundTests(HookCase):
             self.work()
         # Not "removed in Seerr": the request is still there, and still pending.
         self.assertEqual(item.status, ItemStatus.APPROVED)
-        self.assertEqual(delivery.held_back(), [item.id])
+        self.assertGreater(item.retry_after, retry.now())
         self.assertEqual(self.reasons(item), [])
         self.assertEqual(self.status(request_id), fakes.REQUEST_PENDING)
         # Seerr is back: the poll declines nothing, and the retry approves.
         self.assertEqual(self.poll().declined, 0)
-        self.now[0] += delivery.RETRY_FIRST_SECONDS + 1
+        self.now[0] += retry.FIRST_SECONDS + 1
         self.work()
         self.assertEqual([c.path for c in self.decisions()], [f"/api/v1/request/{request_id}/approve"])
         self.assertEqual((item.status, self.status(request_id)), (ItemStatus.DOWNLOADING, fakes.REQUEST_APPROVED))

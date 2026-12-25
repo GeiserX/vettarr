@@ -7,6 +7,8 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from urllib.parse import parse_qs, urlparse
@@ -16,10 +18,22 @@ import httpx
 from vettarr import bencode, dryrun
 from vettarr.config import settings
 from vettarr.models import MediaType
+from vettarr.retry import HandoverError, failure_of, parse_retry_after, temporary
 from vettarr.searcher.providers import shown
 
 log = logging.getLogger(__name__)
 _ADD_LOCK = asyncio.Lock()
+_NAME = "qBittorrent"
+
+#: Told the info hash of a torrent, and whether the client held it already,
+#: right before it is added. The search worker writes both down there: an add
+#: whose answer is lost, or a stop right after it, then leaves the item with
+#: the torrent to look for, and not with a second search.
+before_add: ContextVar[Callable[[str, bool], Awaitable[None]] | None] = ContextVar("before_add", default=None)
+
+
+class BrokenTorrent(Exception):
+    """The client holds the torrent in a state it does not leave by itself, short of 100%."""
 
 
 @dataclass(frozen=True)
@@ -249,7 +263,10 @@ class QBittorrentClient:
             ):
                 self._authenticated = True
             else:
-                raise RuntimeError(f"qBittorrent login failed: HTTP {resp.status_code}")
+                raise HandoverError(
+                    f"qBittorrent login failed: HTTP {resp.status_code}", again=temporary(resp.status_code),
+                    retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+                )
 
     async def _request(
         self,
@@ -269,6 +286,62 @@ class QBittorrentClient:
             self._authenticated = False
             await self._login()
             return await self._request(method, path, retry=False, **kwargs)
+        return resp
+
+    async def _ask(self, method: str, path: str, **kwargs) -> httpx.Response:
+        """``_request`` for an add: an outage is a ``HandoverError``, never an answer that reads as "not there"."""
+        try:
+            resp = await self._request(method, path, **kwargs)
+        except httpx.TransportError as exc:
+            raise failure_of(_NAME, exc) from None
+        self._raise_for_outage(resp)
+        return resp
+
+    @staticmethod
+    def _raise_for_outage(resp: httpx.Response) -> None:
+        if temporary(resp.status_code):
+            raise HandoverError(
+                f"{_NAME} answered HTTP {resp.status_code}", again=True,
+                retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+            )
+
+    async def _sign_in(self) -> None:
+        try:
+            await self._login()
+        except httpx.TransportError as exc:
+            raise failure_of(_NAME, exc) from None
+
+    async def _send_add(self, info_hash: str | None, held_before: bool, **kwargs) -> httpx.Response | None:
+        """POST the add. None when its answer was lost and the torrent is there all the same.
+
+        A lost answer says nothing about the add, so the client is asked once
+        for the hash. Not there (or still silent): the add is tried again
+        later, which looks for the hash first. With no hash there is nothing
+        to look for, and adding again could download it twice, so that comes
+        back to a person, unless the client was never reached at all.
+        """
+        note = before_add.get()
+        if note is not None and info_hash and not dryrun.active():
+            await note(info_hash, held_before)
+        try:
+            resp = await self._request("POST", "/api/v2/torrents/add", **kwargs)
+        except httpx.TransportError as exc:
+            problem = failure_of(_NAME, exc)
+            if info_hash:
+                try:
+                    there = await self._torrent_exists(info_hash)
+                except HandoverError:
+                    there = False
+                if there:
+                    log.info("qBittorrent holds %s; the answer to its add was lost", info_hash)
+                    return None
+            elif not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                raise HandoverError(
+                    f"{problem} after it was sent a link, so the torrent may be there. "
+                    "Look in qBittorrent before you approve it again", again=False,
+                ) from None
+            raise problem from None
+        self._raise_for_outage(resp)
         return resp
 
     async def _fetch_torrent_file(self, url: str) -> bytes | None:
@@ -310,14 +383,21 @@ class QBittorrentClient:
             return None
         return info_hash if await self._torrent_exists(info_hash) else None
 
+    async def holds(self, info_hash: str) -> bool:
+        """Whether the client holds this torrent. ``HandoverError`` when it cannot say."""
+        await self._sign_in()
+        return await self._torrent_exists(info_hash)
+
     async def _torrent_exists(self, info_hash: str) -> bool:
-        resp = await self._request(
+        resp = await self._ask(
             "GET",
             "/api/v2/torrents/info",
             params={"hashes": info_hash},
         )
         if not resp.is_success:
-            return False
+            # Not an answer to the question: read as "not there", it would
+            # call a torrent the client already held this item's own.
+            raise HandoverError(f"{_NAME} answered HTTP {resp.status_code}", again=False)
         try:
             torrents = resp.json()
         except json.JSONDecodeError:
@@ -352,9 +432,13 @@ class QBittorrentClient:
         )
         for _ in range(30):
             await asyncio.sleep(0.5)
-            resp = await self._request(
-                "GET", "/api/v2/torrents/info", params=params
-            )
+            try:
+                resp = await self._request(
+                    "GET", "/api/v2/torrents/info", params=params
+                )
+            except httpx.TransportError:
+                # The add was accepted: a silence now is no reason to add it again.
+                continue
             if not resp.is_success:
                 continue
             torrents = resp.json()
@@ -384,7 +468,7 @@ class QBittorrentClient:
         download_url: str | None = None,
         expected_title: str | None = None,
     ) -> AddOutcome | None:
-        await self._login()
+        await self._sign_in()
         # A reject a few seconds from now must see this torrent.
         self._paths_cache = None
 
@@ -429,7 +513,7 @@ class QBittorrentClient:
             # instead: one full list, on the rare path only.
             held_before = bool(info_hash) and await self._torrent_exists(info_hash)
             if not info_hash:
-                before_resp = await self._request("GET", "/api/v2/torrents/info")
+                before_resp = await self._ask("GET", "/api/v2/torrents/info")
                 if not before_resp.is_success:
                     log.error("Cannot verify pending URL torrent: baseline request failed")
                     return None
@@ -454,7 +538,9 @@ class QBittorrentClient:
                         )
                         return AddOutcome(hash=existing_hash, created=False)
 
-            resp = await self._request("POST", "/api/v2/torrents/add", data=data)
+            resp = await self._send_add(info_hash, held_before, data=data)
+            if resp is None:
+                return AddOutcome(hash=info_hash, created=not held_before)
             if _add_was_accepted(resp):
                 log.info("Torrent added to qBittorrent (category=%s)", category)
                 added = _added_torrent_hash(resp) or info_hash
@@ -517,7 +603,7 @@ class QBittorrentClient:
         media_type: MediaType,
     ) -> AddOutcome | None:
         """Add a .torrent file (raw bytes) to qBittorrent."""
-        await self._login()
+        await self._sign_in()
         self._paths_cache = None
 
         category = category_for(media_type)
@@ -537,9 +623,9 @@ class QBittorrentClient:
             info_hash = await asyncio.to_thread(torrent_info_hash, torrent_data)
             held_before = info_hash is None or await self._torrent_exists(info_hash)
 
-            resp = await self._request(
-                "POST", "/api/v2/torrents/add", files=files, data=data
-            )
+            resp = await self._send_add(info_hash, held_before, files=files, data=data)
+            if resp is None:
+                return AddOutcome(hash=info_hash, created=not held_before)
             if _add_was_accepted(resp):
                 log.info("Torrent file added to qBittorrent (category=%s)", category)
                 added = _added_torrent_hash(resp) or info_hash
@@ -603,6 +689,11 @@ class QBittorrentClient:
         return False
 
     async def get_torrent_progress(self, torrent_hash: str) -> float | None:
+        """How far the torrent is, or None when the client answers and does not hold it.
+
+        ``BrokenTorrent`` when it stopped short of the end. At 100% missing
+        files were moved away after the download, which is a finished one.
+        """
         await self._login()
         resp = await self._request(
             "GET",
@@ -612,7 +703,14 @@ class QBittorrentClient:
         resp.raise_for_status()
         data = resp.json()
         if data:
-            return data[0].get("progress", 0.0)
+            progress = data[0].get("progress", 0.0)
+            state = str(data[0].get("state", ""))
+            if state.lower() in _BROKEN_STATES and progress < 1.0:
+                raise BrokenTorrent(
+                    f"the torrent stopped at {progress:.0%} in state {state}. "
+                    "Look at it in qBittorrent, then approve the item again or reject it"
+                )
+            return progress
         return None
 
     async def list_all_names(self) -> list[tuple[str, str]]:

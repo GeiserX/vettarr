@@ -196,7 +196,7 @@ class SeerrClient:
         if not isinstance(about, dict) or not about.get("version"):
             raise DeliveryError(
                 f"Seerr answered 404 for request {request_id} and then did not answer as Seerr ({said}); "
-                "the request is not taken as removed"
+                "the request is not taken as removed", unanswered=True,
             )
         return await self._api.request("GET", path, missing_ok=True)
 
@@ -229,6 +229,10 @@ class SeerrClient:
     async def decline(self, request_id: int | str) -> None:
         """Decline a pending request, as the admin. 409 for one that is no longer pending, 404 for one that is gone."""
         await self._write("POST", f"/api/v1/request/{request_id}/decline")
+
+    async def retry(self, request_id: int | str) -> None:
+        """Have Seerr hand a FAILED request on again, as the admin. 409 for one that is not failed."""
+        await self._write("POST", f"/api/v1/request/{request_id}/retry")
 
     async def withdraw(self, request_id: int | str) -> None:
         """Delete a request, as the user who made it. Seerr allows that only while it is pending."""

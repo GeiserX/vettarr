@@ -12,21 +12,28 @@ from typing import Any
 import httpx
 
 from vettarr import dryrun
+from vettarr.retry import HandoverError, parse_retry_after, temporary
 
 TIMEOUT_SECONDS = 15.0
 _MESSAGE_LIMIT = 200
 
 
-class DeliveryError(Exception):
+class DeliveryError(HandoverError):
     """A delivery target said no, or could not be asked.
 
     ``status`` is the HTTP status, or None when there was no answer at all (a
-    timeout, a refused connection) or nothing was sent. ``str()`` is one line
-    a person reads.
+    timeout, a refused connection) or nothing was sent. ``unanswered`` tells
+    those two apart: only the first is worth asking again. ``str()`` is one
+    line a person reads.
     """
 
-    def __init__(self, message: str, status: int | None = None) -> None:
-        super().__init__(message)
+    def __init__(
+        self, message: str, status: int | None = None, *,
+        unanswered: bool = False, retry_after: float | None = None,
+    ) -> None:
+        super().__init__(
+            message, again=unanswered or (status is not None and temporary(status)), retry_after=retry_after,
+        )
         self.status = status
 
 
@@ -96,9 +103,11 @@ class Api:
                 **({"timeout": timeout} if timeout is not None else {}),
             )
         except httpx.TimeoutException:
-            raise DeliveryError(f"{self.name} did not answer in time") from None
+            raise DeliveryError(f"{self.name} did not answer in time", unanswered=True) from None
         except httpx.HTTPError as exc:
-            raise DeliveryError(f"{self.name} could not be reached ({type(exc).__name__})") from None
+            raise DeliveryError(
+                f"{self.name} could not be reached ({type(exc).__name__})", unanswered=True,
+            ) from None
         if resp.status_code == 404 and missing_ok:
             return None
         if resp.status_code == 401:
@@ -107,7 +116,7 @@ class Api:
             said = _upstream_message(resp)
             raise DeliveryError(
                 f"{self.name} answered HTTP {resp.status_code}" + (f": {said}" if said else ""),
-                resp.status_code,
+                resp.status_code, retry_after=parse_retry_after(resp.headers.get("Retry-After")),
             )
         if not resp.content:
             return None
@@ -139,6 +148,23 @@ async def arr_profile_id(api: Api, wanted: str | int | None) -> int:
         return int(name)
     known = ", ".join(sorted(str(p.get("name")) for p in profiles)) or "none"
     raise DeliveryError(f"{api.name} has no quality profile named {name!r}; it has: {known[:_MESSAGE_LIMIT]}")
+
+
+async def arr_queue(api: Api, field: str, entry_id: int | str) -> list[dict[str, Any]]:
+    """What Radarr or Sonarr is downloading for one entry. ``field`` is ``movieId`` or ``seriesId``."""
+    rows = await api.request("GET", "/api/v3/queue/details", params={field: entry_id}) or []
+    return [row for row in rows if isinstance(row, dict) and row.get("id") is not None]
+
+
+async def arr_cancel(api: Api, rows: list[dict[str, Any]]) -> None:
+    """Cancel downloads of the queue, in the download client too, with no search for another release.
+
+    The rows of one download leave together, so one that is gone already is no error.
+    """
+    for row in rows:
+        await api.request("DELETE", f"/api/v3/queue/{row['id']}", missing_ok=True, params={
+            "removeFromClient": "true", "blocklist": "false", "skipRedownload": "true",
+        })
 
 
 async def arr_version(api: Api) -> str:

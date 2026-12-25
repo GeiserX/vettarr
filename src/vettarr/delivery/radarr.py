@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from vettarr.delivery.http import Api, DeliveryError, arr_profile_id, arr_version
+from vettarr.delivery.http import Api, DeliveryError, arr_cancel, arr_profile_id, arr_queue, arr_version
 
 
 class RadarrClient:
@@ -68,6 +68,12 @@ class RadarrClient:
         await self._api.request(
             "POST", "/api/v3/command", json={"name": "MoviesSearch", "movieIds": [int(movie_id)]},
         )
+
+    async def cancel_downloads(self, movie_id: int | str) -> int:
+        """Cancel what Radarr is downloading for the movie. How many downloads that was."""
+        rows = await arr_queue(self._api, "movieId", movie_id)
+        await arr_cancel(self._api, rows)
+        return len(rows)
 
     async def has_tmdb_id(
         self, tmdb_id: int, media_type: str = "movie", titles: Iterable[str | None] = (),

@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Iterable
 
 from sqlalchemy import and_, or_, select, update
 
-from vettarr import delivery, dryrun, ingest
+from vettarr import delivery, dryrun, ingest, retry
 from vettarr.checker.policy import unread_torrent
 from vettarr.database import async_session
 from vettarr.models import (
@@ -167,6 +167,7 @@ def _approve_statement(item_ids: Iterable[int]):
             status=ItemStatus.APPROVED,
             reviewed_at=datetime.now(timezone.utc),
             error_message=None,
+            **retry.CLEARED,
         )
         .returning(MediaItem.id, MediaItem.title, MediaItem.media_type, MediaItem.origin_key)
     )
@@ -283,6 +284,7 @@ async def search(
 
     The query is the worker's: the season, never the quality, and no year for
     books. `/rescan` passes NO_MATCH as the only status it may claim from.
+    Not for a request of Seerr or AudioBookRequest: that app searches for it.
     """
     statuses = list(from_statuses)
     async with async_session() as session:
@@ -293,6 +295,11 @@ async def search(
             return SearchOutcome(
                 item_id=item_id, status=Status.FAILED,
                 message="This item has no title to search for.",
+            )
+        if delivery.request_kind(item.origin_key) is not None:
+            return SearchOutcome(
+                item_id=item_id, status=Status.FAILED,
+                message=delivery.grab_refusal(item.media_type, origin_key=item.origin_key),
             )
         if not search_service.has_search():
             # It could only fail: nothing is claimed, stored or changed.
@@ -351,6 +358,8 @@ async def search(
             .values(
                 status=final_status,
                 error_message=failure,
+                # Still no release: an approved item goes on being asked for every day.
+                **({} if final_status is ItemStatus.NO_MATCH else retry.CLEARED),
             )
         )
         await session.commit()
