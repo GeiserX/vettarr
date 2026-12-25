@@ -35,7 +35,7 @@ The screenshots show the demo data `vettarr demo-seed` writes.
 - **Reads posts by word lists, not code.** A group's card format is a list of words in `config.yaml`; scene release names are read out of the box.
 - **Decides by rules you write.** One signal, one operator, one value per rule: certification by country, IMDb parents-guide severity, TMDB genre and keyword, size, resolution, source, seeders, release group, book subject, whether it is already in your library, and more. Each rule says what a hit does: approve, hold for review, or reject.
 - **Shows its reasons.** Every decision is stored with the rules that made it. Shadow mode decides and records without acting, so you can watch it before trusting it, and the Policy page previews what a change would do to the last 200 items before you save.
-- **Delivers.** An approved item goes to qBittorrent (the exact torrent a post linked, or the best search result through Prowlarr or a tracker's own search), to Radarr or Sonarr, back to Seerr as an approval, or back to AudioBookRequest, which downloads the approved audiobook.
+- **Delivers.** An approved item goes to qBittorrent (the exact torrent a post linked, or the first search result that is the title it checked, through Prowlarr or a tracker's own search), to Radarr or Sonarr, back to Seerr as an approval, or back to AudioBookRequest, which downloads the approved audiobook.
 - **Works from a phone.** The web UI has an Inbox, a one-at-a-time Review with keys and swipes, an item page, Policy, Setup and Stats, in light and dark. The Telegram bot pushes each item that needs you, with the same actions.
 
 ## Quick start

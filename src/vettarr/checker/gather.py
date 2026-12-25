@@ -28,7 +28,7 @@ import httpx
 
 from vettarr import bencode, dryrun
 from vettarr.checker.book_client import BookVerdict
-from vettarr.checker.content_rules import identity_problem, identity_reason
+from vettarr.checker.content_rules import NAMED_BY_ID, identity_problem, identity_reason
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
     META_CERTIFICATIONS,
@@ -81,11 +81,16 @@ def _media_type(item: Any) -> str:
 # --- title metadata (TMDB) and the parents guide ----------------------------
 
 
+def _no_match(tmdb: TMDBResult | None, otherwise: str = "no TMDB match") -> dict[str, str]:
+    """Why there is no record: TMDB failed to answer, or it answered and had none."""
+    return missing("TMDB did not answer" if tmdb is not None and tmdb.lookup_failed else otherwise)
+
+
 def title_signals(tmdb: TMDBResult | None, *, tmdb_on: bool = True, today: date | None = None) -> dict[str, Any]:
     if not tmdb_on:
         return {name: unavailable("tmdb") for name in TITLE_SIGNALS}
     if tmdb is None or not tmdb.tmdb_id:
-        return {name: missing("no TMDB match") for name in TITLE_SIGNALS}
+        return {name: _no_match(tmdb) for name in TITLE_SIGNALS}
     return {
         "certification": dict(tmdb.certifications),
         **({META_CERTIFICATIONS: dict(tmdb.all_certifications)} if tmdb.all_certifications else {}),
@@ -116,7 +121,7 @@ def guide_signals(
     if not enabled:
         return {name: unavailable("imdb_guide") for name in GUIDE_SIGNALS}
     if tmdb is None or not tmdb.imdb_id:
-        return {name: missing("no TMDB match with an IMDb id") for name in GUIDE_SIGNALS}
+        return {name: _no_match(tmdb, "no TMDB match with an IMDb id") for name in GUIDE_SIGNALS}
     if guide is None or not guide.fetched:
         why = f"parents guide not fetched ({guide.error})" if guide and guide.error else "parents guide not fetched"
         return {name: missing(why) for name in GUIDE_SIGNALS}
@@ -153,6 +158,8 @@ def identity(tmdb: TMDBResult | None, item: Any) -> dict[str, Any] | None:
     """Whether the TMDB match is the title the post asked for; None without a match."""
     if tmdb is None or not tmdb.tmdb_id:
         return None
+    if tmdb.tmdb_id == getattr(item, "named_tmdb_id", None):
+        return {"ok": True, "text": NAMED_BY_ID}
     problem = identity_problem(tmdb, getattr(item, "title", None), getattr(item, "year", None))
     if problem:
         return {"ok": False, "text": problem}
@@ -352,8 +359,8 @@ def series_signals(
         out["episode_count"] = unavailable("tmdb")
         return out
     if tmdb is None or not tmdb.tmdb_id:
-        out["status"] = missing("no TMDB match")
-        out["episode_count"] = missing("no TMDB match")
+        out["status"] = _no_match(tmdb)
+        out["episode_count"] = _no_match(tmdb)
         return out
     status = (tmdb.status or "").lower().replace(" series", "").strip()
     out["status"] = [status] if status else missing("TMDB states no status")
@@ -433,6 +440,8 @@ def base_signals(
 
     media_type = _media_type(item)
     integrations = cfg.integrations
+    if not integrations.enabled("tmdb") and tmdb is not None and tmdb.lookup_failed:
+        tmdb = None  # switched off is not an outage
     snapshot: dict[str, Any] = {}
     if duplicate_of:
         snapshot[META_DUPLICATE] = duplicate_of
@@ -456,7 +465,7 @@ def base_signals(
     else:
         snapshot.update(book_signals(book, looked_up=book_looked_up))
     year = (tmdb.year if tmdb is not None and tmdb.year else None) or getattr(item, "year", None)
-    snapshot["year"] = year if year else missing("no year")
+    snapshot["year"] = year if year else _no_match(tmdb, "no year")
     snapshot.update(release_signals(item, cfg.release_words))
     snapshot.update(context_signals(item, cfg, now))
     return snapshot
@@ -662,7 +671,7 @@ async def costly_signals(
         if client is None and arr is None:
             return {"in_library": unavailable("jellyfin")}
         if tmdb is None or not tmdb.tmdb_id:
-            return {"in_library": missing("no TMDB id to look up")}
+            return {"in_library": _no_match(tmdb if integrations.enabled("tmdb") else None, "no TMDB id to look up")}
         answers: dict[str, bool | None] = {}
         if client is not None:
             answers["Jellyfin"] = await client.has_tmdb_id(
@@ -776,6 +785,7 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
     else:
         from vettarr import ingest
         from vettarr.searcher import providers
+        from vettarr.searcher.fits import episode_asked
         from vettarr.searcher.search_service import NO_SEARCH, SearchItem, search_for
 
         links = list(getattr(item, "external_links", None) or [])
@@ -790,6 +800,8 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
                     title=item.title, year=item.year, season=item.season, media_type=item.media_type,
                     tmdb_title=tmdb.title if tmdb else None,
                     tmdb_id=tmdb.tmdb_id if tmdb else None, imdb_id=tmdb.imdb_id if tmdb else None,
+                    tmdb_original_title=tmdb.original_title if tmdb else None,
+                    episode=episode_asked(item.season, getattr(item, "raw_text", None)),
                 ),
                 cfg,
             )

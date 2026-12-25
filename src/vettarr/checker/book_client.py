@@ -426,6 +426,7 @@ def _get_json(url: str) -> tuple[object | None, str | None]:
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
+        exc.close()  # it is the answer, with its connection
         # 403 and 429 mean back off: no retry, and no second source either.
         log.warning("Book lookup on %s: HTTP %s", host, exc.code)
         return None, f"http {exc.code}"

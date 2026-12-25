@@ -138,6 +138,9 @@ class _Result:
         self._rows = list(rows)
         self.rowcount = len(self._rows) if rowcount is None else rowcount
 
+    def __iter__(self):
+        return iter(self._rows)
+
     def all(self):
         return list(self._rows)
 
@@ -234,7 +237,9 @@ class FakeSession:
 
     def _select(self, statement):
         described = statement.column_descriptions
-        entity = described[0]["entity"]
+        entity = described[0].get("entity")
+        if entity is None:
+            return _Result([])  # A function, not a table: an advisory lock.
         if entity is Download and statement._setup_joins:
             # Recovery checks both status columns, even though they have the same name.
             [(target, on, _, _)] = statement._setup_joins

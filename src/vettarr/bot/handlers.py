@@ -776,11 +776,20 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if source is None:
         return
     user = update.effective_user
-    result = await ingest.ingest(source, incoming_from_bot(message, user.id if user else None))
+    incoming = incoming_from_bot(message, user.id if user else None)
+    try:
+        result = await ingest.ingest(source, incoming)
+    except ingest.TransferFailed as exc:
+        log.warning("Source %s: message %d was not read: %s", source.key, message.message_id, exc)
+        if chat.type == ChatType.PRIVATE:
+            await message.reply_text("Telegram did not hand over that file, so nothing was added. Please send it again.")
+        return
     if result.outcome == "added" and result.item_id is not None and getattr(message, "photo", None):
         await _keep_photo(message, result.item_id)
     reply = result.reply()
     if chat.type == ChatType.PRIVATE and reply:
+        if result.outcome == "added" and ingest.names_several(incoming.text):
+            reply += "\nOnly one item was made of this message. Send the others one at a time."
         await message.reply_text(reply)
 
 

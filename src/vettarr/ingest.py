@@ -40,7 +40,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -159,6 +159,35 @@ class Resolved:
     year: int | None = None
     media_type: MediaType = MediaType.UNKNOWN
     season: str | None = None
+    #: The TMDB id a link named, of the kind `media_type` says. None for a
+    #: title that was searched for: that is a match, not a name.
+    tmdb_id: int | None = None
+
+    def columns(self) -> dict:
+        """What of it the item's row takes; nothing without a title."""
+        if not self.title:
+            return {}
+        values: dict = {"title": self.title[:500], "year": self.year, "media_type": self.media_type}
+        if self.season:
+            values["season"] = self.season
+        if self.tmdb_id is not None:
+            values["named_tmdb_id"] = self.tmdb_id
+        return values
+
+
+class LookupFailed(Exception):
+    """A link this app reads got no answer this time. The text is what the item says."""
+
+
+class TransferFailed(Exception):
+    """Telegram did not hand over an attached ``.torrent``. Nothing of the message was read."""
+
+
+_LOOK_AGAIN = "A reviewer can send /reparse to the bot to try again."
+TMDB_SILENT = f"The link was not read: TMDB did not answer. {_LOOK_AGAIN}"
+TRACKER_SILENT = f"The link was not read: the tracker did not hand over its torrent. {_LOOK_AGAIN}"
+#: The ``error_message`` of an item kept for its link: a reparse resolves the link again.
+LINK_NOT_READ = frozenset({TMDB_SILENT, TRACKER_SILENT})
 
 
 @dataclass
@@ -167,9 +196,13 @@ class IngestResult:
     kind: str = "post"
     item_id: int | None = None
     title: str | None = None
+    #: Why the item it made could not be read yet.
+    problem: str | None = None
 
     def reply(self) -> str | None:
         """What the bot answers in a private chat; None says nothing."""
+        if self.problem:
+            return f"Kept in your inbox. {self.problem}"
         if self.outcome == "added":
             return f"Added: {self.title}" if self.title else "Added; reading it now."
         if self.outcome == "duplicate":
@@ -367,7 +400,11 @@ def _fold(text: str) -> str:
 
 
 async def _tmdb_get(path: str, **params: Any) -> dict | None:
-    """One TMDB call, or None when the tmdb integration is off or the call fails."""
+    """One TMDB call, or None when the tmdb integration is off or TMDB does not know what was asked.
+
+    Raises ``LookupFailed`` when TMDB gave no usable answer: that says
+    nothing about the title.
+    """
     api_key = settings.tmdb_api_key
     if not api_key:
         return None
@@ -378,11 +415,17 @@ async def _tmdb_get(path: str, **params: Any) -> dict | None:
             resp = await client.get(f"{_TMDB_BASE}{path}", params=params)
     except httpx.HTTPError as exc:
         log.warning("TMDB %s failed: %s", path, type(exc).__name__)
-        return None
+        raise LookupFailed(TMDB_SILENT) from None
     if resp.status_code != 200:
         log.warning("TMDB %s answered http %d", path, resp.status_code)
+        if resp.status_code in (401, 403, 429) or resp.status_code >= 500:
+            raise LookupFailed(TMDB_SILENT)
         return None
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        log.warning("TMDB %s answered with something that is not JSON", path)
+        raise LookupFailed(TMDB_SILENT) from None
 
 
 def _year_of(date_text: Any) -> int | None:
@@ -405,16 +448,16 @@ def _from_tmdb(result: dict, kind: str) -> Resolved:
 
 
 async def resolve_id(source: str, value: str) -> Resolved | None:
-    """The title an IMDb, TMDB or TVDB id names, through TMDB."""
+    """The title an IMDb, TMDB or TVDB id names, through TMDB, with its TMDB id."""
     if source in ("movie", "tv"):
         data = await _tmdb_get(f"/{source}/{value}")
-        return _from_tmdb(data, source) if data else None
+        return replace(_from_tmdb(data, source), tmdb_id=int(value)) if data else None
     data = await _tmdb_get(f"/find/{value}", external_source=f"{source}_id")
     if not data:
         return None
     for key, kind in (("movie_results", "movie"), ("tv_results", "tv")):
         if data.get(key):
-            return _from_tmdb(data[key][0], kind)
+            return replace(_from_tmdb(data[key][0], kind), tmdb_id=data[key][0].get("id"))
     return None
 
 
@@ -453,7 +496,10 @@ async def resolve_name(name: str, files: list[str] | None = None) -> Resolved:
     title, year, season = split_release_name(name)
     media_type = _type_from_name(name, season, files or [])
     if media_type == MediaType.UNKNOWN and title:
-        found = await resolve_title(f"{title} {year}" if year else title)
+        try:
+            found = await resolve_title(f"{title} {year}" if year else title)
+        except LookupFailed:
+            found = None
         if found is not None:
             media_type = found.media_type
     return Resolved(title=title, year=year, media_type=media_type, season=season)
@@ -504,14 +550,97 @@ async def _linked_torrent(urls: list[str]) -> bytes | None:
     return linked.data if linked else None
 
 
+async def _read_link(text: str) -> tuple[Kind, str, Resolved | None] | None:
+    """What the first link this app knows how to read stands for, as ``read`` says it.
+
+    None when the text holds no link. Raises ``LookupFailed`` when the link
+    is one it reads and nobody answered, and ``bencode.TooLarge`` for a
+    linked torrent over a limit.
+    """
+    if (link := _id_link(text)) is not None:
+        kind, value = link
+        if kind == "tvdb_slug":
+            resolved = await resolve_title(value.replace("-", " "))
+        else:
+            resolved = await resolve_id(kind, value)
+        return ("id_link", text, resolved) if resolved else ("post", text, None)
+    urls = _URL.findall(text)
+    if not urls:
+        return None
+    if _not_fetched(urls) is not None:
+        # Live names the item from the linked file; a dry run does not
+        # fetch it (`ingest` records that on the item).
+        return "tracker_link", text, None
+    data = await _linked_torrent(urls)
+    if not data:
+        from vettarr.searcher import providers
+
+        if providers.linked_torrent(settings.config.providers, urls) is not None:
+            raise LookupFailed(TRACKER_SILENT)
+    try:
+        name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
+    except bencode.TooLarge as exc:
+        exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
+        raise
+    if name:
+        return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
+    return "post", text, None
+
+
+async def _over_limit(text: str, exc: bencode.TooLarge) -> tuple[str, Resolved | None]:
+    """The raw text and the title of a post whose linked torrent is over a limit."""
+    raw = "\n".join(part for part in (exc.name, text) if part)
+    return raw, await resolve_name(exc.name) if exc.name else None
+
+
+async def read_link_again(text: str, *, source: str | None = None) -> dict:
+    """The columns a reparse writes on an item kept for its link (``LINK_NOT_READ``).
+
+    A ``status`` among them ends the reparse there: the link still got no
+    answer, or its torrent is a person's to decide. Without one the pipeline
+    reads the item on.
+    """
+    if has_release_structure(text, source=source):
+        return {}  # a format taught since reads the post itself, and that outranks a link
+    try:
+        found = await _read_link(text)
+    except LookupFailed as exc:
+        return {"status": ItemStatus.PARSE_FAILED, "error_message": str(exc)}
+    except bencode.TooLarge as exc:
+        raw_text, resolved = await _over_limit(text, exc)
+        return {
+            **(resolved.columns() if resolved is not None else {}),
+            "raw_text": raw_text, "status": ItemStatus.PENDING_REVIEW, "error_message": None,
+            "reasons": [unread_reason(str(exc)).to_json()], "external_links": _URL.findall(text),
+        }
+    if found is None:
+        return {}
+    kind, raw_text, resolved = found
+    if resolved is None:
+        # A dry run fetches nothing from a tracker, so it has nothing new to say.
+        return {"status": ItemStatus.PARSE_FAILED, "error_message": TRACKER_SILENT} if kind == "tracker_link" else {}
+    return {"raw_text": raw_text, **resolved.columns()}
+
+
+def names_several(text: str) -> bool:
+    """Whether a message holds two magnets, or two titles of one site. Only the first becomes an item."""
+    from vettarr.searcher import providers
+
+    linked = (providers.linked_torrent(settings.config.providers, [url]) for url in _URL.findall(text))
+    return len({found.download_url for found in linked if found}) > 1 or any(
+        # By the id, for one title is linked in several ways; a magnet has none.
+        len({tuple(g.lower() for g in m.groups() if g) or m.group(0).lower() for m in p.finditer(text)}) > 1
+        for p in (_MAGNET, _IMDB, _TMDB, _TVDB_ID, _TVDB_SLUG)
+    )
+
+
 async def read(
     text: str, torrent: bytes | None, *, private: bool = False, source: str | None = None,
 ) -> tuple[Kind, str, Resolved | None]:
     """What the message is: (kind, the raw text to store, what intake resolved).
 
     ``source`` is the key of the source the message came from: a post is
-    recognised by that source's formats. Raises ``bencode.TooLarge`` for a
-    linked torrent over a limit.
+    recognised by that source's formats. Raises what ``_read_link`` raises.
     """
     if torrent is not None:
         name, files = await asyncio.to_thread(torrent_name, torrent)
@@ -522,32 +651,15 @@ async def read(
         return "magnet", text, await resolve_name(name) if name else None
     if has_release_structure(text, source=source):
         return "post", text, None
-    if (link := _id_link(text)) is not None:
-        kind, value = link
-        if kind == "tvdb_slug":
-            resolved = await resolve_title(value.replace("-", " "))
-        else:
-            resolved = await resolve_id(kind, value)
-        return ("id_link", text, resolved) if resolved else ("post", text, None)
-    urls = _URL.findall(text)
-    if urls:
-        if _not_fetched(urls) is not None:
-            # Live names the item from the linked file; a dry run does not
-            # fetch it (`ingest` records that on the item).
-            return "tracker_link", text, None
-        data = await _linked_torrent(urls)
-        try:
-            name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
-        except bencode.TooLarge as exc:
-            exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
-            raise
-        if name:
-            return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
-        return "post", text, None
+    if (linked := await _read_link(text)) is not None:
+        return linked
     # A short line in a group chat is as often a note as a title; there it
     # takes a year to be read as one. In the bot's private chat it is a request.
     if _is_title_line(text) and (private or split_release_name(text)[1] is not None):
-        resolved = await resolve_title(text)
+        try:
+            resolved = await resolve_title(text)
+        except LookupFailed:
+            resolved = None
         if resolved is not None:
             return "title", text, resolved
     return "post", text, None
@@ -558,8 +670,9 @@ async def read(
 # ---------------------------------------------------------------------------
 
 _queue: asyncio.Queue[int] | None = None
-# The items `add` put on the queue in this process. The queue is in memory, so
-# an item that is not here and still waits for the pipeline is in no queue.
+# The items this process has in hand: on the queue, being worked on, or between
+# two tries. The queue is in memory, so an item that is not here and still waits
+# for the pipeline is in no queue.
 _added: set[int] = set()
 
 
@@ -568,6 +681,18 @@ def set_queue(queue: asyncio.Queue[int] | None) -> None:
     global _queue
     _queue = queue
     _added.clear()
+
+
+def enqueue(item_id: int) -> None:
+    """Hand an item to the pipeline, unless this process has it in hand already."""
+    if _queue is not None and item_id not in _added:
+        _added.add(item_id)
+        _queue.put_nowait(item_id)
+
+
+def release(item_id: int) -> None:
+    """The pipeline is done with the item: a poll may queue it again if it is still undecided."""
+    _added.discard(item_id)
 
 
 async def _existing(message: Incoming) -> int | None:
@@ -612,9 +737,8 @@ async def add(values: dict) -> int | None:
     item exists already, by its message or by its ``origin_key``.
     """
     item_id = await _insert(values)
-    if item_id is not None and _queue is not None:
-        _added.add(item_id)
-        _queue.put_nowait(item_id)
+    if item_id is not None:
+        enqueue(item_id)
     return item_id
 
 
@@ -629,7 +753,7 @@ async def add_again(item_id: int, status: ItemStatus) -> bool:
     this process did not queue was left by a process that is gone, or was
     written by one that has no pipeline (the web UI on its own). It starts
     again from the top, while it is still in ``status`` and no operation
-    holds it. An item this process queued itself is the pipeline's already,
+    holds it. An item this process has in hand is the pipeline's already,
     and is left alone; so is every item where there is no queue.
     """
     if _queue is None or item_id in _added:
@@ -644,8 +768,7 @@ async def add_again(item_id: int, status: ItemStatus) -> bool:
         found = moved.scalar_one_or_none() is not None
         await session.commit()
     if found:
-        _added.add(item_id)
-        _queue.put_nowait(item_id)
+        enqueue(item_id)
     return found
 
 
@@ -682,7 +805,11 @@ def _has_torrent(message: Incoming) -> bool:
 
 
 async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
-    """The message's ``.torrent``, and why it was not read when it is over a limit."""
+    """The message's ``.torrent``, and why it was not read when it is over a limit.
+
+    Raises ``TransferFailed`` when Telegram did not hand it over. What the
+    file is stays unknown then, so its caption must not stand in for it.
+    """
     if not _has_torrent(message):
         return None, None
     if message.document_size is not None and message.document_size > MAX_TORRENT_BYTES:
@@ -693,9 +820,10 @@ async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
         return None, None
     try:
         data = await message.fetch_document()
-    except Exception:
-        log.exception("Downloading the .torrent of message %d failed", message.message_id)
-        return None, None
+    except Exception as exc:
+        raise TransferFailed(f"the .torrent could not be downloaded ({type(exc).__name__})") from exc
+    if data is None:
+        raise TransferFailed("Telegram sent nothing for the .torrent")
     # Whoever posted the file chose every byte of it: anything that is not a
     # torrent with a name, however it fails to be one, is refused here. In a
     # thread: the largest takes about a second, and nothing else waits for it.
@@ -717,7 +845,10 @@ async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
 
 
 async def ingest(source: Source, message: Incoming) -> IngestResult:
-    """Turn one message from one source into an item, or say why not."""
+    """Turn one message from one source into an item, or say why not.
+
+    Raises ``TransferFailed`` when an attached ``.torrent`` did not arrive.
+    """
     if not sender_allowed(source, message.sender_id):
         return IngestResult("denied")
     text = (message.text or "").strip()
@@ -735,6 +866,7 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
     if torrent is None and not readable:
         return IngestResult("skipped")
 
+    problem: str | None = None
     if unread is not None:
         # Perhaps an honest torrent, so it is not dropped; named by its file,
         # it waits for a person and never enters the pipeline.
@@ -749,8 +881,10 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         except bencode.TooLarge as exc:
             log.warning("The torrent message %d links was not read: %s", message.message_id, exc)
             kind, unread = "tracker_link", str(exc)
-            raw_text = "\n".join(part for part in (exc.name, text) if part)
-            resolved = await resolve_name(exc.name) if exc.name else None
+            raw_text, resolved = await _over_limit(text, exc)
+        except LookupFailed as exc:
+            # Kept for a reparse; the parser would take a bare link for chat.
+            kind, raw_text, resolved, problem = "post", text, None, str(exc)
     values: dict = {
         "telegram_message_id": message.message_id,
         "telegram_chat_id": message.chat_id,
@@ -761,10 +895,10 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         "sender_id": message.sender_id,
         "posted_at": message.posted_at,
     }
-    if resolved is not None and resolved.title:
-        values.update(title=resolved.title[:500], year=resolved.year, media_type=resolved.media_type)
-        if resolved.season:
-            values["season"] = resolved.season
+    if resolved is not None:
+        values.update(resolved.columns())
+    if problem is not None:
+        values.update(status=ItemStatus.PARSE_FAILED, error_message=problem)
     if unread is not None:
         values.update(status=ItemStatus.PENDING_REVIEW, reasons=[unread_reason(unread).to_json()])
         if kind == "tracker_link":
@@ -783,13 +917,13 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         _save_torrent(item_id, torrent)
     if unread is not None:
         await held_for_review(item_id)
-    elif _queue is not None:
-        _queue.put_nowait(item_id)
+    elif problem is None:
+        enqueue(item_id)
     if source.kind == "bot":
         # What the message was read as and where from; never its text.
         events.emit(events.BOT_ADDED, item_id, title=values.get("title"), source=source.key, read_as=kind)
     log.info("Source %s: message %d ingested as item %d (%s)", source.key, message.message_id, item_id, kind)
-    return IngestResult("added", kind, item_id=item_id, title=values.get("title"))
+    return IngestResult("added", kind, item_id=item_id, title=values.get("title"), problem=problem)
 
 
 # ---------------------------------------------------------------------------
