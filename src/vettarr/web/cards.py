@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ from vettarr.config.schema import Policy
 from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
 from vettarr.searcher import search_service
+
+log = logging.getLogger(__name__)
 from vettarr.models import (
     DELETABLE_ON_REJECT,
     REJECTABLE_STATUSES,
@@ -302,6 +305,8 @@ class Card:
     searchable: bool = True
     #: The running policy, when available, so rule names and explanations can be shown.
     policy: Policy | None = None
+    #: Precomputed ``policy_version(policy)`` to avoid rehashing per card.
+    policy_version: str | None = None
 
     @property
     def id(self) -> int:
@@ -423,9 +428,16 @@ class Card:
     def verdict(self) -> tuple[str, str] | None:
         return _VERDICT.get(self.outcome or "")
 
+    def _policy_version(self) -> str | None:
+        if self.policy is None:
+            return None
+        if self.policy_version is None:
+            self.policy_version = policy.policy_version(self.policy)
+        return self.policy_version
+
     def _rule_names(self) -> dict[str, str]:
         """Rule id -> rule name, only when the running policy is the one that decided."""
-        if self.policy is None or self.item.policy_version != policy.policy_version(self.policy):
+        if self.policy is None or self.item.policy_version != self._policy_version():
             return {}
         signals = self.item.signals if isinstance(self.item.signals, Mapping) else {}
         scope = policy.applying_scope(self.policy, signals)
@@ -434,16 +446,15 @@ class Card:
             names.update({r.id: r.name for r in scope.rules if r.name})
         return names
 
-    @property
-    def reasons(self) -> list[ReasonLine]:
-        """The decision's reasons in words. Shadow mode's line goes last: it says
-        what the settings did, and the rest says what the policy found."""
+    def _format_reasons(self, *, exclude_kinds: frozenset[str] = frozenset()) -> list[ReasonLine]:
+        """Stored reasons in words, optionally excluding kinds already shown elsewhere."""
         rule_names = self._rule_names()
         lines = []
         for reason in policy.legacy_reasons(self.item.reasons, self.item.auto_reasons):
-            if not reason.text or (reason.kind == policy.UNREAD and self.failed):
+            if not reason.text or reason.kind in exclude_kinds or (reason.kind == policy.UNREAD and self.failed):
                 continue
-            rule_name = rule_names.get(reason.rule) if reason.rule else None
+            # Only a rule that actually hit uses its own name; a missing-data reason must not state the hit as fact.
+            rule_name = rule_names.get(reason.rule) if reason.rule and reason.kind in (policy.RULE, policy.NOTIFY) else None
             text = words.reason(reason.text, rule_name=rule_name)
             note = reason.kind if reason.rule and reason.kind != policy.RULE else ""
             lines.append(ReasonLine(
@@ -454,6 +465,12 @@ class Card:
                 finding=reason.kind in _FINDINGS,
             ))
         return sorted(lines, key=lambda line: line.tag == policy.SHADOW)
+
+    @property
+    def reasons(self) -> list[ReasonLine]:
+        """The decision's reasons in words. Shadow mode's line goes last: it says
+        what the settings did, and the rest says what the policy found."""
+        return self._format_reasons()
 
     @property
     def row_reasons(self) -> list[ReasonLine]:
@@ -622,18 +639,28 @@ def guide_bars(item: MediaItem, check: ContentCheck | None) -> list[GuideBar]:
         signal = signals.get(signal_name)
         if isinstance(signal, Mapping):
             if "severity" in signal:
-                severity = signal.get("severity") or severity
-                votes = signal.get("votes", votes)
-                breakdown = signal.get("breakdown") or {}
+                raw_sev = signal.get("severity")
+                if isinstance(raw_sev, str) and raw_sev:
+                    severity = raw_sev
+                raw_votes = signal.get("votes")
+                if isinstance(raw_votes, int) and not isinstance(raw_votes, bool):
+                    votes = raw_votes
+                raw_breakdown = signal.get("breakdown")
+                breakdown = raw_breakdown if isinstance(raw_breakdown, Mapping) else {}
             elif signal.get("missing"):
                 note = str(signal["missing"])
             elif signal.get("unavailable"):
                 note = f"{signal['unavailable']} is switched off"
-        counts = [(name, int(breakdown.get(name) or 0)) for name in SEVERITIES]
+        counts = [
+            (name, v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0)
+            for name in SEVERITIES
+            for v in (breakdown.get(name),)
+        ]
         total = sum(count for _, count in counts)
         segments = tuple((name, count, round(100 * count / total, 1)) for name, count in counts) if total else ()
+        safe_votes = votes if isinstance(votes, int) and not isinstance(votes, bool) else None
         if severity or segments or note:
-            bars.append(GuideBar(label, severity, int(votes) if votes is not None else None, segments, note))
+            bars.append(GuideBar(label, severity if isinstance(severity, str) else None, safe_votes, segments, note))
     return bars
 
 
@@ -757,6 +784,10 @@ def post_link(item: MediaItem, source: Any | None) -> str | None:
     return None
 
 
+_NON_DECISION_KINDS = frozenset({policy.SETTING, policy.SHADOW, delivery.REASON_KIND})
+_RULE_LIST_SKIP = frozenset({policy.RULE, policy.MISSING, policy.UNAVAILABLE, policy.NOTIFY, policy.CLEAR, policy.SCOPE})
+
+
 @dataclass
 class Detail:
     card: Card
@@ -770,46 +801,62 @@ class Detail:
     policy: Policy | None = None
     default_min_votes: int = 20
 
-    @property
-    def rules_changed(self) -> bool:
-        """True when the item was decided under a different policy than today's."""
-        if self.policy is None or self.card.verdict is None:
-            return False
-        return self.card.item.policy_version != policy.policy_version(self.policy)
-
     @functools.cached_property
-    def explanation(self) -> policy.Explanation | None:
-        """Rule-by-rule explanation from the stored snapshot, only when today's rules decided it."""
-        if self.policy is None or self.card.verdict is None or self.rules_changed:
-            return None
-        signals = self.card.item.signals
+    def _verdict_state(self) -> tuple[policy.Explanation | None, str | None]:
+        """``(explanation, notice)`` for the item page.
+
+        Replays ``policy.evaluate`` on the stored snapshot and shows the rule
+        list only when its outcome and decision reasons match the stored ones
+        (leaving out setting, shadow and delivery reasons).
+        """
+        if self.policy is None or self.card.verdict is None:
+            return None, None
+        item = self.card.item
+        if not item.policy_version:
+            return None, "Decided before rule versions were recorded. Showing the stored reasons only."
+        ver = self.card._policy_version()
+        if item.policy_version != ver:
+            return None, "The rules have changed since this decision. Showing the stored reasons only."
+        signals = item.signals
         if not isinstance(signals, Mapping):
-            return None
-        return policy.explain(
-            self.card.item,
-            signals,
-            self.policy,
-            now=self.card.item.auto_decided_at,
-            default_min_votes=self.default_min_votes,
+            return None, "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+        stored_min = signals.get(policy.META_MIN_VOTES)
+        min_votes = (
+            stored_min if isinstance(stored_min, int) and not isinstance(stored_min, bool) and stored_min >= 0
+            else self.default_min_votes
         )
+        try:
+            replayed = policy.evaluate(
+                item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes,
+            )
+            stored_policy = tuple(
+                r for r in policy.legacy_reasons(item.reasons, item.auto_reasons)
+                if r.kind not in _NON_DECISION_KINDS
+            )
+            if replayed.outcome != self.card.outcome or replayed.reasons != stored_policy:
+                return None, "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+            explained = policy.explain(
+                item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes, version=ver,
+            )
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            log.warning("Could not explain item %s from stored signals: %s", item.id, exc)
+            return None, "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+        if explained.rules_not_reached:
+            return explained, "The rules were not reached for this item."
+        return explained, None
+
+    @property
+    def explanation(self) -> policy.Explanation | None:
+        return self._verdict_state[0]
+
+    @property
+    def rules_notice(self) -> str | None:
+        return self._verdict_state[1]
 
     @property
     def other_reasons(self) -> list[ReasonLine]:
-        """Non-rule stored reasons (shadow mode, expiry, setting) shown beside the rule list."""
-        skip = {policy.RULE, policy.MISSING, policy.UNAVAILABLE, policy.NOTIFY, policy.CLEAR, policy.SCOPE}
-        rule_names = self.card._rule_names()
-        lines = []
-        for reason in policy.legacy_reasons(self.card.item.reasons, self.card.item.auto_reasons):
-            if not reason.text or reason.kind in skip or (reason.kind == policy.UNREAD and self.card.failed):
-                continue
-            rule_name = rule_names.get(reason.rule) if reason.rule else None
-            lines.append(ReasonLine(
-                tag=reason.rule or reason.kind,
-                note="",
-                text=words.reason(reason.text, rule_name=rule_name),
-                finding=reason.kind in _FINDINGS,
-            ))
-        return sorted(lines, key=lambda line: line.tag == policy.SHADOW)
+        """Non-rule stored reasons (shadow mode, expiry, setting, delivery) shown beside the rule list."""
+        return self.card._format_reasons(exclude_kinds=_RULE_LIST_SKIP)
 
     @property
     def read(self) -> list[tuple[str, str]]:
@@ -888,11 +935,12 @@ def detail_of(
     searchable: bool = True,
     policy: Policy | None = None,
     default_min_votes: int = 20,
+    policy_version: str | None = None,
 ) -> Detail:
     """The whole item from its rows. ``searches`` newest first."""
     card = Card(
         item, check, search_summary(searches[0]) if searches else None, download, direct_add,
-        getattr(source, "on_reject", "none"), to_client, searchable, policy,
+        getattr(source, "on_reject", "none"), to_client, searchable, policy, policy_version,
     )
     return Detail(
         card, list(searches), guide_bars(item, check), history(item, rows, download), post_link(item, source),
@@ -1059,10 +1107,11 @@ async def _cards(session, items: Sequence[MediaItem]) -> list[Card]:
     }
     searchable = search_service.has_search()
     current_policy = get_config().policy
+    ver = policy.policy_version(current_policy)
     return [
         Card(
             item, checks.get(item.id), searches.get(item.id), downloads.get(item.id),
-            *_handed(item), searchable, current_policy,
+            *_handed(item), searchable, current_policy, ver,
         )
         for item in items
     ]
@@ -1126,6 +1175,7 @@ async def load_detail(item_id: int) -> Detail | None:
         direct_add=direct_add, to_client=to_client, delivery=delivery.where(item, download),
         searchable=search_service.has_search(),
         policy=cfg.policy, default_min_votes=cfg.integrations.imdb_guide.min_votes,
+        policy_version=policy.policy_version(cfg.policy),
     )
 
 

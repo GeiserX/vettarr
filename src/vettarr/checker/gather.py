@@ -34,6 +34,7 @@ from vettarr.checker.policy import (
     META_CERTIFICATIONS,
     META_DUPLICATE,
     META_IDENTITY,
+    META_MIN_VOTES,
     META_NO_TITLE,
     META_UNREAD,
     META_RELEASED_ON,
@@ -468,6 +469,9 @@ def base_signals(
     snapshot["year"] = year if year else _no_match(tmdb, "no year")
     snapshot.update(release_signals(item, cfg.release_words))
     snapshot.update(context_signals(item, cfg, now))
+    snapshot[META_MIN_VOTES] = (
+        cfg.policy.min_votes if cfg.policy.min_votes is not None else integrations.imdb_guide.min_votes
+    )
     return snapshot
 
 

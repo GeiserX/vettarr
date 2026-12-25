@@ -190,3 +190,22 @@ def signal_label(name: str) -> str:
     if name.startswith("imdb."):
         return f"{name[5:].replace('_', ' ').capitalize()} (IMDb)"
     return name.replace("_", " ").capitalize()
+
+
+INTEGRATION_LABELS: dict[str, str] = {
+    "imdb_guide": "IMDb parents guide",
+    "tmdb": "TMDB",
+    "qbittorrent": "qBittorrent",
+    "prowlarr": "Prowlarr",
+    "radarr": "Radarr",
+    "sonarr": "Sonarr",
+    "seerr": "Seerr",
+    "abreq": "AudioBookRequest",
+    "google_books": "Google Books",
+    "jellyfin": "Jellyfin",
+}
+
+
+def integration_label(name: str) -> str:
+    """An integration's display name for messages shown to people."""
+    return INTEGRATION_LABELS.get(name, name)

@@ -78,7 +78,7 @@ class ExplainParityTests(unittest.TestCase):
         self.assertEqual(set(eval_missing_ids), set(explain_missing))
 
         # Every applicable rule appears once when the rule loop ran.
-        if explained.mode == "rules":
+        if explained.rules:
             scope = pol.applying_scope(policy, signals)
             expected_ids = [r.id for r in pol.applicable_rules(policy, item.media_type.value, scope)]
             self.assertEqual([r.rule_id for r in explained.rules], expected_ids)
@@ -198,7 +198,7 @@ class EveryConditionKindTests(unittest.TestCase):
         v, p = explained.rules
         self.assertEqual(v.outcome, pol.CLEAR)
         self.assertEqual(v.verdict, "Clear")
-        self.assertIn("ask at severe, or when 40% vote so", v.expects)
+        self.assertIn("ask you at severe, or when 40% of IMDb votes say severe", v.expects)
         self.assertEqual(v.found, "Found mild, 212 votes, 3% severe")
         self.assertEqual(p.outcome, pol.MISSING)
         self.assertNotEqual(p.verdict, "Clear")
@@ -481,6 +481,521 @@ class ItemPageAndInboxRenderingTests(WebCase):
         self.assertIn("Kids&#39; rating: US:R", page)
         self.assertIn("+1 more", page)
         self.assertNotIn("refuse at US:PG-13 or above", page)
+
+
+class ReviewFindingsRegressionTests(WebCase):
+    """Reproduce every fault from the review of bf7216a (points 1–10 and guards)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sign_in()
+
+    # --- Point 1a, 1b, 1c: page never contradicts stored decision ------------
+
+    def test_1a_min_votes_changed_after_decision_uses_stored_min_votes_or_hides_rules(self) -> None:
+        policy = make_policy(
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
+             "at_least": "severe", "on_hit": "review"},
+        )
+        # Decided at min_votes=10 with 15 votes -> approved.
+        signals = {"imdb.violence": {"severity": "mild", "votes": 15, "breakdown": {"mild": 15}}}
+        item = make_item(status=_S.APPROVED, signals=signals)
+        decision = pol.evaluate(item, signals, policy, now=NOW, default_min_votes=10)
+        self.assertEqual(decision.outcome, pol.APPROVE)
+        item.policy_outcome = decision.outcome
+        item.policy_version = decision.policy_version
+        item.reasons = decision.reasons_json()
+
+        # Without _min_votes in snapshot, viewing at min_votes=20 must NOT show "Missing data" beside "Policy: approve".
+        self.load_detail.return_value = cards.detail_of(item, policy=policy, default_min_votes=20)
+        page = self.get(f"/item/{item.id}").text
+        self.assertNotIn("Missing data", page)
+        self.assertIn("cannot be shown as they were", page)
+
+        # With _min_votes recorded in snapshot, viewing at min_votes=20 replays at 10 and shows Clear!
+        signals_with_min = {**signals, pol.META_MIN_VOTES: 10}
+        item2 = make_item(status=_S.APPROVED, signals=signals_with_min)
+        item2.policy_outcome = decision.outcome
+        item2.policy_version = decision.policy_version
+        item2.reasons = decision.reasons_json()
+        self.load_detail.return_value = cards.detail_of(item2, policy=policy, default_min_votes=20)
+        page2 = self.get(f"/item/{item2.id}").text
+        self.assertIn("Clear", page2)
+        self.assertNotIn("Missing data", page2)
+
+    def test_1b_engine_upgrade_disagreement_hides_rule_list_and_keeps_stored_reasons(self) -> None:
+        policy = make_policy(
+            {"id": "kw", "name": "Blocked word", "check": "keyword",
+             "matches_any": ["война"], "on_hit": "reject"},
+        )
+        signals = {"keyword": ["война"]}
+        item = make_item(
+            status=_S.APPROVED,
+            signals=signals,
+            policy_outcome=pol.APPROVE,
+            policy_version=pol.policy_version(policy),
+            reasons=[{"kind": "clear", "rule": None, "text": "no rule hit (1 checked)"}],
+        )
+        self.load_detail.return_value = cards.detail_of(item, policy=policy)
+        page = self.get(f"/item/{item.id}").text
+        self.assertIn("cannot be shown as they were", page)
+        self.assertIn("no rule hit (1 checked)", page)
+        self.assertNotIn('class="rule-checks"', page)
+
+    def test_1c_identity_updated_after_decision_does_not_show_unevaluated_rules(self) -> None:
+        policy = make_policy(
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
+             "at_least": "severe", "on_hit": "review"},
+        )
+        # Item was held on doubtful identity, then _identity in signals was overwritten with ok=True.
+        signals = {
+            "_identity": {"ok": True, "text": "same title and year"},
+            "imdb.violence": {"severity": "mild", "votes": 100, "breakdown": {"mild": 100}},
+        }
+        item = make_item(
+            status=_S.PENDING_REVIEW,
+            signals=signals,
+            policy_outcome=pol.REVIEW,
+            policy_version=pol.policy_version(policy),
+            reasons=[
+                {"kind": "identity", "rule": None, "text": "could not confirm this is the same title"},
+                {"kind": "identity", "rule": None, "text": "TMDB matched another year"},
+            ],
+        )
+        self.load_detail.return_value = cards.detail_of(item, policy=policy)
+        page = self.get(f"/item/{item.id}").text
+        self.assertIn("cannot be shown as they were", page)
+        self.assertNotIn('class="rule-checks"', page)
+
+    def test_1_shadow_setting_and_delivery_reasons_still_allow_rule_list(self) -> None:
+        policy = make_policy(
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
+             "at_least": "severe", "on_hit": "review"},
+        )
+        signals = {"imdb.violence": {"severity": "mild", "votes": 100, "breakdown": {"mild": 100}}}
+        item = make_item(status=_S.COMPLETED, signals=signals)
+        decision = pol.evaluate(item, signals, policy, now=NOW)
+        applied = pol.act(decision, "shadow")
+        item.policy_outcome = decision.outcome
+        item.policy_version = decision.policy_version
+        item.reasons = [
+            *(r.to_json() for r in applied.reasons),
+            {"kind": "delivery", "rule": None, "text": "delivered by title: Radarr picks its own release"},
+        ]
+        self.load_detail.return_value = cards.detail_of(item, policy=policy)
+        page = self.get(f"/item/{item.id}").text
+        self.assertIn('class="rule-checks"', page)
+        self.assertIn("Violence is severe", page)
+        self.assertIn("delivered by title", page)
+        self.assertNotIn("cannot be shown as they were", page)
+
+    def test_1_base_signals_records_effective_min_votes(self) -> None:
+        from vettarr.checker import gather
+        cfg = policy_fixture.config()
+        snapshot = gather.base_signals(
+            make_item(), cfg, tmdb=None, guide=None, book=None, book_looked_up=False,
+            duplicate_of=None, twin_of=None, now=NOW,
+        )
+        expected = cfg.policy.min_votes if cfg.policy.min_votes is not None else cfg.integrations.imdb_guide.min_votes
+        self.assertEqual(snapshot.get(pol.META_MIN_VOTES), expected)
+
+    # --- Point 2: plain Clear when nothing was read (explain only) -----------
+
+    def test_2_empty_list_in_all_and_inline_unreadable_list_never_plain_clear(self) -> None:
+        policy = make_policy(
+            {
+                "id": "all-empty",
+                "all": [
+                    {"check": "keyword", "any_of": "empty"},
+                    {"check": "year", "at_least": 2000},
+                ],
+                "on_hit": "review",
+            },
+            {
+                "id": "punct-only",
+                "check": "source",
+                "none_of": ["!!!"],
+                "on_hit": "review",
+            },
+            lists={"empty": []},
+        )
+        signals = {"keyword": ["drama"], "source": {"partial": []}}
+        explained = pol.explain(make_item(), signals, policy, now=NOW)
+        by_id = {r.rule_id: r for r in explained.rules}
+        self.assertEqual(by_id["all-empty"].outcome, pol.SILENT)
+        self.assertNotEqual(by_id["all-empty"].verdict, "Clear")
+        self.assertEqual(by_id["punct-only"].outcome, pol.SILENT)
+        self.assertNotEqual(by_id["punct-only"].verdict, "Clear")
+
+    # --- Point 3: malformed imdb signals & non-mapping breakdown never crash -
+
+    def test_3_malformed_imdb_signals_and_breakdown_never_crash_page(self) -> None:
+        policy = make_policy(
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
+             "at_least": "severe", "on_hit": "review"},
+        )
+        bad_values = [
+            {"votes": "many"},
+            {"votes": [1]},
+            {"severity": ["x"], "votes": 90},
+            {"severity": {"a": 1}, "votes": 90},
+            {"severity": "mild", "votes": 90, "breakdown": [1]},
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                item = make_item(
+                    status=_S.PENDING_REVIEW,
+                    signals={"imdb.violence": bad},
+                    policy_outcome=pol.REVIEW,
+                    policy_version=pol.policy_version(policy),
+                    reasons=[{"kind": "rule", "rule": "v", "text": "imdb.violence: severe"}],
+                )
+                self.load_detail.return_value = cards.detail_of(item, policy=policy)
+                resp = self.get(f"/item/{item.id}")
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("cannot be shown as they were", resp.text)
+                self.assertIn("Violence is severe", resp.text)
+
+    # --- Point 4: Hit beside "No US rating" on Unrated / NR ------------------
+
+    def test_4_certification_hit_on_unrated_or_nr_shows_the_rating_that_hit(self) -> None:
+        policy = make_policy(
+            {"id": "u", "check": "certification", "any_of": ["US:Unrated"], "on_hit": "review"},
+            {"id": "n", "check": "certification", "none_of": ["US:G", "US:PG"], "on_hit": "review"},
+        )
+        ex1 = pol.explain(make_item(), {"certification": {"US": "Unrated"}}, policy, now=NOW)
+        self.assertEqual(ex1.rules[0].outcome, pol.HIT)
+        self.assertIn("US:Unrated", ex1.rules[0].found)
+        self.assertNotIn("No US rating", ex1.rules[0].found)
+
+        ex2 = pol.explain(make_item(), {"certification": {"US": "NR"}}, policy, now=NOW)
+        self.assertEqual(ex2.rules[1].outcome, pol.HIT)
+        self.assertIn("US:NR", ex2.rules[1].found)
+        self.assertNotIn("No US rating", ex2.rules[1].found)
+
+    # --- Point 5: What hit comes first, never hidden behind (+N more) --------
+
+    def test_5_matching_rating_and_matching_any_branch_come_first(self) -> None:
+        policy = make_policy(
+            {"id": "cert", "check": "certification", "any_of": ["US:NC-17"], "on_hit": "reject"},
+            {
+                "id": "five-any",
+                "any": [
+                    {"check": "year", "at_most": 1950},
+                    {"check": "size_gb", "at_least": 100},
+                    {"check": "seeders", "at_most": 1},
+                    {"check": "file_count", "at_least": 500},
+                    {"check": "runtime_minutes", "at_least": 200},
+                ],
+                "on_hit": "review",
+            },
+        )
+        signals = {
+            "certification": {"US": "NC-17"},
+            "_certifications": {"US": ["G", "PG", "PG-13", "R", "NC-17"]},
+            "year": 2024,
+            "size_gb": 5,
+            "seeders": 50,
+            "file_count": 1,
+            "runtime_minutes": 240,
+        }
+        explained = pol.explain(make_item(), signals, policy, now=NOW)
+        self.assertIn("US:NC-17", explained.rules[0].found)
+        self.assertEqual(explained.rules[1].outcome, pol.HIT)
+        self.assertIn("240", explained.rules[1].found)
+
+    # --- Point 6: Row without policy_version says so accurately --------------
+
+    def test_6_row_without_policy_version_says_before_rule_versions_recorded(self) -> None:
+        from vettarr.models import AutoDecision
+        policy = make_policy(
+            {"id": "v", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"},
+        )
+        old = make_item(
+            status=_S.PENDING_REVIEW,
+            policy_version=None,
+            policy_outcome=None,
+            auto_decision=AutoDecision.NEEDS_REVIEW,
+            auto_reasons=["sex rated moderate"],
+        )
+        self.load_detail.return_value = cards.detail_of(old, policy=policy)
+        page = self.get(f"/item/{old.id}").text
+        self.assertIn("before rule versions were recorded", page)
+        self.assertNotIn("The rules have changed since this decision", page)
+
+    # --- Point 7: Long scope name wraps cleanly without horizontal overflow --
+
+    def test_7_verdict_summary_allows_wrapping_long_scope_name(self) -> None:
+        css = (cards.__file__ and (
+            __import__("pathlib").Path(cards.__file__).parent / "static" / "src" / "app.css"
+        ).read_text())
+        self.assertIn(".verdict-summary", css)
+        self.assertIn("overflow-wrap: anywhere", css)
+
+    # --- Point 8: Clearer words for non-config readers -----------------------
+
+    def test_8_words_approve_did_not_apply_ask_you_nested_groups_integrations_inbox_missing(self) -> None:
+        policy = make_policy(
+            {"id": "trust", "name": "Trusted studio", "check": "studio",
+             "any_of": ["Northwind"], "on_hit": "approve"},
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
+             "at_least": "severe", "split_vote": 0.40, "on_hit": "review"},
+            {
+                "id": "nested",
+                "all": [
+                    {"check": "year", "at_least": 2000},
+                    {"any": [
+                        {"check": "size_gb", "at_least": 20},
+                        {"check": "runtime_minutes", "at_least": 180},
+                    ]},
+                ],
+                "on_hit": "review",
+            },
+            {"id": "off", "check": "imdb.nudity", "at_least": "moderate", "on_hit": "review"},
+        )
+        signals = {
+            "studio": ["Harbor"],
+            "imdb.violence": {"severity": "mild", "votes": 5, "breakdown": {"mild": 5}},
+            "year": 2024,
+            "size_gb": 5,
+            "runtime_minutes": 90,
+            "imdb.nudity": {"unavailable": "imdb_guide"},
+        }
+        explained = pol.explain(make_item(), signals, policy, now=NOW, default_min_votes=20)
+        by_id = {r.rule_id: r for r in explained.rules}
+        # Approve rule that didn't hit says "Did not apply", not "Clear".
+        self.assertEqual(by_id["trust"].verdict, "Did not apply")
+        # Voted review rule says who is asked and what the votes are about.
+        self.assertIn("ask you", by_id["v"].expects)
+        self.assertIn("IMDb votes", by_id["v"].expects)
+        # Nested groups are parenthesized so all-of and any-of stay distinct.
+        self.assertIn("all of (", by_id["nested"].expects)
+        self.assertIn("any of (", by_id["nested"].expects)
+        # Human integration name, not raw config key.
+        self.assertIn("IMDb parents guide", by_id["off"].found)
+        self.assertNotIn("imdb_guide", by_id["off"].found)
+
+        # Inbox missing reason must NOT state "Violence is severe: only 5 votes".
+        item = make_item(status=_S.AWAITING_DATA, signals=signals)
+        decision = pol.evaluate(item, signals, policy, now=NOW, default_min_votes=20)
+        item.policy_outcome = decision.outcome
+        item.policy_version = decision.policy_version
+        item.reasons = decision.reasons_json()
+        card = cards.Card(item, policy=policy)
+        self.assertNotIn("Violence is severe", card.lead.text)
+        self.assertIn("Violence (IMDb)", card.lead.text)
+
+    # --- Early-stop items (duplicate / no title / doubtful match) ------------
+
+    def test_early_stop_items_show_rules_were_not_reached_sentence(self) -> None:
+        policy = make_policy(
+            {"id": "v", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"},
+        )
+        for signals in (
+            {"_duplicate": "duplicate of 7"},
+            {"_no_title": True},
+            {"_identity": {"ok": False, "text": "TMDB matched another year"}},
+        ):
+            with self.subTest(signals=signals):
+                item = make_item(status=_S.PENDING_REVIEW, signals=signals)
+                decision = pol.evaluate(item, signals, policy, now=NOW)
+                item.policy_outcome = decision.outcome
+                item.policy_version = decision.policy_version
+                item.reasons = decision.reasons_json()
+                self.load_detail.return_value = cards.detail_of(item, policy=policy)
+                page = self.get(f"/item/{item.id}").text
+                self.assertIn("The rules were not reached", page)
+                self.assertNotIn('class="rule-checks"', page)
+
+    # --- Point 9: policy_version computed once per inbox request -------------
+
+    def test_9_inbox_does_not_rehash_policy_per_card(self) -> None:
+        from unittest import mock
+        policy = make_policy(
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
+             "at_least": "severe", "on_hit": "review"},
+        )
+        signals = {"imdb.violence": {"severity": "severe", "votes": 100, "breakdown": {"severe": 100}}}
+        item = make_item(signals=signals)
+        d = pol.evaluate(item, signals, policy, now=NOW)
+        item.policy_outcome, item.policy_version, item.reasons = d.outcome, d.policy_version, d.reasons_json()
+        ver = pol.policy_version(policy)
+        with mock.patch.object(pol, "policy_version", wraps=pol.policy_version) as spy:
+            for _ in range(10):
+                c = cards.Card(item, policy=policy, policy_version=ver)
+                _ = c.row_reasons
+                _ = c.lead
+            self.assertEqual(spy.call_count, 0)
+
+    # --- Point 10: Unused attributes removed ---------------------------------
+
+    def test_10_unused_explanation_attributes_removed(self) -> None:
+        policy = make_policy(
+            {"id": "v", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"},
+        )
+        ex = pol.explain(make_item(), {"imdb.violence": {"severity": "none", "votes": 50, "breakdown": {"none": 50}}}, policy, now=NOW)
+        self.assertFalse(hasattr(ex, "note"))
+        self.assertFalse(hasattr(ex, "hits"))
+        self.assertFalse(hasattr(ex, "mode"))
+
+
+class GuardCoverageTests(unittest.TestCase):
+    """Cover every guard branch in explain, cards, and real routes + DB loaders."""
+
+    def test_load_detail_and_cards_pass_policy_and_min_votes_through_real_routes(self) -> None:
+        import pathlib
+        import tempfile
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from sqlalchemy.pool import StaticPool
+        import test_web_readers
+        from vettarr.config.schema import Config
+        from vettarr.models import Base
+        from vettarr.web import app as web_app, shell
+
+        cfg = Config.model_validate({
+            "integrations": {"imdb_guide": {"min_votes": 15}},
+            "policy": {
+                "auto_approve": "on",
+                "rules": [{
+                    "id": "v",
+                    "name": "Violence is severe",
+                    "check": "imdb.violence",
+                    "at_least": "severe",
+                    "on_hit": "review",
+                }],
+            },
+        })
+        # Deliberately omit _min_votes so load_detail MUST pass integrations.imdb_guide.min_votes (15).
+        signals = {"imdb.violence": {"severity": "severe", "votes": 15, "breakdown": {"severe": 15}}}
+        item = make_item(
+            id=1, status=_S.PENDING_REVIEW, signals=signals,
+            telegram_message_id=101, telegram_chat_id=-1001,
+        )
+        decision = pol.evaluate(item, signals, cfg.policy, now=NOW, default_min_votes=15)
+        item.policy_outcome = decision.outcome
+        item.policy_version = decision.policy_version
+        item.reasons = decision.reasons_json()
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            session.add(item)
+            session.commit()
+        self.addCleanup(engine.dispose)
+
+        app = web_app.create_web_app(None, cfg)
+        client = TestClient(app, base_url="http://testserver")
+
+        with mock.patch.object(cards, "async_session", lambda: test_web_readers._AsyncSession(engine)), \
+             mock.patch.object(cards, "get_config", return_value=cfg), \
+             mock.patch.object(cards.ingest, "source_for", return_value=None), \
+             mock.patch.object(cards.delivery, "target_for", return_value=cards.delivery.QBITTORRENT), \
+             mock.patch.object(cards.delivery, "where", return_value=None), \
+             mock.patch.object(cards.search_service, "has_search", return_value=False), \
+             mock.patch.object(shell, "failing", mock.AsyncMock(return_value=[])), \
+             mock.patch.object(shell, "needs_you", mock.AsyncMock(return_value=1)):
+            item_page = client.get("/item/1")
+            self.assertEqual(item_page.status_code, 200)
+            self.assertIn('class="rule-checks"', item_page.text)
+            self.assertIn("Violence is severe", item_page.text)
+            self.assertIn("Found severe, 15 votes", item_page.text)
+            self.assertIn("Hit", item_page.text)
+
+            inbox_page = client.get("/")
+            self.assertEqual(inbox_page.status_code, 200)
+            self.assertIn("Violence is severe", inbox_page.text)
+            self.assertNotIn("Violence (IMDb): severe", inbox_page.text)
+
+    def test_describe_found_leaf_every_cannot_read_branch(self) -> None:
+        policy = make_policy(
+            {"id": "v-str", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"},
+            {"id": "v-nosev", "check": "imdb.nudity", "at_least": "severe", "on_hit": "review"},
+            {"id": "c-bad", "check": "certification", "at_least": "US:R", "on_hit": "review"},
+            {"id": "c-unord", "check": "certification", "at_least": "US:R", "on_hit": "review"},
+            {"id": "r-bad", "check": "resolution", "at_least": "1080p", "on_hit": "review"},
+            {"id": "n-bad", "check": "year", "at_least": 2000, "on_hit": "review"},
+            {"id": "b-bad", "check": "adult", "is": True, "on_hit": "review"},
+            {"id": "t-bad", "check": "time_window", "between": ["22:00", "06:00"], "on_hit": "review"},
+            {"id": "w-bad", "check": "keyword", "any_of": ["spiders"], "on_hit": "review"},
+            {"id": "w-none", "check": "genre", "any_of": ["Horror"], "on_hit": "review"},
+            {"id": "w-miss", "check": "studio", "any_of": ["Northwind"], "on_hit": "review"},
+            {"id": "w-unav", "check": "cast", "any_of": ["Ana"], "on_hit": "review"},
+        )
+        signals = {
+            "imdb.violence": "not-a-mapping",
+            "imdb.nudity": {"severity": None, "votes": 50},
+            "certification": "not-a-mapping",
+            "resolution": "4k-bogus",
+            "year": True,
+            "adult": "yes",
+            "time_window": "99:99:99",
+            "keyword": "not-a-list",
+            "genre": None,
+            "studio": {"missing": "TMDB did not answer"},
+            "cast": {"unavailable": "tmdb", "why": "TMDB key not set"},
+        }
+        explained = pol.explain(make_item(), signals, policy, now=NOW)
+        by_id = {r.rule_id: r for r in explained.rules}
+        self.assertEqual(by_id["v-str"].found, "No parents guide")
+        self.assertIn("No severity recorded", by_id["v-nosev"].found)
+        self.assertEqual(by_id["c-bad"].found, "No certification data")
+        self.assertEqual(by_id["r-bad"].found, "No resolution data")
+        self.assertEqual(by_id["n-bad"].found, "No data")
+        self.assertEqual(by_id["b-bad"].found, "No data")
+        self.assertEqual(by_id["t-bad"].found, "No clock")
+        self.assertEqual(by_id["w-bad"].found, "No data")
+        self.assertEqual(by_id["w-none"].found, "No data")
+        self.assertEqual(by_id["w-miss"].found, "TMDB did not answer")
+        self.assertEqual(by_id["w-unav"].found, "TMDB key not set")
+
+        # Unordered certification
+        ex_unord = pol.explain(make_item(), {"certification": {"US": "Unrated"}}, policy, now=NOW)
+        self.assertIn("cannot be ordered", {r.rule_id: r for r in ex_unord.rules}["c-unord"].found)
+
+    def test_scope_rule_name_in_card_and_no_verdict_and_non_mapping_signals(self) -> None:
+        policy = make_policy(
+            {"id": "base-v", "name": "Base rule", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"},
+            scopes=[{
+                "id": "kids",
+                "name": "Kids room",
+                "when": {"check": "source", "any_of": ["kids-group"]},
+                "rules": [{"id": "kids-cert", "name": "Kids' rating", "check": "certification",
+                           "at_least": "US:PG-13", "on_hit": "reject"}],
+            }],
+        )
+        signals = {"source": ["kids-group"], "certification": {"US": "R"}}
+        item = make_item(signals=signals)
+        decision = pol.evaluate(item, signals, policy, now=NOW)
+        item.policy_outcome, item.policy_version, item.reasons = decision.outcome, decision.policy_version, decision.reasons_json()
+        self.assertEqual(cards.Card(item, policy=policy).lead.text, "Kids' rating: US:R")
+
+        # No verdict -> no explanation, no notice
+        undecided = make_item(status=_S.CHECKING, policy_outcome=None, policy_version=None, signals=signals)
+        d_undecided = cards.detail_of(undecided, policy=policy)
+        self.assertIsNone(d_undecided.explanation)
+        self.assertIsNone(d_undecided.rules_notice)
+
+        # Non-mapping signals -> no explanation, safe fallback
+        bad_sig = make_item(status=_S.PENDING_REVIEW, policy_outcome=pol.REVIEW,
+                            policy_version=pol.policy_version(policy), signals=["not", "a", "dict"])
+        d_bad = cards.detail_of(bad_sig, policy=policy)
+        self.assertIsNone(d_bad.explanation)
+
+        # Decision time `now` used for pre-release vote masking
+        p_vote = make_policy({"id": "v", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"})
+        pre_signals = {
+            "_released_on": "2026-10-12",
+            "imdb.violence": {"severity": "none", "votes": 100, "breakdown": {"none": 100}},
+        }
+        pre_item = make_item(status=_S.AWAITING_DATA, auto_decided_at=NOW, signals=pre_signals)
+        pre_dec = pol.evaluate(pre_item, pre_signals, p_vote, now=NOW)
+        pre_item.policy_outcome, pre_item.policy_version, pre_item.reasons = pre_dec.outcome, pre_dec.policy_version, pre_dec.reasons_json()
+        d_pre = cards.detail_of(pre_item, policy=p_vote)
+        self.assertIsNotNone(d_pre.explanation)
+        self.assertEqual(d_pre.explanation.rules[0].outcome, pol.MISSING)
 
 
 if __name__ == "__main__":

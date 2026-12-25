@@ -53,13 +53,13 @@
     <section class="panel-section" aria-labelledby="verdict-title">
         <h2 id="verdict-title" class="section-title">Verdict</h2>
         {% if card.verdict %}
-        <p><span class="badge badge-{{ card.verdict[1] }}">{{ card.verdict[0] }}</span>
+        <p class="verdict-summary"><span class="badge badge-{{ card.verdict[1] }}">{{ card.verdict[0] }}</span>
             <span class="text-sm text-muted">{% if d.decided %}decided {{ d.decided }}{% endif %}{% if item.policy_version %} · policy {{ item.policy_version }}{% endif %}{% if d.explanation and d.explanation.scope %} · scope {{ d.explanation.scope.name or d.explanation.scope.id }}{% endif %}</span></p>
         {% else %}
         <p class="text-muted">The policy has not decided this item.</p>
         {% endif %}
-        {% if d.rules_changed %}
-        <p class="notice notice-warn mt-2">The rules have changed since this decision. Showing the stored reasons only.</p>
+        {% if d.rules_notice %}
+        <p class="{% if d.explanation and d.explanation.rules_not_reached %}text-sm text-muted mt-2{% else %}notice notice-warn mt-2{% endif %}">{{ d.rules_notice }}</p>
         {% endif %}
         {% if d.explanation and d.explanation.rules %}
         {% if d.other_reasons %}

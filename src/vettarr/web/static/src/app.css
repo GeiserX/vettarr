@@ -1176,6 +1176,10 @@
     border-left: 2px solid var(--line);
   }
   .reasons .tag { margin-right: 0.25rem; }
+  .verdict-summary {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .rule-checks {
     display: grid;
     gap: 0.5rem;
