@@ -263,7 +263,7 @@ The route is outside the login, because Seerr has no session to show. `webhook_s
 
 Under `auto_approve: shadow` the policy decides, writes a `would_have` event and calls nothing in Seerr. The item is held for a person, whose own Approve or Reject does reach Seerr. Under `off` every request is held.
 
-**Decided in Seerr.** When somebody approves, declines or deletes the request in Seerr, the app does not argue. The item takes that decision, with a reason that starts `decided in Seerr`. A declined or deleted request rejects the item, and for an approved one the item waits for Seerr's files. The app sends nothing to Seerr in either case. It notices at the next poll. With the Request Declined notification on it notices a decline at once. An approval made in Seerr is not acted on from the webhook, and Seerr sends no notification for a deleted request, so both wait for the poll.
+**Decided in Seerr.** When somebody approves, declines or deletes the request in Seerr, the app does not argue. The item takes that decision, with a reason that starts `decided in Seerr`. A declined or deleted request rejects the item, which then shows as Declined in Seerr, and for an approved one the item waits for Seerr's files. The app sends nothing to Seerr in either case. It notices at the next poll. With the Request Declined notification on it notices a decline at once. An approval made in Seerr is not acted on from the webhook, and Seerr sends no notification for a deleted request, so both wait for the poll.
 
 The app reads a request before it declines it, and declines only a pending one. So rejecting an item whose request is already approved leaves the request as it is, and the answer says so. Seerr 3.5.0 and later refuse such a decline themselves. Older versions carry it out, which is why the app reads first; with one of those, an approval made in Seerr in the instant between the read and the decline can still be overwritten. Seerr does not approve a declined request either, so the user has to ask again. For the same reason a request the policy rejected is not run through the policy again: Rerun policy is not offered for it.
 
@@ -511,7 +511,7 @@ A person can reject an item until its files are there. The target then sees this
 
 | Target | On reject |
 |---|---|
-| `qbittorrent` | The app removes the torrent this item added, with its files, unless another torrent shares those files. It leaves a torrent the download client already held. |
+| `qbittorrent` | The app removes the torrent this item added, with its files, unless another torrent shares those files. It leaves a torrent the download client already held, and one that another approved item still downloads: that item removes it if it is rejected too. When qBittorrent cannot be told, the answer and the item say that the torrent may still be there. |
 | `radarr` | The app sets the movie to unmonitored with a `PUT` that carries `monitored: false`, and cancels its running downloads in Radarr's queue and in Radarr's download client. It never deletes the entry or its files. |
 | `sonarr` | The app sets to unmonitored the seasons this item's delivery turned on, and the series itself only when the delivery added it or turned its monitoring on. It cancels the running downloads of those seasons, but leaves a pack that also brings another season. It deletes no entry and no file in the library. |
 | `seerr` | The app deletes the request while it is still pending. An approved request stays, and the answer says so. |
