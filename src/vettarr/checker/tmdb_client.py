@@ -145,6 +145,14 @@ def _status_of(exc: httpx.HTTPError) -> int | None:
     return getattr(getattr(exc, "response", None), "status_code", None)
 
 
+def _results(resp: httpx.Response) -> list:
+    """What a search found. An answer with no list in it is no answer, not "no match"."""
+    results = resp.json().get("results")
+    if not isinstance(results, list):
+        raise ValueError("a TMDB search answer without a list of results")
+    return results
+
+
 def _retry_pause(exc: httpx.HTTPError) -> float | None:
     """Seconds to wait before asking again, or None when asking again is no use."""
     if isinstance(exc, httpx.TransportError):
@@ -230,8 +238,7 @@ class TMDBClient:
             # Never the error's own text or a traceback: both carry the
             # request URL, and the URL carries the API key.
             status = _status_of(exc)
-            # An unknown id is an answer; everything else is none.
-            result.lookup_failed = status != 404
+            result.lookup_failed = True
             log.warning(
                 "TMDB search failed for '%s' (%s): %s", title, year,
                 f"HTTP {status}" if status else type(exc).__name__,
@@ -275,7 +282,7 @@ class TMDBClient:
         if year:
             params["year"] = year
         resp = await self._get("/search/movie", params, lookup)
-        results = resp.json().get("results", [])
+        results = _results(resp)
         if results:
             return (
                 results[0]["id"],
@@ -286,7 +293,7 @@ class TMDBClient:
             return None, MATCH_NONE, 0
         del params["year"]
         resp = await self._get("/search/movie", params, lookup)
-        results = resp.json().get("results", [])
+        results = _results(resp)
         if not results:
             return None, MATCH_NONE, 0
         return (
@@ -302,7 +309,7 @@ class TMDBClient:
         if year:
             params["first_air_date_year"] = year
         resp = await self._get("/search/tv", params, lookup)
-        results = resp.json().get("results", [])
+        results = _results(resp)
         if results:
             return (
                 results[0]["id"],
@@ -313,7 +320,7 @@ class TMDBClient:
             return None, MATCH_NONE, 0
         del params["first_air_date_year"]
         resp = await self._get("/search/tv", params, lookup)
-        results = resp.json().get("results", [])
+        results = _results(resp)
         if not results:
             return None, MATCH_NONE, 0
         return (

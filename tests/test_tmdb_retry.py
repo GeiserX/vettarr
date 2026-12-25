@@ -97,6 +97,8 @@ class Tmdb:
         if isinstance(step, tuple):
             seconds, step = step
             await asyncio.sleep(seconds)
+        if step is RuntimeError:
+            raise step("broken")
         if isinstance(step, type) and issubclass(step, httpx.TransportError):
             raise step(f"could not reach {request.url}", request=request)
         if isinstance(step, int):
@@ -262,6 +264,15 @@ class NoRetryTests(unittest.TestCase):
                 self.assertTrue(Tmdb(status).by_id().lookup_failed)
         self.assertTrue(Tmdb(httpx.Response(200, text="not json")).by_id().lookup_failed)
 
+    def test_a_search_answer_without_results_is_no_answer(self) -> None:
+        """TMDB answers a search that finds nothing with an empty list, never a 404."""
+        for step in (404, {}, {"results": None}):
+            for media_type in (MediaType.MOVIE, MediaType.SERIES):
+                with self.subTest(step=step, media_type=media_type):
+                    self.assertTrue(Tmdb(step).search(media_type=media_type).lookup_failed)
+                    if step != 404:
+                        self.assertTrue(Tmdb(NOTHING, step).search(media_type=media_type).lookup_failed)
+
     def test_a_cancelled_lookup_stops_at_once(self) -> None:
         """During the first request, during the pause, and during the second request."""
         for label, script, after, asked in (
@@ -328,6 +339,20 @@ class BothFailTests(unittest.TestCase):
 
 
 class KeyTests(unittest.TestCase):
+    def test_the_second_failure_does_not_carry_the_first(self) -> None:
+        """A chained error would bring the first address, and the key in it, into a traceback."""
+        for second in (503, httpx.ReadTimeout, RuntimeError, (60, FOUND)):
+            with self.subTest(second=second):
+                async def ask(client):
+                    with self.assertRaises(Exception) as caught:
+                        await client._get("/movie/5", {"api_key": KEY})
+                    return caught.exception
+
+                error = Tmdb(429, second).run(ask)
+                while error is not None:
+                    self.assertNotIsInstance(error.__context__, (httpx.HTTPStatusError, TimeoutError))
+                    error = error.__context__
+
     def test_no_failure_puts_the_key_in_the_log(self) -> None:
         logging.disable(logging.NOTSET)
         self.addCleanup(logging.disable, logging.CRITICAL)
@@ -335,6 +360,7 @@ class KeyTests(unittest.TestCase):
             ("two answers", [429, 503], "HTTP 503"),
             ("two dropped connections", [httpx.ConnectError, httpx.ReadTimeout], "ReadTimeout"),
             ("a hang", [429, (60, FOUND)], "HTTP 429"),
+            ("a second attempt that breaks", [429, RuntimeError], "failed"),
             ("an unreadable second answer", [429, httpx.Response(200, text="not json")], "failed"),
         ):
             for ask in (Tmdb.search, Tmdb.by_id):
