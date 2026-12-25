@@ -29,7 +29,7 @@ from test_wiring import _throwaway_postgres
 import delivery_fakes as fakes
 import httpx
 
-from vettarr import actions, delivery, events, notify, scheduler, search_jobs
+from vettarr import actions, delivery, events, notify, retry, scheduler, search_jobs
 from vettarr.bot import handlers
 from vettarr.config import settings
 from vettarr.models import (
@@ -61,7 +61,8 @@ def wait_of(item: MediaItem) -> float:
 
 
 def due(item: MediaItem) -> None:
-    """The wait is over."""
+    """The wait is over, and so is the moment its service is known to be down."""
+    retry._down.clear()
     item.retry_after = now() - timedelta(seconds=1)
 
 
@@ -73,6 +74,7 @@ class KeepTryingCase(DeliveryCase):
     """A ``DeliveryCase`` whose items go through the worker's own claim."""
 
     def approved(self, **fields) -> MediaItem:
+        retry._down.clear()
         item, _ref = self.claimed(
             **{"status": ItemStatus.APPROVED, "error_message": None, "reviewed_at": now(), **fields},
         )
@@ -675,7 +677,7 @@ class NoReleaseForABookTests(abreq_tests.SourceCase):
 # ---------------------------------------------------------------------------
 
 
-class FailedSeerrRequestTests(seerr_tests.SourceCase):
+class FailedRequestCase(seerr_tests.SourceCase):
     def retries(self) -> list[fakes.Call]:
         return [c for c in self.seerr.writes() if c.path.endswith("/retry")]
 
@@ -689,6 +691,8 @@ class FailedSeerrRequestTests(seerr_tests.SourceCase):
         drain()
         return request_id, item
 
+
+class FailedSeerrRequestTests(FailedRequestCase):
     def test_it_is_asked_again_at_once_as_the_admin(self) -> None:
         request_id, item = self.failed()
         self.check_downloads()

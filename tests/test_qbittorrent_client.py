@@ -419,17 +419,24 @@ class DuplicateUrlAddTests(unittest.TestCase):
 
         self.assertIsNone(self._add(client))
 
-    def test_add_fails_when_the_torrent_file_cannot_be_fetched(self) -> None:
+    def _assert_a_person_looks(self, client: QBittorrentClient) -> None:
+        """qBittorrent took the link in and lists nothing yet: it may still download."""
+        with self.assertRaises(HandoverError) as caught:
+            self._add(client)
+        self.assertFalse(caught.exception.again)
+        self.assertIn("Look in qBittorrent", str(caught.exception))
+
+    def test_a_person_looks_when_the_torrent_file_cannot_be_fetched(self) -> None:
         client = _url_add_client(httpx.Response(202, json=_PENDING_BODY), [])
         client._indexer_client = _indexer(error=httpx.ConnectError("indexer down"))
 
-        self.assertIsNone(self._add(client))
+        self._assert_a_person_looks(client)
 
-    def test_add_fails_when_the_link_does_not_serve_a_torrent(self) -> None:
+    def test_a_person_looks_when_the_link_does_not_serve_a_torrent(self) -> None:
         client = _url_add_client(httpx.Response(202, json=_PENDING_BODY), [])
         client._indexer_client = _indexer(httpx.Response(200, text="<html>login</html>"))
 
-        self.assertIsNone(self._add(client))
+        self._assert_a_person_looks(client)
 
 
 class WholeListTests(unittest.TestCase):

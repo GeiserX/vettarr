@@ -203,6 +203,9 @@ class FakeSession:
     def add(self, obj):
         self.pending.append(obj)
 
+    async def delete(self, obj):
+        self.store.rows[type(obj)].pop(obj.id, None)
+
     async def flush(self):
         for obj in self.pending:
             self.store.put(obj)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -213,6 +214,7 @@ async def _mark_failed(item_id: int, exc: BaseException | None = None) -> None:
             .returning(MediaItem.title, MediaItem.media_type)
         )
         row = moved.one_or_none()
+        await delivery.forget_marks(session, [item_id])
         await session.commit()
     if row is None:
         return
@@ -271,8 +273,12 @@ async def _pending_add(session, item_id: int) -> Download | None:
     ).scalar_one_or_none()
 
 
-async def _remember_add(item_id: int, info_hash: str, held_before: bool, **release) -> None:
-    """Write down the torrent about to be added, and whether the client held it already (`before_add`)."""
+async def _remember_add(item_id: int, info_hash: str, held_before: bool, **release) -> Callable[[], Awaitable[None]]:
+    """Write down the torrent about to be added, and whether the client held it already (`before_add`).
+
+    Returns what to call when the add never reached the client: that torrent
+    is then no more this item's than it was.
+    """
     async with async_session() as session:
         dl = (
             await session.execute(select(Download).where(Download.media_item_id == item_id))
@@ -280,11 +286,23 @@ async def _remember_add(item_id: int, info_hash: str, held_before: bool, **relea
         if dl is None:
             dl = Download(media_item_id=item_id)
             session.add(dl)
+        was_ours = bool(dl.created_torrent and dl.qbittorrent_hash == info_hash)
         record_torrent_origin(dl, still_ours(dl, AddOutcome(hash=info_hash, created=not held_before)))
         for name in ("download_url", "magnet_url", "torrent_search_id"):
             setattr(dl, name, release.get(name))
         dl.status, dl.progress, dl.started_at = DownloadStatus.PENDING, 0.0, None
         await session.commit()
+
+    async def never_sent() -> None:
+        async with async_session() as session:
+            await session.execute(
+                update(Download)
+                .where(Download.media_item_id == item_id, Download.qbittorrent_hash == info_hash)
+                .values(created_torrent=was_ours)
+            )
+            await session.commit()
+
+    return never_sent
 
 
 async def _attach(ref: ItemRef) -> bool:

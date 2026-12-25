@@ -234,6 +234,10 @@ class SeerrClient:
         """Have Seerr hand a FAILED request on again, as the admin. 409 for one that is not failed."""
         await self._write("POST", f"/api/v1/request/{request_id}/retry")
 
+    async def remove(self, request_id: int | str) -> None:
+        """Delete a request, as the admin: only the admin may once it is approved."""
+        await self._write("DELETE", f"/api/v1/request/{request_id}", missing_ok=True)
+
     async def withdraw(self, request_id: int | str) -> None:
         """Delete a request, as the user who made it. Seerr allows that only while it is pending."""
         await self._write(

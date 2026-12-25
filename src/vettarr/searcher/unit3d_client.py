@@ -27,7 +27,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from vettarr import dryrun, private_file
-from vettarr.retry import parse_retry_after, temporary
+from vettarr.retry import certificate_problem, parse_retry_after, temporary
 from vettarr.searcher.providers import USER_AGENT, fill, session_allowed, shown
 from vettarr.searcher.qbittorrent_client import torrent_info_hash
 
@@ -88,6 +88,9 @@ class _ProviderSession(requests.Session):
         #: The seconds the last request says to wait before the next one,
         #: when it got no answer, a rate limit or a server error. Else None.
         self.outage: float | None = None
+        #: Why the tracker's certificate was not accepted, when that is what
+        #: the last request met: no outage, for it does not pass by itself.
+        self.certificate: str | None = None
 
     def send(self, request, **kwargs):
         if (request.method not in ("GET", "HEAD") or request.body) and dryrun.active():
@@ -107,9 +110,11 @@ class _ProviderSession(requests.Session):
                 request.headers.pop(header, None)
         try:
             resp = super().send(request, **kwargs)
-        except (requests.ConnectionError, requests.Timeout):
-            self.outage = 0.0
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            self.certificate = certificate_problem(exc)
+            self.outage = None if self.certificate else 0.0
             raise
+        self.certificate = None
         self.outage = (
             parse_retry_after(resp.headers.get("Retry-After")) or 0.0 if temporary(resp.status_code) else None
         )

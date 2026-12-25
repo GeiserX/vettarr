@@ -53,6 +53,8 @@ class FakeServer:
         #: (method, path) of calls the server carries out once and whose
         #: answer never arrives.
         self.lost: set[tuple[str, str]] = set()
+        #: (method, path) of calls the server carries out once and answers with a page.
+        self.garbled: set[tuple[str, str]] = set()
 
     def http(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
@@ -80,6 +82,9 @@ class FakeServer:
         if call in self.lost:
             self.lost.discard(call)
             raise httpx.ReadTimeout("the answer was lost", request=request)
+        if call in self.garbled:
+            self.garbled.discard(call)
+            return httpx.Response(200, text="<html></html>")
         return real
 
     def route(self, method, path, params, body, request) -> httpx.Response:
@@ -512,6 +517,9 @@ class FakeSeerr(FakeServer):
             if method == "GET":
                 return _json(200, found)
             if method == "DELETE":
+                user = int(request.headers.get("X-API-User") or ADMIN_ID)
+                if user != ADMIN_ID and (user != found["requestedBy"]["id"] or found["status"] != REQUEST_PENDING):
+                    return _json(401, {"message": "You do not have permission to delete this request."})
                 self.remove_request(found["id"])
                 return httpx.Response(204)
         return _json(404, {"message": "Not Found"})

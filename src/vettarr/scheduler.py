@@ -210,9 +210,15 @@ async def _check_torrent(dl: Download) -> None:
         if seen + 1 < MISSING_LIMIT:
             _missing[dl.id] = seen + 1
             return
+        if await delivery.film_in_library(dl.media_item_id):
+            reason = "the torrent left the download client, and the library has the film"
+            if await _complete(dl, reason=reason):
+                await delivery.completed(dl, note=reason)
+            return
         await delivery.stalled(dl, delivery.RemoteState(
-            problem=f"it no longer has the torrent, in {MISSING_LIMIT} checks in a row. "
-            "Approve the item again to download it again, or reject it",
+            problem=f"it no longer has the torrent, in {MISSING_LIMIT} checks in a row. Either it finished and the "
+            "client's seeding rule removed it, or somebody removed it. Look in the library before you approve "
+            "the item again, because that downloads it again; or reject it",
         ))
         return
     if progress >= 1.0:

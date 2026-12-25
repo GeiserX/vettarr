@@ -425,6 +425,7 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
             log.exception("Tracker %s search failed for '%s'", provider.key, item.title)
             continue
         if error:
+            error = _certificate(provider, client) or error
             log.warning("Tracker %s unavailable for '%s': %s", provider.key, item.title, error)
             problems.append(f"{provider.key}: {error}")
             wait = _outage(client)
@@ -459,6 +460,12 @@ def _outage(client: Any) -> float | None:
     """Seconds to leave a tracker alone when its last request met an outage, else None (`Unit3dClient.outage`)."""
     outage = getattr(client, "outage", None)
     return outage() if outage is not None else None
+
+
+def _certificate(provider: Provider, client: Any) -> str | None:
+    """What is wrong with a tracker's certificate, in words, when its last request met that."""
+    why = getattr(getattr(client, "session", None), "certificate", None)
+    return f"the certificate of {provider.key} was not accepted ({why})" if why else None
 
 
 def store_search(session, item_id: int, result: SearchResult) -> TorrentSearch:
@@ -512,6 +519,8 @@ class AddRefused:
     #: worker tries again; a person's own grab is told `reason`.
     again: bool = False
     retry_after: float | None = None
+    #: The service that is down, when that is why (`retry.HandoverError`).
+    down: str | None = None
 
     def __bool__(self) -> bool:
         return False
@@ -574,7 +583,9 @@ async def add_release(release: Any, media_type: MediaType):
             return not_fetched_refusal(provider.key)
         wait = _outage(client) if not data else None
         if wait is not None:
-            return AddRefused(f"{provider.key} did not hand over the .torrent: it could not be reached.", True, wait)
+            return AddRefused(f"{provider.key} did not hand over the .torrent: it could not be reached.", True, wait, provider.key)
+        if not data and (refused := _certificate(provider, client)):
+            return AddRefused(f"The .torrent was not fetched: {refused}.")
         if not data:
             log.error("Could not fetch the .torrent of '%s' from its tracker", _field(release, "title"))
             return AddRefused(
@@ -592,7 +603,7 @@ async def add_release(release: Any, media_type: MediaType):
     try:
         add_result = await adding
     except retry.HandoverError as exc:
-        return AddRefused(f"{exc}.", exc.again, exc.retry_after)
+        return AddRefused(f"{exc}.", exc.again, exc.retry_after, exc.down)
     if add_result and add_result.created and provider is not None:
         await thank_after_download(provider, torrent_id)
     return add_result or AddRefused(CLIENT_REFUSED)
@@ -666,6 +677,8 @@ async def record_download(
 
 # --- the worker ------------------------------------------------------------
 
+#: What is down when Prowlarr and every direct search failed (`retry.not_while_down`).
+_THE_SEARCH = "The search"
 #: What `search_and_download` answers when a person has to look first.
 HELD = "held"
 _HELD_REASON = "held: "
@@ -792,12 +805,13 @@ async def search_and_download(item: ItemRef) -> str:
             await thank_after_download(linked.provider, linked.torrent_id)
         return "downloading" if add_result else "error"
 
+    retry.not_while_down(_THE_SEARCH)
     result = await search_for(item)
     message = search_failure(result)
     if message and result.problem:
         message = f"{message}: {result.problem}"
     if message and result.again:
-        raise retry.HandoverError(message, again=True, retry_after=result.retry_after)
+        raise retry.HandoverError(message, again=True, retry_after=result.retry_after, down=_THE_SEARCH)
 
     async with async_session() as session:
         ts = store_search(session, item.id, result)
@@ -812,7 +826,7 @@ async def search_and_download(item: ItemRef) -> str:
                 add_result = await add_release(best, item.media_type)
             if isinstance(add_result, AddRefused) and add_result.again:
                 raise retry.HandoverError(
-                    add_result.reason.rstrip("."), again=True, retry_after=add_result.retry_after,
+                    add_result.reason.rstrip("."), again=True, retry_after=add_result.retry_after, down=add_result.down,
                 )
             await record_download(
                 session, item.id, add_result, op=OP_APPROVAL,

@@ -171,6 +171,8 @@ class SourceCase(unittest.TestCase):
             mock.patch.object(search_jobs, "search_and_download", self.search_and_download),
             mock.patch.object(scheduler, "qbt", SimpleNamespace(get_torrent_progress=mock.AsyncMock(return_value=None))),
             mock.patch.dict(scheduler._unanswered, clear=True),
+            mock.patch.dict(retry._down, clear=True),
+            mock.patch.object(retry, "uniform", lambda low, _high: low),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

@@ -32,6 +32,8 @@ from vettarr.models import (
     OP_MANUAL_SEARCH,
     REVIEWABLE_STATUSES,
     ContentCheck,
+    Download,
+    DownloadStatus,
     ItemStatus,
     MediaItem,
     TorrentSearch,
@@ -215,7 +217,9 @@ async def approve(item_id: int) -> ActionResult:
         if row is None:
             exists = await session.get(MediaItem, item_id)
             return _busy(item_id) if exists is not None else _not_found(item_id)
+        await delivery.forget_marks(session, [item_id])
         await session.commit()
+    retry.forget_outages()
     title = row.title
     return ActionResult(
         item_id=item_id,
@@ -236,7 +240,9 @@ async def approve_many(item_ids: Iterable[int]) -> list[int]:
         return []
     async with async_session() as session:
         rows = (await session.execute(_approve_statement(ids))).all()
+        await delivery.forget_marks(session, [row.id for row in rows])
         await session.commit()
+    retry.forget_outages()
     return [row.id for row in rows]
 
 
@@ -445,6 +451,12 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
         claimed = claim.one_or_none()
         if claimed is None:
             return _busy(item_id)
+        # A torrent an earlier approval may have added, with no answer to say so.
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item_id))
+        ).scalar_one_or_none()
+        unsettled = dl is not None and dl.status == DownloadStatus.PENDING and dl.created_torrent
+        left = dl.qbittorrent_hash if unsettled else None
         await session.commit()
 
     add_result = await search_service.add_release(selected, claimed.media_type)
@@ -455,12 +467,24 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
             media_type=claimed.media_type,
             download_url=download_url, magnet_url=magnet, torrent_search_id=search_id,
         )
+        if left and not add_result:
+            # Still the torrent to look for when the item is approved again.
+            await session.execute(
+                update(Download).where(Download.media_item_id == item_id)
+                .values(status=DownloadStatus.PENDING, qbittorrent_hash=left, created_torrent=True)
+            )
+            await session.commit()
 
+    also = ""
+    if add_result and add_result.hash and left and left != add_result.hash:
+        # The picked release takes its place: the title does not download twice.
+        if not await search_service.qbittorrent.remove_torrent(left):
+            also = " An earlier torrent of it could not be removed. Look in qBittorrent."
     title = selected.get("title") or claimed.title
     if add_result:
         return ActionResult(
             item_id=item_id, status=Status.OK, title=title,
-            message=f"{'Would have downloaded' if dryrun.active() else 'Downloading'} {title or 'the release'}.",
+            message=f"{'Would have downloaded' if dryrun.active() else 'Downloading'} {title or 'the release'}.{also}",
         )
     return ActionResult(
         item_id=item_id, status=Status.FAILED, title=title,

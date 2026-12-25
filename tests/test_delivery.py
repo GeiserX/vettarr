@@ -148,6 +148,8 @@ class DeliveryCase(unittest.TestCase):
             mock.patch.object(ingest, "TORRENTS_DIR", self.torrents),
             mock.patch.dict(scheduler._unanswered, clear=True),
             mock.patch.dict(scheduler._missing, clear=True),
+            mock.patch.dict(retry._down, clear=True),
+            mock.patch.object(retry, "uniform", lambda low, _high: low),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -980,7 +982,7 @@ class RadarrDeliveryTests(DeliveryCase):
         self.work(ref)
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.radarr.down = None
-        item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+        self.approve_again(item)
         self.work(ref)
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
 

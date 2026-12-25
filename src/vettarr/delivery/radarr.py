@@ -53,7 +53,7 @@ class RadarrClient:
         }
         added = await self._api.request("POST", "/api/v3/movie", json=body)
         if not isinstance(added, dict) or not added.get("id"):
-            raise DeliveryError("Radarr took the movie and answered without its id")
+            raise DeliveryError("Radarr took the movie and answered without its id", maybe=True)
         return added
 
     async def get(self, movie_id: int | str) -> dict[str, Any] | None:

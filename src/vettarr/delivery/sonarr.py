@@ -108,7 +108,7 @@ class SonarrClient:
         body["seasons"] = _with_seasons(body, seasons, True)
         added = await self._api.request("POST", "/api/v3/series", json=body)
         if not isinstance(added, dict) or not added.get("id"):
-            raise DeliveryError("Sonarr took the series and answered without its id")
+            raise DeliveryError("Sonarr took the series and answered without its id", maybe=True)
         return added
 
     async def get(self, series_id: int | str) -> dict[str, Any] | None:

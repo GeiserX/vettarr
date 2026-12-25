@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from vettarr import dryrun
-from vettarr.retry import HandoverError, parse_retry_after, temporary
+from vettarr.retry import HandoverError, failure_of, is_down, may_have_happened, parse_retry_after, temporary
 
 TIMEOUT_SECONDS = 15.0
 _MESSAGE_LIMIT = 200
@@ -29,10 +29,11 @@ class DeliveryError(HandoverError):
 
     def __init__(
         self, message: str, status: int | None = None, *,
-        unanswered: bool = False, retry_after: float | None = None,
+        unanswered: bool = False, retry_after: float | None = None, maybe: bool = False, down: str | None = None,
     ) -> None:
         super().__init__(
             message, again=unanswered or (status is not None and temporary(status)), retry_after=retry_after,
+            maybe=maybe or (status is not None and may_have_happened(status)), down=down,
         )
         self.status = status
 
@@ -102,11 +103,10 @@ class Api:
                 headers={**self._headers, **(headers or {})},
                 **({"timeout": timeout} if timeout is not None else {}),
             )
-        except httpx.TimeoutException:
-            raise DeliveryError(f"{self.name} did not answer in time", unanswered=True) from None
         except httpx.HTTPError as exc:
+            failure = failure_of(self.name, exc)
             raise DeliveryError(
-                f"{self.name} could not be reached ({type(exc).__name__})", unanswered=True,
+                str(failure), unanswered=failure.again, maybe=failure.maybe, down=failure.down,
             ) from None
         if resp.status_code == 404 and missing_ok:
             return None
@@ -117,6 +117,7 @@ class Api:
             raise DeliveryError(
                 f"{self.name} answered HTTP {resp.status_code}" + (f": {said}" if said else ""),
                 resp.status_code, retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+                down=self.name if is_down(resp.status_code) else None,
             )
         if not resp.content:
             return None
