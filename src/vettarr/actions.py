@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Iterable
 
 from sqlalchemy import and_, or_, select, update
 
-from vettarr import delivery, dryrun, ingest
+from vettarr import delivery, dryrun, ingest, retry
 from vettarr.checker.policy import unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
@@ -36,6 +36,8 @@ from vettarr.models import (
     OP_RECHECK,
     REVIEWABLE_STATUSES,
     ContentCheck,
+    Download,
+    DownloadStatus,
     ItemStatus,
     MediaItem,
     MediaType,
@@ -212,6 +214,7 @@ def _approve_statement(item_ids: Iterable[int], *, overrule: bool = True):
             status=ItemStatus.APPROVED,
             reviewed_at=datetime.now(timezone.utc),
             error_message=None,
+            **retry.CLEARED,
         )
         .returning(MediaItem.id, MediaItem.title, MediaItem.media_type, MediaItem.origin_key)
     )
@@ -264,7 +267,9 @@ async def approve(item_id: int) -> ActionResult:
             if item is None:
                 return _not_found(item_id)
             return ActionResult(item_id=item_id, status=Status.BUSY, message=_not_approvable(item))
+        await delivery.forget_marks(session, [item_id])
         await session.commit()
+    retry.forget_outages()
     title = row.title
     return ActionResult(
         item_id=item_id,
@@ -292,7 +297,9 @@ async def approve_many(item_ids: Iterable[int], *, waiting: Iterable[int] = ()) 
         rows = (await session.execute(_approve_statement(ids, overrule=False).where(or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
         )))).all()
+        await delivery.forget_marks(session, [row.id for row in rows])
         await session.commit()
+    retry.forget_outages()
     return [row.id for row in rows]
 
 
@@ -341,6 +348,7 @@ async def search(
 
     The query is the worker's: the season, never the quality, and no year for
     books. `/rescan` passes NO_MATCH as the only status it may claim from.
+    Not for a request of Seerr or AudioBookRequest: that app searches for it.
 
     Searching decides nothing: the item goes back to the status and the message
     it had, with what was found on offer. The state it was in tells, not
@@ -358,6 +366,11 @@ async def search(
             return SearchOutcome(
                 item_id=item_id, status=Status.FAILED,
                 message="This item has no title to search for.",
+            )
+        if delivery.request_kind(item.origin_key) is not None:
+            return SearchOutcome(
+                item_id=item_id, status=Status.FAILED,
+                message=delivery.grab_refusal(item.media_type, origin_key=item.origin_key),
             )
         if not search_service.has_search():
             # It could only fail: nothing is claimed, stored or changed.
@@ -419,7 +432,10 @@ async def search(
             )
             .values(
                 status=before if put_back else final_status,
-                error_message=error_before if put_back else failure,
+                # Still no release: what the daily asking wrote is still true.
+                error_message=error_before if put_back or final_status is ItemStatus.NO_MATCH else failure,
+                # Still no release: an approved item goes on being asked for every day.
+                **({} if put_back or final_status is ItemStatus.NO_MATCH else retry.CLEARED),
             )
         )
         await session.commit()
@@ -515,6 +531,12 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
         claimed = claim.one_or_none()
         if claimed is None:
             return _busy(item_id)
+        # A torrent an earlier approval may have added, with no answer to say so.
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item_id))
+        ).scalar_one_or_none()
+        unsettled = dl is not None and dl.status == DownloadStatus.PENDING and dl.created_torrent
+        left = dl.qbittorrent_hash if unsettled else None
         await session.commit()
 
     add_result = await search_service.add_release(selected, claimed.media_type)
@@ -525,12 +547,24 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
             media_type=claimed.media_type,
             download_url=download_url, magnet_url=magnet, torrent_search_id=search_id,
         )
+        if left and not add_result:
+            # Still the torrent to look for when the item is approved again.
+            await session.execute(
+                update(Download).where(Download.media_item_id == item_id)
+                .values(status=DownloadStatus.PENDING, qbittorrent_hash=left, created_torrent=True)
+            )
+            await session.commit()
 
+    also = ""
+    if add_result and add_result.hash and left and left != add_result.hash:
+        # The picked release takes its place: the title does not download twice.
+        if not await search_service.qbittorrent.remove_torrent(left):
+            also = " An earlier torrent of it could not be removed. Look in qBittorrent."
     title = selected.get("title") or claimed.title
     if add_result:
         return ActionResult(
             item_id=item_id, status=Status.OK, title=title,
-            message=f"{'Would have downloaded' if dryrun.active() else 'Downloading'} {title or 'the release'}.",
+            message=f"{'Would have downloaded' if dryrun.active() else 'Downloading'} {title or 'the release'}.{also}",
         )
     return ActionResult(
         item_id=item_id, status=Status.FAILED, title=title,

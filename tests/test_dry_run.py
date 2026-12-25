@@ -249,6 +249,8 @@ _CONFIG_DOCUMENT = Read("configfile.put edits the YAML document in memory; the w
 GUARDS: dict[str, object] = {
     # Radarr, Sonarr, Seerr and AudioBookRequest: every call goes through Api.request.
     "delivery/http.py::Api.request": SELF,
+    # Cancelling queue rows: the Api the two clients hand it.
+    "delivery/http.py::arr_cancel": Transport("delivery/http.py", "Api.request", via=("api",)),
     "delivery/radarr.py::RadarrClient.*": _ARR_API,
     "delivery/sonarr.py::SonarrClient.*": _ARR_API,
     "delivery/seerr.py::SeerrClient.*": _ARR_API,

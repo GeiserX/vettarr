@@ -494,16 +494,23 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_rescan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with async_session() as session:
         result = await session.execute(
-            select(MediaItem.id)
+            select(MediaItem.id, MediaItem.origin_key)
             .where(MediaItem.status == ItemStatus.NO_MATCH)
         )
-        item_ids = result.scalars().all()
+        rows = result.all()
 
-    if not item_ids:
+    if not rows:
         await update.message.reply_text("No items with no-match status.")
         return
 
-    await update.message.reply_text(f"Re-searching {len(item_ids)} items...")
+    # Seerr and AudioBookRequest search for their own requests.
+    item_ids = [item_id for item_id, origin_key in rows if delivery.request_kind(origin_key) is None]
+    left_out = len(rows) - len(item_ids)
+    note = (
+        f" Left out {left_out} that Seerr or AudioBookRequest searches for: each is a request there."
+        if left_out else ""
+    )
+    await update.message.reply_text(f"Re-searching {len(item_ids)} items...{note}")
     found = 0
     processed = 0
     for item_id in item_ids:

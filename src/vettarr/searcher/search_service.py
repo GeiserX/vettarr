@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -23,7 +24,7 @@ from typing import Any
 
 from sqlalchemy import select, update
 
-from vettarr import bencode, dryrun
+from vettarr import bencode, dryrun, retry
 from vettarr.config import settings
 from vettarr.config.schema import Config, Provider
 from vettarr.database import async_session
@@ -45,7 +46,13 @@ from vettarr.searcher.prowlarr_client import (
     TorrentResult,
     clean_title,
 )
-from vettarr.searcher.qbittorrent_client import QBittorrentClient, category_for, torrent_info_hash
+from vettarr.searcher.qbittorrent_client import (
+    AddOutcome,
+    QBittorrentClient,
+    before_add,
+    category_for,
+    torrent_info_hash,
+)
 from vettarr.searcher.tracker_guard import GuardedUnit3dClient, TrackerGuard
 from vettarr.searcher.unit3d_client import Unit3dClient
 
@@ -446,6 +453,9 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
     cleaned = clean_title(item.title)
     log.info("Nothing that fits from Prowlarr for '%s', trying direct tracker search", cleaned)
     completed = result.error is None
+    # What failed, and whether any of it may work later.
+    problems = [result.problem] if result.problem else []
+    again, waits = result.again, [result.retry_after or 0.0]
     for provider in searchers:
         client = await _with_session(provider)
         if client is None:
@@ -459,7 +469,13 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
             log.exception("Tracker %s search failed for '%s'", provider.key, item.title)
             continue
         if error:
+            error = _certificate(provider, client) or error
             log.warning("Tracker %s unavailable for '%s': %s", provider.key, item.title, error)
+            problems.append(f"{provider.key}: {error}")
+            wait = _outage(client)
+            if wait is not None:
+                again = True
+                waits.append(wait)
             continue
         completed = True
         if found:
@@ -481,7 +497,24 @@ async def search_for(item: Any, config: Config | None = None) -> SearchResult:
             result = _with_more(result, answer.results)
     if result.results:
         return _best_first(replace(result, error=None), item)
-    return SearchResult(query=result.query, error=None if completed else ALL_UNAVAILABLE)
+    if completed:
+        return SearchResult(query=result.query)
+    return SearchResult(
+        query=result.query, error=ALL_UNAVAILABLE, problem="; ".join(problems) or None,
+        again=again, retry_after=max(waits),
+    )
+
+
+def _outage(client: Any) -> float | None:
+    """Seconds to leave a tracker alone when its last request met an outage, else None (`Unit3dClient.outage`)."""
+    outage = getattr(client, "outage", None)
+    return outage() if outage is not None else None
+
+
+def _certificate(provider: Provider, client: Any) -> str | None:
+    """What is wrong with a tracker's certificate, in words, when its last request met that."""
+    why = getattr(getattr(client, "session", None), "certificate", None)
+    return f"the certificate of {provider.key} was not accepted ({why})" if why else None
 
 
 def store_search(session, item_id: int, result: SearchResult, best: TorrentResult | None) -> TorrentSearch:
@@ -534,6 +567,12 @@ class AddRefused:
     """
 
     reason: str
+    #: The same add may work later: something did not answer, or not now. The
+    #: worker tries again; a person's own grab is told `reason`.
+    again: bool = False
+    retry_after: float | None = None
+    #: The service that is down, when that is why (`retry.HandoverError`).
+    down: str | None = None
 
     def __bool__(self) -> bool:
         return False
@@ -579,7 +618,7 @@ async def add_release(release: Any, media_type: MediaType):
     A release a provider's direct search found is fetched with that
     provider's session and added as a file; any other goes as its magnet or
     link. A torrent this add put in the client is thanked for when the
-    provider asks for it.
+    provider asks for it. Whatever fails answers as an `AddRefused`.
     """
     provider, torrent_id = _origin(release)
     if _field(release, "provider"):
@@ -594,23 +633,43 @@ async def add_release(release: Any, media_type: MediaType):
         if not data and dryrun.active():
             # Its file comes only from the tracker, which counts the fetch as a download.
             return not_fetched_refusal(provider.key)
+        wait = _outage(client) if not data else None
+        if wait is not None:
+            return AddRefused(f"{provider.key} did not hand over the .torrent: it could not be reached.", True, wait, provider.key)
+        if not data and (refused := _certificate(provider, client)):
+            return AddRefused(f"The .torrent was not fetched: {refused}.")
         if not data:
             log.error("Could not fetch the .torrent of '%s' from its tracker", _field(release, "title"))
             return AddRefused(
                 f"The tracker refused the .torrent: {provider.key} did not hand it over with its session. "
                 f"{_session_fix(provider)}"
             )
-        add_result = await qbittorrent.add_torrent_file(data, media_type)
+        adding = qbittorrent.add_torrent_file(data, media_type)
     else:
-        add_result = await qbittorrent.add_torrent(
+        adding = qbittorrent.add_torrent(
             media_type,
             magnet_url=_field(release, "magnet_url"),
             download_url=_field(release, "download_url"),
             expected_title=_field(release, "title"),
         )
+    try:
+        add_result = await adding
+    except retry.HandoverError as exc:
+        return AddRefused(f"{exc}.", exc.again, exc.retry_after, exc.down)
     if add_result and add_result.created and provider is not None:
         await thank_after_download(provider, torrent_id)
     return add_result or AddRefused(CLIENT_REFUSED)
+
+
+def still_ours(dl: Download, add_result: Any) -> Any:
+    """The outcome of an add, for a row that may name this very torrent as the item's own already.
+
+    Added again (the item was approved again after it broke), the torrent is
+    found there by the add. It is still this item's to remove.
+    """
+    if add_result and add_result.hash and dl.created_torrent and dl.qbittorrent_hash == add_result.hash:
+        return AddOutcome(hash=add_result.hash, created=True)
+    return add_result
 
 
 async def record_download(
@@ -643,12 +702,15 @@ async def record_download(
     dl.magnet_url = magnet_url
     dl.download_url = download_url
     dl.category = category_for(media_type) or None
+    add_result = still_ours(dl, add_result)
     record_torrent_origin(dl, add_result)
     dl.status = DownloadStatus.DOWNLOADING if add_result else DownloadStatus.ERROR
     dl.started_at = datetime.now(timezone.utc) if add_result else None
     # A failed add says why on the item. The claim marker it was taken with
     # is not a sentence, and was what the item showed as its error.
-    values: dict[str, Any] = {} if add_result else {"error_message": refusal_of(add_result)}
+    values: dict[str, Any] = dict(retry.CLEARED)
+    if not add_result:
+        values["error_message"] = refusal_of(add_result)
     if op == OP_MANUAL_DOWNLOAD:
         values["reviewed_at"] = datetime.now(timezone.utc)
     await session.execute(
@@ -667,6 +729,8 @@ async def record_download(
 
 # --- the worker ------------------------------------------------------------
 
+#: What is down when Prowlarr and every direct search failed (`retry.not_while_down`).
+_THE_SEARCH = "The search"
 #: What `search_and_download` answers when a person has to look first.
 HELD = "held"
 _HELD_REASON = "held: "
@@ -726,9 +790,24 @@ async def _close(item: ItemRef, status: ItemStatus, message: str | None) -> None
                 MediaItem.status == ItemStatus.SEARCHING,
                 MediaItem.error_message == OP_APPROVAL,
             )
-            .values(status=status, error_message=message)
+            # With no release the count stays: the worker asks again tomorrow.
+            .values(status=status, error_message=message, **(retry.CLEARED if message else {}))
         )
         await session.commit()
+
+
+def _raise_if_linked_down(item: ItemRef) -> None:
+    """Say so when the one torrent that was approved is on a tracker that did not answer, to try it again."""
+    linked = providers.linked_torrent(settings.config.providers, item.external_links)
+    client = _client(linked.provider.key) if linked else None
+    if client is None:
+        return
+    key, wait = linked.provider.key, _outage(client)
+    if wait is not None:
+        raise retry.HandoverError(
+            f"{key} did not answer for the torrent you approved", again=True, retry_after=wait, down=key)
+    if refused := _certificate(linked.provider, client):
+        raise retry.HandoverError(refused, again=False)
 
 
 def _nothing_fits(item: ItemRef, found: list[TorrentResult]) -> str:
@@ -751,7 +830,7 @@ async def _hold(item: ItemRef, reason: str) -> str:
         ]
         moved = await session.execute(
             delivery._claimed(item.id)
-            .values(status=ItemStatus.PENDING_REVIEW, error_message=None, reasons=reasons)
+            .values(status=ItemStatus.PENDING_REVIEW, error_message=None, reasons=reasons, **retry.CLEARED)
             .returning(MediaItem.id)
         )
         held = moved.scalar_one_or_none() is not None
@@ -763,11 +842,27 @@ async def _hold(item: ItemRef, reason: str) -> str:
     return HELD
 
 
+@contextmanager
+def _adding(**release: Any) -> Iterator[None]:
+    """Hand what is being added to the worker's `before_add` note, beside the hash."""
+    note = before_add.get()
+    if note is None:
+        yield
+        return
+    token = before_add.set(partial(note, **release))
+    try:
+        yield
+    finally:
+        before_add.reset(token)
+
+
 async def search_and_download(item: ItemRef) -> str:
     """The post's linked torrent, else `search_for` and its first release that fits.
 
     Returns a status string: 'downloading', 'error', 'no_match', or `HELD`
-    when what was found is not the title that was checked.
+    when what was found is not the title that was checked. Raises
+    `HandoverError` when something it needs did not answer, with nothing
+    written on the item: the caller tries again.
     """
     if not item.title:
         return "no_match"
@@ -785,7 +880,8 @@ async def search_and_download(item: ItemRef) -> str:
         if linked and (doubt := await _linked_doubt(item, linked.data)):
             return await _hold(item, doubt)
         if linked:
-            add_result, url = await qbittorrent.add_torrent_file(linked.data, item.media_type), linked.url
+            with _adding(download_url=linked.url):
+                add_result, url = await qbittorrent.add_torrent_file(linked.data, item.media_type), linked.url
         else:
             # Live adds the linked file. A search would pick another release,
             # so a dry run adds nothing, and the item says why.
@@ -805,19 +901,34 @@ async def search_and_download(item: ItemRef) -> str:
 
     if item.external_links and any(r["text"].startswith(_LINKED) for r in await _approved_reasons(item) or []):
         # A person approved that one torrent, not whatever a search finds.
+        _raise_if_linked_down(item)
         await _close(item, ItemStatus.ERROR, _LINK_FAILED)
         log.error("The linked torrent approved for '%s' (id=%d) could not be fetched", item.title, item.id)
         return "error"
 
+    retry.not_while_down(_THE_SEARCH)
     result = await search_for(item)
+    message = search_failure(result)
+    if message and result.problem:
+        message = f"{message}: {result.problem}"
+    if message and result.again:
+        raise retry.HandoverError(message, again=True, retry_after=result.retry_after, down=_THE_SEARCH)
 
     async with async_session() as session:
         best = first_that_fits(result, item)
         ts = store_search(session, item.id, result, best)
-        await session.flush()
+        # Committed before the add: the note taken before it names this search.
+        await session.commit()
 
         if best is not None:
-            add_result = await add_release(best, item.media_type)
+            with _adding(
+                download_url=best.download_url, magnet_url=best.magnet_url, torrent_search_id=ts.id,
+            ):
+                add_result = await add_release(best, item.media_type)
+            if isinstance(add_result, AddRefused) and add_result.again:
+                raise retry.HandoverError(
+                    add_result.reason.rstrip("."), again=True, retry_after=add_result.retry_after, down=add_result.down,
+                )
             await record_download(
                 session, item.id, add_result, op=OP_APPROVAL,
                 media_type=item.media_type,
@@ -827,12 +938,9 @@ async def search_and_download(item: ItemRef) -> str:
             log.info("Auto-download for '%s' (id=%d): %s", item.title, item.id, "ok" if add_result else "FAILED")
             return "downloading" if add_result else "error"
 
-        await session.commit()
-
     if result.results:
         return await _hold(item, _nothing_fits(item, result.results))
 
-    message = search_failure(result)
     await _close(item, ItemStatus.NO_MATCH if message is None else ItemStatus.ERROR, message)
     if message:
         log.error("%s for '%s' (id=%d)", message, item.title, item.id)

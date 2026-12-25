@@ -109,7 +109,7 @@ class FormatTagTests(unittest.TestCase):
             "(MP3-Narrated)", "(MP3)", "(Full Cast)", "(M4B)", "(EPUB)",
             "(PDF)", "(MOBI)", "(AZW3)", "(CBR)", "(CBZ)", "(epub)",
             "(EPUB, PDF)", "(MP3 - Full Cast)", "[EPUB]", "[PDF/EPUB]",
-            "( mp3 )", "(Epub y Pdf)", "(full  cast)",
+            "( mp3 )", "(Epub y Pdf)", "(EPUB Y PDF)", "(MP3 AND PDF)", "(full  cast)",
         ):
             with self.subTest(tag=tag):
                 q = build_query(f"Un titulo cualquiera {tag} - Nombre Ejemplo", self.TAGS)
@@ -609,6 +609,17 @@ class JoinedTitleTests(unittest.TestCase):
         self.assertEqual(_pick("La casa 2", "La casa 2 = The house 2"), 0)
         self.assertIsNone(best_match([_listed("La casa = The house")], build_query("La casa - Distinta Persona")))
 
+    def test_each_side_of_a_translation_keeps_its_own_numbers(self) -> None:
+        asked = "Crónica Vol. 1 Parte 2"
+        self.assertEqual(_pick(asked, f"{asked} = Chronicle Vol. 1 Part 2"), 0)
+        self.assertEqual(_pick(asked, f"{asked} = Chronicle"), 0)
+        self.assertIsNone(_pick(asked, f"{asked} = Chronicle Vol. 2 Part 1"))
+
+    def test_the_same_words_as_two_works_are_not_one_with_a_subtitle(self) -> None:
+        self.assertIsNone(_pick("La casa: Otro libro", "La casa / Otro libro"))
+        self.assertIsNone(_pick("La casa / Otro libro", ("La casa", "Otro libro")))
+        self.assertEqual(_pick("La casa: Otro libro", "La casa / Otro libro", ("La casa", "Otro libro")), 1)
+
     def test_two_books_in_one_volume_are_neither_of_them(self) -> None:
         long = "Una historia bastante larga que no acaba nunca"
         for asked, listed in (
@@ -699,11 +710,11 @@ class LongTitleTests(unittest.TestCase):
         self.assertEqual(_pick(title, title.upper()), 0)
         self.assertIsNone(_pick(title, title + "s"))
 
-    def test_a_title_of_ten_thousand_characters_is_quick(self) -> None:
+    def test_a_title_of_twenty_thousand_characters_is_quick(self) -> None:
         shapes = ["a / ", "a = ", "(", ")", ": ", "( ", "/ ", " ", "ab", "zyxwvutsrq", "mp3 ", "(mp3 ", "9", "é", "語",
                   "i ", "one ", "vol. ", "- ", "\u0301", "(revised ", "revised and ", "2nd ", "x\t"]
         for shape in shapes:
-            text = ("Crónica " + shape * 10_000)[:10_000]
+            text = ("Crónica " + shape * 20_000)[:20_000]
             for asked, title, subtitle in (
                 (text, text[:-1] + "z", ""), (text[::-1], text, ""), (f"Crónica: {text}", "Crónica", text[::-1]),
                 (f"Crónica ({text}", text, text),
@@ -713,7 +724,8 @@ class LongTitleTests(unittest.TestCase):
                     steps = (lambda: build_query(asked),
                              lambda: best_match([record] * 5, BookQuery(asked, asked, AUTHOR)))
                     for step in steps:
-                        self.assertLess(self._seconds(step), 0.05)
+                        # About 40 ms on a laptop and 110 on a slow runner. The mildest quadratic step seen took 380.
+                        self.assertLess(self._seconds(step), 0.25)
 
     @staticmethod
     def _seconds(step) -> float:
@@ -823,6 +835,46 @@ class EditionSearchTests(_LookupCase):
             with self.subTest(before=len(before)):
                 verdict = self._check("Crónica (Spanish Edition)", *before, 429, body)
                 self.assertEqual((verdict.source, verdict.subjects), ("googlebooks", ["A", "B", "C"]))
+
+
+class SecondOpinionTests(_LookupCase):
+    @staticmethod
+    def _volume(title, *subjects, **more):
+        return _google([{"volumeInfo": {"title": title, "authors": [AUTHOR], "categories": list(subjects), **more}}])
+
+    def test_a_held_record_takes_subjects_only_from_its_own_title(self) -> None:
+        for asked, listed, google, subjects in (
+            ("Crónica", "Crónica", "Crónica: Las noches", []),
+            ("Crónica", "Crónica", "Crónica", ["A"]),
+            ("Crónica", "Crónica: Las noches", "Crónica", ["A"]),
+            ("Crónica", "Crónica: Las noches", "Crónica: Las noches", ["A"]),
+            ("Crónica", "Crónica: Las noches", "Crónica: Los días", []),
+            ("Crónica (2nd Edition)", "Crónica", "Crónica (Second Edition)", ["A"]),
+        ):
+            with self.subTest(asked=asked, listed=listed, google=google):
+                verdict = self._check(asked, self._doc(listed), self._volume(google, "A"))
+                self.assertTrue(verdict.matched)
+                self.assertEqual(verdict.subjects, subjects)
+
+    def test_another_edition_answers_for_the_work_only(self) -> None:
+        facts = {"language": ["eng"], "publisher": ["Example House"], "number_of_pages_median": 300}
+        for asked, listed, same in (
+            ("Crónica (Spanish Edition)", "Crónica (English Edition)", False),
+            ("Crónica (Spanish Edition, 2nd Edition)", "Crónica (English Edition, 2nd Edition)", False),
+            ("Crónica (2nd Edition)", "Crónica [Second Edition]", True),
+            ("Crónica (Spanish Edition)", "Crónica", True),
+            ("Crónica", "Crónica (English Edition)", True),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                verdict = self._check(asked, self._doc(listed, "A", **facts))
+                self.assertEqual(verdict.subjects, ["A"])
+                self.assertEqual((verdict.languages, verdict.publishers, verdict.pages),
+                                 (["eng"], ["Example House"], 300) if same else ([], [], None))
+
+    def test_google_books_that_is_off_is_never_asked(self) -> None:
+        self.assertFalse(self._check("Crónica", _openlibrary([]), google_books=False).matched)
+        self.assertTrue(self._check("Crónica", self._doc("Crónica"), google_books=False).matched)
+        self.assertEqual(self._check("Crónica", 500, google_books=False).error, "http 500 from Open Library")
 
 
 class CatalogueErrorTests(_LookupCase):
@@ -1225,6 +1277,19 @@ class ThrottleTests(unittest.TestCase):
         self.assertTrue(check_book_sync(f"Crónica (2nd Edition) - {AUTHOR}").matched)
         asked = [urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("title") for url in self.urls]
         self.assertEqual(asked, [["Crónica (2nd Edition)"], ["Crónica"], None, ["Crónica"]])
+
+    def test_google_books_that_is_off_is_neither_asked_nor_named(self) -> None:
+        for retry_after, slept in (("5", [5.0]), ("31", [])):
+            with self.subTest(retry_after=retry_after):
+                book_client._cooling_until.clear()
+                self.now += 1000
+                self.slept.clear()
+                self.answers[self.OL] = [(429, retry_after), self._open_book("A")]
+                verdict = check_book_sync(self.BOOK, google_books=False)
+                self.assertEqual((verdict.matched, self.slept), (bool(slept), slept))
+        self._assert_unread(verdict)
+        self.assertEqual(verdict.error, "http 429 from Open Library, which is limiting requests")
+        self.assertEqual(set(self._hosts()), {self.OL})
 
     # -- how long a catalogue rests --
 

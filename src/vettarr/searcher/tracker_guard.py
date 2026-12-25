@@ -48,14 +48,13 @@ import hashlib
 import logging
 import threading
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
 import requests
 
 from vettarr import events
+from vettarr.retry import parse_retry_after
 from vettarr.searcher.unit3d_client import TorrentResult, Unit3dClient
 
 log = logging.getLogger(__name__)
@@ -77,26 +76,6 @@ ERROR_STATUS_LIMIT = 3
 # Failure kinds. Only a SESSION failure can be cleared by a new cookie file.
 SESSION_FAILURE = "session"
 RATE_LIMIT_FAILURE = "rate-limit"
-
-
-def parse_retry_after(value: str | None) -> float | None:
-    """Return `Retry-After` as seconds from now, for both allowed forms."""
-    if not value:
-        return None
-    value = value.strip()
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        pass
-    try:
-        when = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
-        return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 class TrackerGuard:
