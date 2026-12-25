@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 dependencies = [
     "telethon>=1.37.0",
     "cryptg>=0.4",
-    "python-telegram-bot>=22.0",
+    "python-telegram-bot>=22.8",
     "fastapi>=0.133.0",
     # 1.7.0 is the first to check the Host header before building request.url from it.
     "starlette>=1.7.0",
