@@ -762,9 +762,9 @@ def _default_languages() -> dict[str, list[str]]:
 class ReleaseWords(Block):
     """How a post or a release name says a language, subtitles or a whole season.
 
-    The defaults are English. A list written in the file replaces its default
-    whole, so it holds every word the operator's posts use, English ones
-    included. Words match case-insensitively and never inside a longer word;
+    The defaults are English, and ``companion_words`` has Spanish too. A list
+    written in the file replaces its default whole, so it holds every word the
+    operator's posts use, English ones included. Words match case-insensitively and never inside a longer word;
     a space matches any run of whitespace; ``/.../`` is a regular expression.
     """
 
@@ -782,6 +782,28 @@ class ReleaseWords(Block):
     # A book's title is searched without such a bracket.
     format_tags: list[ReleaseWord] = Field(
         default_factory=lambda: ["mp3", "m4a", "m4b", "epub", "pdf", "mobi", "azw", "azw3", "cbr", "cbz"],
+    )
+    # The words a bracket that names an edition is made of: "(2nd Edition)".
+    # When Open Library has nothing under the whole title, it is asked once
+    # more without such a bracket. Two titles are compared without it.
+    edition_tags: list[ReleaseWord] = Field(
+        default_factory=lambda: [
+            r"/(?:english|spanish|french|german|italian|portuguese|japanese|korean|catalan)\s+edition/",
+            r"/(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth)\s+edition/",
+            r"/(?:revised|updated|expanded|unabridged)(?:\s+edition)?/",
+        ],
+    )
+    # The words that make a title another work than the one it names: "X: A
+    # Study Guide" is not "X". One title with such a word and one without it
+    # are never the same book. Accents and punctuation do not count.
+    companion_words: list[ReleaseWord] = Field(
+        default_factory=lambda: [
+            "study guide", "summary", "analysis", "workbook", "companion", "key takeaways", "trivia",
+            "parody", "coloring book", "graphic novel", "manga", "screenplay", "abridged", "young readers",
+            "box set", "boxed set", "omnibus", "trilogy", "collection", "sequel",
+            "guía", "resumen", "análisis", "cuaderno", "parodia", "novela gráfica", "guion",
+            "edición infantil", "trilogía", "edición integral", "colección",
+        ],
     )
 
 
@@ -1090,6 +1112,12 @@ def warnings(cfg: Config) -> list[tuple[Loc, str]]:
                 (("providers", n, "keep_alive"), "jitter_minutes is not below every_minutes, so many waits are "
                  "cut to the 1-minute floor and the visits come back to back; keep the jitter below the interval")
             )
+    google = cfg.integrations.google_books
+    if google is not None and google.enabled and not google.api_key:
+        out.append(
+            (("integrations", "google_books"), "google_books has no api_key, and the quota shared by requests "
+             "without one is usually spent, so its lookups fail with http 429; add a free API key")
+        )
     delivered = {target for target in cfg.deliver.values() if target != "none"}
     takers = [name for name in ("qbittorrent", "radarr", "sonarr") if cfg.integrations.enabled(name)]
     if takers and not cfg.deliver:
