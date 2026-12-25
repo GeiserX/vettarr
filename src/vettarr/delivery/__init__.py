@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from vettarr import dryrun, events, ingest, retry
 from vettarr.checker.policy import META_IDENTITY, legacy_reasons
@@ -291,7 +291,7 @@ async def _mark(
             session.add(dl)
         if fresh or _in_doubt(dl):
             before = {}  # nothing worth keeping: `_unmark` drops the row
-            dl.created_torrent = False
+            dl.delivery_target = None  # so `record_delivery` adds to nothing it said
         else:
             before = {name: getattr(dl, name) for name in _MARK}
         record_delivery(dl, target, remote_id, True, changes)
@@ -328,11 +328,7 @@ async def _unmark(item: Any, before: dict[str, Any] | None) -> None:
         if before:
             await session.execute(update(Download).where(Download.media_item_id == item.id).values(**before))
         else:
-            dl = (
-                await session.execute(select(Download).where(Download.media_item_id == item.id))
-            ).scalar_one_or_none()
-            if dl is not None:
-                await session.delete(dl)
+            await session.execute(delete(Download).where(Download.media_item_id == item.id))
         await session.commit()
 
 
