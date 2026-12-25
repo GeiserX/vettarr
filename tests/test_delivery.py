@@ -2581,7 +2581,7 @@ class DeliveryMigrationTests(unittest.TestCase):
         cfg = AlembicConfig()
         cfg.set_main_option("script_location", str(_ROOT / "alembic"))
         scripts = ScriptDirectory.from_config(cfg)
-        self.assertEqual(scripts.get_heads(), ["0005_delivery_targets"])
+        self.assertEqual(scripts.get_heads(), ["0006_retries_and_named_title"])
 
 
 if __name__ == "__main__":

@@ -170,6 +170,9 @@ class MediaItem(Base):
     release_group: Mapped[str | None] = mapped_column(String(100))
     external_links: Mapped[list | None] = mapped_column(JSONB, default=list)
     telegram_photo_path: Mapped[str | None] = mapped_column(String(200))
+    #: The TMDB id the request itself named (a link), or a person chose. It is
+    #: looked up by this and never searched for. NULL when it was searched.
+    named_tmdb_id: Mapped[int | None] = mapped_column(Integer)
 
     status: Mapped[ItemStatus] = mapped_column(
         Enum(ItemStatus, name="itemstatus"), default=ItemStatus.PENDING_PARSE
@@ -193,6 +196,10 @@ class MediaItem(Base):
     signals: Mapped[dict | None] = mapped_column(JSONB)
     policy_outcome: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
+    #: Tries of the current hand-over that nothing settled yet, and when the
+    #: next is due. Both NULL when nothing is being retried.
+    retry_count: Mapped[int | None] = mapped_column(Integer)
+    retry_after: Mapped[str | None] = mapped_column(DateTime(timezone=True))
 
     created_at: Mapped[str] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[str] = mapped_column(
@@ -231,6 +238,8 @@ class ContentCheck(Base):
 
     tmdb_id: Mapped[int | None] = mapped_column(Integer)
     tmdb_title: Mapped[str | None] = mapped_column(String(500))
+    #: The title in the work's own language. NULL on rows checked before it was kept.
+    tmdb_original_title: Mapped[str | None] = mapped_column(Text)
     imdb_id: Mapped[str | None] = mapped_column(String(20))
     poster_url: Mapped[str | None] = mapped_column(String(500))
     backdrop_url: Mapped[str | None] = mapped_column(String(500))
