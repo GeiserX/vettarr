@@ -743,10 +743,12 @@ class SilentClientTests(OneDeliveryCase):
         for _ in range(2):
             self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
             await self.silent_for(scheduler.UNANSWERED_LIMIT - 1)
+            # Before the client answers: its answer would take a stall back.
+            self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
             self.qbt.get_torrent_progress.side_effect = None
             await self.silent_for(1)
-        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
-        self.assertEqual(scheduler._unanswered, {})
+            self.assertEqual(scheduler._unanswered, {})
+        self.assertEqual(said(), [])
 
     async def test_silence_does_not_count_as_a_missing_torrent(self) -> None:
         item_id = await self.put(download={"qbittorrent_hash": HASH})
