@@ -405,6 +405,20 @@ release_words:
   full_season: [complete, '/\bseason\s+\d+\b/']   # [PACK] and a bare S01 always count
   # A bracket of these alone is left out of a book's title: "(MP3)", "[EPUB, PDF]".
   format_tags: [mp3, m4a, m4b, epub, pdf, mobi, azw, azw3, cbr, cbz]
+  # Open Library is asked again without a bracket of these alone: "(2nd Edition)".
+  edition_tags:
+    - '/(?:english|spanish|french|german|italian|portuguese|japanese|korean|catalan)\s+edition/'
+    - '/(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth)\s+edition/'
+    - '/(?:revised|updated|expanded|unabridged)(?:\s+edition)?/'
+  # A book's title with one of these (English and Spanish) is another work than
+  # the title without it: "X: A Study Guide" is not "X".
+  companion_words: [
+    study guide, summary, analysis, workbook, companion, key takeaways,
+    trivia, parody, coloring book, graphic novel, manga, screenplay, abridged,
+    young readers, box set, boxed set, omnibus, trilogy, collection, sequel,
+    guía, resumen, análisis, cuaderno, parodia, novela gráfica, guion,
+    edición infantil, trilogía, edición integral, colección,
+  ]
 
 # --- Notifications -----------------------------------------------------------
 # An Apprise API /notify endpoint or a plain http(s) webhook; gets each
