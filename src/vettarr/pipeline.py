@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import re
 import unicodedata
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from sqlalchemy import select, update
 
 from vettarr import delivery, dryrun, events, language
 from vettarr.checker.book_client import BookVerdict, check_book
-from vettarr.checker.folding import normalise
-from vettarr.checker.gather import context_signals, gather_signals, title_rule_hits
+from vettarr.checker.folding import fold, normalise
+from vettarr.checker.gather import context_signals, gather_signals, identity, title_rule_hits
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
     APPROVE,
+    META_IDENTITY,
     REJECT,
     REVIEW,
     RULE,
@@ -44,6 +46,7 @@ from vettarr.models import (
     Recommendation,
 )
 from vettarr.parser.regex_parser import classify_non_media, drop_bracketed, parse_message
+from vettarr.searcher import fits as releases
 from vettarr.searcher.qbittorrent_client import QBittorrentClient, category_for
 
 log = logging.getLogger(__name__)
@@ -87,6 +90,13 @@ _STOPWORDS = language.STOPWORDS
 # accent-free title. A year alone is not an edition: novels carry years too.
 _ISSUE = re.compile(r"(?:\bn(?:[ºo°]|um(?:ero)?)?\.?\s*|#\s*)(\d{1,5})\b")
 _MONTH = re.compile(r"\b(" + "|".join(sorted(language.MONTHS, key=len, reverse=True)) + r")\b")
+# Where a text goes on naming seasons in a way that is not read here ("Seasons 1, 2 & 3"), or means them all.
+_UNCLEAR_SEASONS = re.compile(
+    rf"(?<!\w)(?:s|(?:{releases._SEASON_WORDS})\s?)\d{{1,2}}(?:-s?\d{{1,2}})?+(?:\s-\s|[\s-])"
+    r"(?:(?:and|y|et|und|to|a|al)\s)?\d{1,2}(?!\w)"
+    r"|(?<!\w)(?:complete (?:series|collection)|(?:mini)?series? complet[ea]|all (?:the )?seasons"
+    r"|todas las temporadas|integrale?|box ?set|collection|coleccion)(?!\w)")
+_NUMBER_MARKERS = frozenset("part parte vol volume volumen tomo book libro chapter capitulo no".split())
 # A month in a film or series title is part of its name, not an edition.
 _NO_EDITIONS = {MediaType.MOVIE, MediaType.SERIES}
 
@@ -103,6 +113,7 @@ def _fold(title: str) -> str:
     return "".join(c for c in t if unicodedata.category(c) != "Mn").lower()
 
 
+@functools.lru_cache(maxsize=8192)
 def _edition(title: str) -> Edition | None:
     """The issue a periodical title names, or None for anything that is not one."""
     folded = _fold(_FILE_EXT.sub("", title))
@@ -184,6 +195,208 @@ def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
     return overlap >= 0.85
 
 
+@dataclass(eq=False)
+class Work:
+    """One side of a duplicate check: an item, a stored row, or the name of a torrent."""
+
+    title: str
+    media_type: MediaType
+    from_client: bool = False
+    #: The season its column has, and the text that was read from. No text: the column says it all.
+    season: str | None = None
+    text: str = ""
+    #: The title as an issue of a periodical is told by it, when that is another.
+    dated: str | None = None
+    #: Only an id a request named, or one whose identity check passed.
+    tmdb_id: int | None = None
+    #: What TMDB calls it, from a match that is confirmed.
+    tmdb_title: str | None = None
+    tmdb_original_title: str | None = None
+    #: What `releases.fits` asks an item for as well.
+    year: int | None = None
+    episode: str | None = None
+
+    @functools.cached_property
+    def years(self) -> frozenset[int]:
+        """The years it states: an item in its column, a torrent anywhere in its name."""
+        if not self.from_client:
+            return frozenset({self.year} - {None})
+        return frozenset(int(y) for y in _YEAR.findall(self.title.replace("_", " ")))
+
+    @functools.cached_property
+    def seasons(self) -> frozenset[int] | None:
+        """Every season it covers, or None when that is not certain.
+
+        The parser keeps the first season of a pack ("S01" of "S01-S03"), so
+        the text is read again, and a season it does not name is not certain.
+        """
+        column = delivery.seasons_of(self.season) or []
+        if not self.text:
+            return frozenset(column) or None
+        named: set[int] = set()
+        for line in self.text.splitlines():
+            line = releases._ascii_dashes(line)
+            read = releases._seasons(line)
+            if _UNCLEAR_SEASONS.search(line):
+                return None
+            named |= read.whole | {season for season, _ in read.episodes}
+        span = named.union(column)
+        return frozenset(range(min(span), max(span) + 1)) if named else None
+
+    @functools.cached_property
+    def squeezed(self) -> str:
+        """The name without spaces, with ü as u and as ue: where to look for a word cheaply."""
+        name = releases._prepared(self.title)
+        return fold(f"{name}|{name.translate(releases._UMLAUTS)}").replace(" ", "")
+
+    @functools.cached_property
+    def telling_words(self) -> list[list[str]]:
+        """For each name it has, the words no spelling changes: every release of it has them all."""
+        names = [releases._title_and_author(self)[0]] if self.media_type in _BOOK_TYPES else releases._names(self)
+        return [
+            [w for w in fold(releases._JOINERS.sub(" ", name).replace("'", " ")).split()
+             if len(w) > 1 and releases._token(w) == w and w not in releases._AND | _NUMBER_MARKERS]
+            for name in [*names, *(n.translate(releases._UMLAUTS) for n in names)]
+        ]
+
+    @functools.cached_property
+    def numbered(self) -> tuple[list[str], list[str], bool]:
+        """The title's other words, its numbers (2, II and two are one), and whether one ends a part of it."""
+        words, numbers, last = [], [], False
+        name = drop_bracketed(drop_bracketed(releases._prepared(self.title), "[]", " - "), "()", " - ")
+        for part in releases._SPLIT.split(name):
+            part = [releases._token(w) for w in normalise(releases._untagged(part).replace("'", "")).split()]
+            part = [w for w in part if w not in _NUMBER_MARKERS]
+            numbers += [w for w in part if w.isdecimal()]
+            words += [w for w in part if not w.isdecimal()]
+            last = last or (len(part) > 1 and part[-1].isdecimal())
+        return sorted(words), numbers, last
+
+    @functools.cached_property
+    def segments(self) -> list[str]:
+        """The parts of a book's name: its title, its author, and whatever else it says."""
+        parts = releases._SPLIT.split(_QUALITY.sub("", releases._prepared(self.title)))
+        return [p for p in map(releases._untagged, parts) if normalise(p)]
+
+
+@functools.lru_cache(maxsize=8192)
+def _release_work(name: str, media_type: MediaType) -> Work:
+    """A torrent's name, read once however many items are compared with it."""
+    return Work(name, media_type, from_client=True, text=name)
+
+
+def _other_number(a: Work, b: Work) -> bool:
+    """Whether the same words carry another number: "Part 1" and "Part 2", "Title" and "Title II"."""
+    (words, na, ends_a), (others, nb, ends_b) = a.numbered, b.numbered
+    if words != others or na == nb:
+        return False
+    if na and nb:
+        return len(na) == len(nb)
+    # A first part often does not say so, and a number in front may count files.
+    return bool(words) and len(na + nb) == 1 and (ends_a or ends_b) and int((na + nb)[0]) > 1
+
+
+def _other_author(a: Work, b: Work) -> bool:
+    """Whether two books of one title each name a person, and these share no name."""
+    if len(a.segments) != 2 or len(b.segments) != 2:
+        return False
+    return any(
+        releases._same(title, listed) and releases._person(one) and releases._person(other)
+        and not releases._agrees(one, other) and not {*normalise(one).split()} & {*normalise(other).split()}
+        for title, one in (a.segments, a.segments[::-1]) for listed, other in (b.segments, b.segments[::-1])
+    )
+
+
+def _years_apart(a: Work, b: Work) -> bool:
+    """Whether both say their year and the two are more than one apart."""
+    if any(abs(x - y) <= 1 for x in a.years for y in b.years):
+        return False
+    # "Title 1984" is not of 1984.
+    return all(x.years - {int(y) for y in _YEAR.findall(other.title)} for x, other in ((a, b), (b, a)))
+
+
+def same_work(ours: Work, theirs: Work) -> bool:
+    """Whether `theirs` may be a copy of `ours`. Every duplicate check asks this.
+
+    A copy that is missed is downloaded twice, and a wrong hold costs a
+    question: so what looks alike is held, unless something both of them
+    state says that they are two works.
+    """
+    media_type, dated = ours.media_type, ours.dated or ours.title
+    if media_type == MediaType.MAGAZINE or (
+        media_type not in _NO_EDITIONS and _same_edition(dated, theirs.title) is not None
+    ):
+        return titles_match(dated, theirs.title, media_type)
+    same_id = ours.tmdb_id is not None and ours.tmdb_id == theirs.tmdb_id
+    if not (same_id or titles_match(dated, theirs.title, media_type) or _named_alike(ours, theirs)):
+        return False
+    if media_type == MediaType.SERIES and ours.seasons and theirs.seasons and not ours.seasons & theirs.seasons:
+        return False
+    if same_id:
+        return True
+    return not (
+        (ours.tmdb_id is not None and theirs.tmdb_id is not None)
+        or (media_type == MediaType.MOVIE and _years_apart(ours, theirs))
+        or (media_type != MediaType.SERIES and _other_number(ours, theirs))
+        or (media_type in _BOOK_TYPES and _other_author(ours, theirs))
+    )
+
+
+def _named_alike(ours: Work, theirs: Work) -> bool:
+    """What `titles_match` cannot see: a short title, 2 for II, a release under the original title."""
+    if ours.squeezed and ours.squeezed == theirs.squeezed:
+        return True
+    if not any(all(w in theirs.squeezed for w in words) for words in ours.telling_words):
+        return False  # Reading a name takes a millisecond, and there are thousands.
+    # Any season will do here, so the name is asked only for the ones it has itself.
+    asked = replace(ours, season=None, episode=theirs.title)
+    return releases.fits(theirs.title, asked)[0]
+
+
+def _item_work(item: MediaItem, tmdb: TMDBResult | None) -> Work:
+    """The item being decided. ``tmdb`` is the match its check just found, if there was one."""
+    known = tmdb if (identity(tmdb, item) or {}).get("ok") else None
+    work = _stored_work(
+        item.media_type, item.title, item.year, item.season, item.raw_text, item.named_tmdb_id, item.origin_key,
+        known.tmdb_id if known else None, True,
+    )
+    # A confirmed match lends the item the names TMDB has for it.
+    names = {"tmdb_title": known.title, "tmdb_original_title": known.original_title} if known else {}
+    return replace(work, dated=_dup_title(item), **names)
+
+
+@functools.lru_cache(maxsize=8192)
+def _stored_work(
+    media_type: MediaType, title: str, year: int | None = None, season: str | None = None, raw_text: str | None = None,
+    named_tmdb_id: int | None = None, origin_key: str | None = None,
+    checked_tmdb_id: int | None = None, checked_ok: bool | None = None,
+) -> Work:
+    """A row of the duplicate query. An id that was only looked up counts when its identity check passed."""
+    # What a Seerr request asks for is written by its source, id and seasons both.
+    request = seerr_api.request_of(origin_key) is not None
+    link = tmdb_link(raw_text) if request else None
+    tmdb_id = link[1] if link else named_tmdb_id or (checked_tmdb_id if checked_ok is True else None)
+    return Work(
+        title, media_type, year=year, season=season, tmdb_id=tmdb_id if media_type in _VIDEO_TYPES else None,
+        text="" if request else f"{title}\n{raw_text or ''}",
+    )
+
+
+async def _first_copy(ours: Work, others: list[tuple]) -> str | None:
+    """The first of these (title, reader, its arguments) that may be the same work.
+
+    In a thread: comparing thousands of them would hold up everything else.
+    """
+    return await asyncio.to_thread(
+        lambda: next((title for title, read, args in others if same_work(ours, read(*args))), None))
+
+
+async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
+    """The name of a torrent in qBittorrent that may be this item, or None."""
+    names = await _get_qbt_names(_qbt_category(item))
+    return await _first_copy(_item_work(item, tmdb), [(n, _release_work, (n, item.media_type)) for n in names])
+
+
 _qbt_name_cache: list[tuple[str, str]] = []
 _qbt_cache_ts: float = 0
 _qbt_cache_lock = asyncio.Lock()
@@ -250,9 +463,11 @@ def _dup_title(item: MediaItem) -> str:
     return item.title
 
 
-async def _matching_title(session, item: MediaItem, statuses, earlier_only=False):
+async def _matching_title(
+    session, item: MediaItem, statuses, earlier_only=False, *, tmdb: TMDBResult | None = None,
+):
     """The title of another item in one of `statuses` that is this one, or None."""
-    title = _dup_title(item)
+    ours = _item_work(item, tmdb)
     conditions = [
         MediaItem.id != item.id,
         # A film and the book it adapts share a title, never a download.
@@ -264,14 +479,19 @@ async def _matching_title(session, item: MediaItem, statuses, earlier_only=False
         # Of two posts racing each other, only the later one gives way, so
         # exactly one of them still downloads.
         conditions[0] = MediaItem.id < item.id
-    existing = await session.execute(select(MediaItem.title).where(*conditions))
-    for (db_title,) in existing:
-        if db_title and titles_match(title, db_title, item.media_type):
-            return db_title
-    return None
+    # The stored check is joined: a relationship cannot be read on an async session.
+    existing = await session.execute(
+        select(
+            MediaItem.title, MediaItem.year, MediaItem.season, MediaItem.raw_text, MediaItem.named_tmdb_id,
+            MediaItem.origin_key, ContentCheck.tmdb_id, MediaItem.signals[META_IDENTITY]["ok"].as_boolean(),
+        )
+        .outerjoin(ContentCheck, ContentCheck.media_item_id == MediaItem.id)
+        .where(*conditions)
+    )
+    return await _first_copy(ours, [(row[0], _stored_work, (item.media_type, *row)) for row in existing if row[0]])
 
 
-async def _check_duplicate(session, item: MediaItem) -> str | None:
+async def _check_duplicate(session, item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
     """Return the matching title if this item is a duplicate, else None.
 
     Checks vettarr DB (already downloaded/approved) and qBittorrent.
@@ -279,22 +499,20 @@ async def _check_duplicate(session, item: MediaItem) -> str | None:
     if not _comparable(item):
         return None
 
-    db_title = await _matching_title(session, item, _SETTLED_STATUSES)
+    db_title = await _matching_title(session, item, _SETTLED_STATUSES, tmdb=tmdb)
     if db_title:
         return f"Already approved in vettarr: {db_title}"
 
-    category = _qbt_category(item)
-    qbt_names = await _get_qbt_names(category)
-    title = _dup_title(item)
-    for name in qbt_names:
-        if titles_match(title, name, item.media_type):
-            where = f"qBittorrent ({category})" if category else "qBittorrent"
-            return f"Already in {where}: {name}"
+    name = await _matching_torrent(item, tmdb=tmdb)
+    if name:
+        category = _qbt_category(item)
+        where = f"qBittorrent ({category})" if category else "qBittorrent"
+        return f"Already in {where}: {name}"
 
     return None
 
 
-async def _check_in_flight_twin(session, item: MediaItem) -> str | None:
+async def _check_in_flight_twin(session, item: MediaItem, *, tmdb: TMDBResult | None = None) -> str | None:
     """An earlier post of the same title that nobody has decided yet, or None.
 
     Read only by the auto-approval policy. It never becomes a duplicate
@@ -303,7 +521,7 @@ async def _check_in_flight_twin(session, item: MediaItem) -> str | None:
     if not _comparable(item):
         return None
     return await _matching_title(
-        session, item, _IN_FLIGHT_STATUSES, earlier_only=True
+        session, item, _IN_FLIGHT_STATUSES, earlier_only=True, tmdb=tmdb
     )
 
 
@@ -583,8 +801,8 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
         if checking:
             tmdb_result, parents_guide = await _check_content(session, item)
 
-        dup_match = await _check_duplicate(session, item)
-        twin_of = None if dup_match else await _check_in_flight_twin(session, item)
+        dup_match = await _check_duplicate(session, item, tmdb=tmdb_result)
+        twin_of = None if dup_match else await _check_in_flight_twin(session, item, tmdb=tmdb_result)
         book = None if dup_match else await _lookup_book(item)
 
         if dup_match:
@@ -898,7 +1116,7 @@ async def recheck_waiting_items(
                     )
                 # Asked again, not carried over: a title approved by hand in the
                 # meantime must not be downloaded a second time.
-                duplicate_of = await _check_duplicate(session, item)
+                duplicate_of = await _check_duplicate(session, item, tmdb=tmdb_result)
                 book = None if duplicate_of else await _lookup_book(item)
                 result = await _decide(
                     session, item, tmdb_result, parents_guide, book, duplicate_of, _now()
