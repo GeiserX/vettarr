@@ -246,19 +246,20 @@ async def _recorded_torrent_hash(item_id: int) -> str | None:
         return result.scalars().first()
 
 
-async def _download_confirmed(item_id: int) -> bool:
+async def _download_confirmed(item_id: int) -> str | None:
+    """The hash of the item's torrent once the client is seen downloading it, else None."""
     torrent_hash = await _recorded_torrent_hash(item_id)
     if not torrent_hash:
         log.warning("No qBittorrent hash recorded for item %d; keeping group post", item_id)
-        return False
+        return None
     if await qbittorrent.confirm_torrent_healthy(torrent_hash):
-        return True
+        return torrent_hash
     log.warning(
         "Torrent %s for item %d is not downloading; keeping group post",
         torrent_hash,
         item_id,
     )
-    return False
+    return None
 
 
 async def _pending_add(session, item_id: int) -> Download | None:
@@ -361,6 +362,7 @@ async def _process_item(
         return
     if posts is None:
         return
+    confirmed = None
     if result == "downloading":
         try:
             confirmed = await _download_confirmed(ref.id)
@@ -376,10 +378,7 @@ async def _process_item(
         # download poll acts on it then (`delivery.arrived`).
         return
 
-    try:
-        await posts.after("download", ref.id)
-    except Exception:
-        log.exception("Telegram on_download failed for item %d", ref.id)
+    await delivery.release_post(ref.id, posts, confirmed)
 
 
 async def run_search_jobs(

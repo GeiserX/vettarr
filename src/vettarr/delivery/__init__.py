@@ -1840,13 +1840,40 @@ async def arrived(download: Any, posts: Any = None) -> None:
     declined or never found, and the post, with whatever torrent it carried,
     is then all there is to fall back on. So it stays until the files exist.
     """
-    ingest.forget_torrent(download.media_item_id)
+    await release_post(download.media_item_id, posts)
+
+
+async def _spare(item_id: int, torrent_hash: str | None = None) -> bool:
+    """Whether what the item came with is not needed any more, now that every wait is over.
+
+    The item is done, or it still downloads the very torrent the client was
+    asked about. A person can reject it, or approve it again, during the wait.
+    """
+    async with async_session() as session:
+        item = await session.get(MediaItem, item_id)
+        if item is None or torrent_hash is None:
+            return item is not None and item.status == ItemStatus.COMPLETED
+        held = (await session.execute(
+            select(Download.qbittorrent_hash).where(Download.media_item_id == item_id)
+        )).scalar_one_or_none()
+    return item.status in (ItemStatus.DOWNLOADING, ItemStatus.COMPLETED) and held == torrent_hash
+
+
+async def release_post(item_id: int, posts: Any, torrent_hash: str | None = None) -> None:
+    """Run the post's ``on_download``, unless the item moved on while its target was asked (``_spare``).
+
+    With no ``torrent_hash`` the target has the files, and the torrent the post carried goes too.
+    """
+    if not await _spare(item_id, torrent_hash):
+        return
+    if torrent_hash is None:
+        ingest.forget_torrent(item_id)
     if posts is None:
         return
     try:
-        await posts.after("download", download.media_item_id)
+        await posts.after("download", item_id)
     except Exception:
-        log.exception("on_download failed for item %d", download.media_item_id)
+        log.exception("on_download failed for item %d", item_id)
 
 
 def still_waits_on(download: Any, error: str | None, origin_key: str | None, media_type: Any) -> bool:

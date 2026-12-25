@@ -380,5 +380,59 @@ class LockOrderTests(OneDeliveryCase):
         await self.assert_item_first(item_id, delivery._leave_target(ref, "sonarr"))
 
 
+# ---------------------------------------------------------------------------
+# The post
+# ---------------------------------------------------------------------------
+
+
+class PostTests(OneDeliveryCase):
+    async def worked(self, meanwhile) -> int:
+        """The worker took a download the client confirms only after ``meanwhile``."""
+        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        healthy = Slow(True)
+        with (
+            mock.patch.object(delivery, "deliver", mock.AsyncMock(return_value="downloading")),
+            mock.patch.object(self.qbt, "confirm_torrent_healthy", healthy),
+        ):
+            await healthy.during(
+                search_jobs._process_item(SimpleNamespace(id=item_id), self.posts), lambda: meanwhile(item_id),
+            )
+        return item_id
+
+    async def test_a_rejection_during_the_health_check_keeps_the_post(self) -> None:
+        await self.worked(self.reject)
+        self.posts.after.assert_not_awaited()
+
+    async def test_so_does_another_torrent(self) -> None:
+        await self.worked(lambda item_id: self.set_download(item_id, qbittorrent_hash=OTHER_HASH))
+        self.posts.after.assert_not_awaited()
+
+    async def test_a_download_that_goes_on_or_is_over_already_frees_the_post(self) -> None:
+        async def goes_on(_item_id):
+            pass
+
+        for meanwhile in (goes_on, lambda item_id: self.set_item(item_id, status=S.COMPLETED)):
+            self.posts.after.reset_mock()
+            item_id = await self.worked(meanwhile)
+            self.posts.after.assert_awaited_once_with("download", item_id)
+
+    async def test_a_title_in_the_library_frees_the_post_only_while_the_item_is_done(self) -> None:
+        for status, freed in ((S.COMPLETED, 1), (S.REJECTED, 0)):
+            with self.subTest(status=status):
+                self.posts.after.reset_mock()
+                item_id = await self.put(status)
+                with mock.patch.object(delivery, "deliver", mock.AsyncMock(return_value=delivery.IN_LIBRARY)):
+                    await search_jobs._process_item(SimpleNamespace(id=item_id), self.posts)
+                self.assertEqual(self.posts.after.await_count, freed)
+
+    async def test_so_does_an_arrival(self) -> None:
+        for status, freed in ((S.COMPLETED, 1), (S.REJECTED, 0)):
+            with self.subTest(status=status):
+                self.posts.after.reset_mock()
+                item_id = await self.put(status, self.movie(status=D.COMPLETED))
+                await delivery.arrived(await self.download(item_id), self.posts)
+                self.assertEqual(self.posts.after.await_count, freed)
+
+
 if __name__ == "__main__":
     unittest.main()

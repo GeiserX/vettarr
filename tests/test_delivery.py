@@ -658,7 +658,14 @@ class DownloadClientPathTests(DeliveryCase):
     DELIVER = {"movie": "qbittorrent"}
 
     def test_the_post_s_own_torrent_is_tried_then_the_search(self) -> None:
-        _item, ref = self.claimed()
+        item, ref = self.claimed()
+
+        async def added(_ref):
+            item.status = ItemStatus.DOWNLOADING
+            self.store.put(Download(media_item_id=item.id, qbittorrent_hash="abc", status=DownloadStatus.DOWNLOADING))
+            return "downloading"
+
+        self.search_and_download.side_effect = added
         self.work(ref)
         self.add_direct.assert_awaited_once_with(ref)
         self.search_and_download.assert_awaited_once_with(ref)
