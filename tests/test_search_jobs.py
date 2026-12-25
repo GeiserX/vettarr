@@ -41,15 +41,17 @@ _no_direct_add = patch.object(search_jobs, "add_direct", AsyncMock(return_value=
 _no_earlier_add = patch.object(search_jobs, "_attach", AsyncMock(return_value=False))
 _no_error_text = patch.object(delivery, "_error_of", AsyncMock(return_value=None))
 _no_earlier_target = patch.object(delivery, "_leave_target", AsyncMock())
+# What an item says of files nobody checked is in test_judged_files.py.
+_no_note = patch.object(search_jobs, "note_unchecked_files", AsyncMock())
 
 
 def setUpModule() -> None:
-    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target):
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target, _no_note):
         patcher.start()
 
 
 def tearDownModule() -> None:
-    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target):
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target, _no_note):
         patcher.stop()
 
 

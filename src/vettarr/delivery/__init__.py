@@ -817,8 +817,12 @@ async def _record_handed(
     item: Any, row: Any, target: str, handed: Handed, notes: list[str], *, by_title: bool = False,
 ) -> str:
     """Write what a hand-over did: the download row a poll reads, the item's status, the event."""
+    from vettarr.searcher import search_service
+
     label = LABELS[target]
     now = datetime.now(timezone.utc)
+    if not handed.in_library and (unchecked := search_service.unchecked_files(row, by_title=True)):
+        notes = [*notes, unchecked]
     async with async_session() as session:
         values: dict[str, Any] = {"error_message": None, **(_asked_again(0) if handed.asked_again else retry.CLEARED)}
         if notes:
@@ -1003,6 +1007,10 @@ async def _retry_later(item: Any, exc: HandoverError, target: str, *, unlimited:
         message = f"{label} could not be told yet ({problem}). Its request is still pending there; this is tried again"
     elif left:
         message = f"Not delivered yet: {problem}. This waits until it answers"
+    elif tries >= retry.TRIES and exc.hold:
+        from vettarr.searcher import search_service
+
+        return await search_service.hold(item, f"{problem}, and it was asked {tries} times. {exc.hold}")
     elif tries >= retry.TRIES:
         return await _failed(item, target, f"{problem}. It was tried {tries} times; approve the item to try again")
     else:

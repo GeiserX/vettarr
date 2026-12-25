@@ -25,6 +25,7 @@ from typing import Any
 from sqlalchemy import select, update
 
 from vettarr import bencode, dryrun, retry
+from vettarr.checker.policy import META_TORRENT_HASH
 from vettarr.config import settings
 from vettarr.config.schema import Config, Provider
 from vettarr.database import async_session
@@ -49,6 +50,7 @@ from vettarr.searcher.prowlarr_client import (
 from vettarr.searcher.qbittorrent_client import (
     AddOutcome,
     QBittorrentClient,
+    _magnet_info_hash,
     before_add,
     category_for,
     torrent_info_hash,
@@ -739,6 +741,9 @@ _LINK_FAILED = (
     "The torrent the post links to could not be fetched, and it is the one you approved. "
     "Approve the item again to try once more, or search for another release.")
 _APPROVE_AGAIN = "Approve the item again to download that torrent, or reject it"
+#: Ends a reason about a torrent that cannot be had. Who approves the item with it in sight takes any other.
+_TAKE_ANOTHER = "Approve the item to take another release, whose files are not checked, or reject it"
+_FILES_GONE = f"the torrent whose files were checked is no longer there. {_TAKE_ANOTHER}"
 _NAMES_SHOWN = 3
 
 
@@ -747,38 +752,128 @@ def _quoted(name: str | None) -> str:
     return f'"{name if len(name) <= 120 else name[:119] + "…"}"'
 
 
-async def _linked_doubt(item: ItemRef, data: bytes) -> str | None:
-    """Why the torrent the post links to waits for a person, or None when it is added.
+async def _linked_doubt(item: ItemRef, data: bytes) -> tuple[str | None, dict[str, Any] | None]:
+    """Why the torrent the post links to waits for a person, or None when it is added, and its files as signals.
 
-    It is added when every name it carries is the title that was checked, or
+    It is added when every name it carries is the title that was checked and
+    the item's rules have nothing against its files (`gather.judge_files`), or
     when a person approved the item with this very reason on it. The reason
     has the torrent's hash, so that approval is for no other torrent.
     """
+    from vettarr.checker import gather
     from vettarr.checker.policy import unread_torrent
 
     names, size = await asyncio.to_thread(bencode.names_and_size, data)
     doubts = [(name, why) for name in names or [None] if (why := _doubt(name, size, item))]
-    if not doubts:
-        return None
-    name, why = doubts[0]
+    row = await _row(item)
+    approved = _seen(row)
+    against, files = await gather.judge_files(row, data, settings.config, seen=approved)
+    if not doubts and not against:
+        return None, files
+    name, why = doubts[0] if doubts else (names[0], None)
     named = "a torrent" if why == UNREADABLE else f"the torrent {_quoted(name)}"
-    which = (torrent_info_hash(data) or "none")[:16]
-    reason = f"{_LINKED}{named} (hash {which}), and {why}. {_APPROVE_AGAIN}"
-    approved = await _approved_reasons(item)
-    if approved is not None and (
-        reason in (r["text"] for r in approved) or (not names and unread_torrent(approved))
-    ):
-        return None
-    return reason
+    info_hash = torrent_info_hash(data)
+    reason = f"{_LINKED}{named} (hash {(info_hash or 'none')[:16]}), and {'; '.join(filter(None, [why, *against]))}. {_APPROVE_AGAIN}"
+    if approved is not None:
+        # The hold wrote down whose files it judged, so that torrent is not judged again and its reason reads shorter now.
+        held = info_hash and (row.signals or {}).get(META_TORRENT_HASH) == info_hash and any(
+            text.startswith(_LINKED) for text in approved)
+        if reason in approved or held or (not names and not against and unread_torrent(row.reasons)):
+            return None, files
+    return reason, files
 
 
-async def _approved_reasons(item: ItemRef) -> list[dict[str, Any]] | None:
+async def _row(item: Any) -> MediaItem | None:
+    async with async_session() as session:
+        return await session.get(MediaItem, item.id)
+
+
+def _seen(row: MediaItem | None) -> list[str] | None:
     """The reasons on the item when a person approved it with them in sight, else None."""
     from vettarr import delivery
 
+    if row is None or not delivery._approved_by_a_person(row):
+        return None
+    return [r["text"] for r in delivery._with_reasons(row, [])]
+
+
+async def _keep_files(item: ItemRef, signals: dict[str, Any]) -> None:
+    """Write the files that were judged on the item, while its approval still holds it."""
+    from vettarr import delivery
+
     async with async_session() as session:
-        row = await session.get(MediaItem, item.id)
-    return delivery._with_reasons(row, []) if row is not None and delivery._approved_by_a_person(row) else None
+        await session.execute(delivery._claimed(item.id).values(signals=signals))
+        await session.commit()
+
+
+async def _only_that_torrent(item: ItemRef, row: MediaItem | None) -> bool:
+    """Whether the item was approved for the files of one torrent, so that no other is added unasked.
+
+    Not when a person approved it after they were told that this torrent
+    cannot be had. What downloads then has files nobody read, and the item's
+    signals say so.
+    """
+    from vettarr.checker import gather
+
+    if not gather.files_read(row):
+        return False
+    if any(text.endswith(_TAKE_ANOTHER) for text in _seen(row) or []):
+        signals = {k: v for k, v in row.signals.items() if k != META_TORRENT_HASH}
+        await _keep_files(item, {**signals, **gather.files_unread("the torrent that was read cannot be had")})
+        return False
+    return True
+
+
+async def own_torrent_doubt(item: ItemRef, row: MediaItem, data: bytes | None, magnet: str | None) -> str | None:
+    """`HELD` when the torrent the post carries is not the one the rules were read against, else None."""
+    from vettarr.checker import gather
+
+    if data is None:
+        known = (row.signals or {}).get(META_TORRENT_HASH)
+        if (known and known == _magnet_info_hash(magnet or "")) or not await _only_that_torrent(item, row):
+            return None
+        return await hold(item, _FILES_GONE)
+    against, files = await gather.judge_files(row, data, settings.config, seen=_seen(row))
+    if against:
+        return await hold(item, f"its .torrent is not the one that was checked, and {'; '.join(against)}. {_APPROVE_AGAIN}", files)
+    if files:
+        await _keep_files(item, files)
+    return None
+
+
+def unchecked_files(row: Any, *, by_title: bool = False) -> str | None:
+    """What to say when what downloads was not checked by the rules that read files, else None.
+
+    ``by_title``: the target picks its own release, whatever torrent was read.
+    """
+    from vettarr.checker import gather
+
+    rules = gather.file_rules(row, settings.config)
+    if not rules or (gather.files_read(row) and not by_title):
+        return None
+    named = f"the rule {rules[0]}" if len(rules) == 1 else f"the rules {', '.join(rules)}"
+    return f"the files of what downloads were not checked: nothing listed them for {named}"
+
+
+async def note_unchecked_files(item_id: int) -> None:
+    """Say on an item that just started to download that a file rule was never answered for it, when that is so.
+
+    Never raises: the torrent is added, whether this can be written or not.
+    """
+    from vettarr import delivery
+
+    try:
+        async with async_session() as session:
+            row = await session.get(MediaItem, item_id)
+            if row is None or (why := unchecked_files(row)) is None:
+                return
+            await session.execute(
+                update(MediaItem).where(MediaItem.id == item_id, MediaItem.status == ItemStatus.DOWNLOADING)
+                .values(reasons=delivery._with_reasons(row, [why]))
+            )
+            await session.commit()
+    except Exception:
+        log.exception("Could not write that the files of item %d were not checked", item_id)
 
 
 async def _close(item: ItemRef, status: ItemStatus, message: str | None) -> None:
@@ -810,6 +905,21 @@ def _raise_if_linked_down(item: ItemRef) -> None:
         raise retry.HandoverError(refused, again=False)
 
 
+def _not_handed_over(item: ItemRef) -> retry.HandoverError | None:
+    """The one torrent whose files were read did not come: ask again, and then a person. None when no link names it."""
+    linked = providers.linked_torrent(settings.config.providers, item.external_links)
+    if linked is None:
+        return None
+    key = linked.provider.key
+    client = _client(key)
+    wait = _outage(client) if client is not None else None
+    refused = _certificate(linked.provider, client) if client is not None else None
+    return retry.HandoverError(
+        f"{key} did not hand over the torrent whose files were checked" + (f": {refused}" if refused else ""),
+        again=True, retry_after=wait, down=key if wait is not None else None, hold=_TAKE_ANOTHER,
+    )
+
+
 def _nothing_fits(item: ItemRef, found: list[TorrentResult]) -> str:
     shown = "; ".join(f"{_quoted(r.title)}: {why_not(r, item)}" for r in found[:_NAMES_SHOWN])
     count = "1 release" if len(found) == 1 else f"{len(found)} releases"
@@ -817,10 +927,15 @@ def _nothing_fits(item: ItemRef, found: list[TorrentResult]) -> str:
     return f"{_HELD_REASON}the search found {count}, and none to take unattended. {shown}{more}. Pick one, or reject the item"
 
 
-async def _hold(item: ItemRef, reason: str) -> str:
-    """Give the approved item back to a person, with why, as the policy does with one it holds."""
+async def hold(item: ItemRef, reason: str, signals: dict[str, Any] | None = None) -> str:
+    """Give the approved item back to a person, with why, as the policy does with one it holds.
+
+    ``signals`` replace the item's: the files the reason is about.
+    """
     from vettarr import delivery, events, ingest
 
+    if not reason.startswith(_HELD_REASON):
+        reason = f"{_HELD_REASON}{reason}"
     async with async_session() as session:
         row = await session.get(MediaItem, item.id)
         # Only the last answer: what an earlier search found is not on offer any more.
@@ -830,7 +945,10 @@ async def _hold(item: ItemRef, reason: str) -> str:
         ]
         moved = await session.execute(
             delivery._claimed(item.id)
-            .values(status=ItemStatus.PENDING_REVIEW, error_message=None, reasons=reasons, **retry.CLEARED)
+            .values(
+                status=ItemStatus.PENDING_REVIEW, error_message=None, reasons=reasons, **retry.CLEARED,
+                **({"signals": signals} if signals else {}),
+            )
             .returning(MediaItem.id)
         )
         held = moved.scalar_one_or_none() is not None
@@ -877,9 +995,12 @@ async def search_and_download(item: ItemRef) -> str:
     linked = await fetch_linked_torrent(item.external_links)
     held = linked_not_fetched(item.external_links) if linked is None else None
     if linked or held is not None:
-        if linked and (doubt := await _linked_doubt(item, linked.data)):
-            return await _hold(item, doubt)
         if linked:
+            doubt, files = await _linked_doubt(item, linked.data)
+            if doubt:
+                return await hold(item, doubt, files)
+            if files:
+                await _keep_files(item, files)
             with _adding(download_url=linked.url):
                 add_result, url = await qbittorrent.add_torrent_file(linked.data, item.media_type), linked.url
         else:
@@ -899,12 +1020,19 @@ async def search_and_download(item: ItemRef) -> str:
             await thank_after_download(linked.provider, linked.torrent_id)
         return "downloading" if add_result else "error"
 
-    if item.external_links and any(r["text"].startswith(_LINKED) for r in await _approved_reasons(item) or []):
+    row = await _row(item)
+    if item.external_links and any(text.startswith(_LINKED) for text in _seen(row) or []):
         # A person approved that one torrent, not whatever a search finds.
         _raise_if_linked_down(item)
         await _close(item, ItemStatus.ERROR, _LINK_FAILED)
         log.error("The linked torrent approved for '%s' (id=%d) could not be fetched", item.title, item.id)
         return "error"
+
+    if await _only_that_torrent(item, row):
+        # The rules let the files of one torrent through, not of whatever a search finds.
+        if silent := _not_handed_over(item):
+            raise silent
+        return await hold(item, _FILES_GONE)
 
     retry.not_while_down(_THE_SEARCH)
     result = await search_for(item)
@@ -939,7 +1067,7 @@ async def search_and_download(item: ItemRef) -> str:
             return "downloading" if add_result else "error"
 
     if result.results:
-        return await _hold(item, _nothing_fits(item, result.results))
+        return await hold(item, _nothing_fits(item, result.results))
 
     await _close(item, ItemStatus.NO_MATCH if message is None else ItemStatus.ERROR, message)
     if message:

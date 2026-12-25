@@ -36,6 +36,7 @@ from vettarr.checker.content_rules import (
 )
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
+    APPROVE,
     META_CERTIFICATIONS,
     META_DUPLICATE,
     META_EPISODE,
@@ -45,8 +46,15 @@ from vettarr.checker.policy import (
     META_NO_TITLE,
     META_UNREAD,
     META_RELEASED_ON,
+    META_TORRENT_HASH,
+    NOTIFY,
+    RULE,
+    SCOPE,
+    Reason,
     applicable_rules,
+    applying_scope,
     check_rule,
+    evaluate,
     missing,
     needed_signals,
     unavailable,
@@ -874,21 +882,27 @@ def _read_before(item: Any) -> dict[str, Any] | None:
         return None
     count, extensions = previous.get("file_count"), previous.get("file_extensions")
     if isinstance(count, int) and not isinstance(count, bool) and isinstance(extensions, list):
-        return {"file_count": count, "file_extensions": list(extensions)}
+        read = {"file_count": count, "file_extensions": list(extensions)}
+        if known := previous.get(META_TORRENT_HASH):
+            read[META_TORRENT_HASH] = known
+        return read
     return None
 
 
 async def _listed(data: bytes | None, which: str) -> dict[str, Any]:
-    """The file signals of a torrent, and ``META_UNREAD`` when it is over a limit."""
+    """The file signals of a torrent, its hash, and ``META_UNREAD`` when it is over a limit."""
     from vettarr import ingest
+    from vettarr.searcher.qbittorrent_client import torrent_info_hash
 
     out: dict[str, Any] = {}
+    if data and (info_hash := await asyncio.to_thread(torrent_info_hash, data)):
+        out[META_TORRENT_HASH] = info_hash
     try:
         names = (await asyncio.to_thread(ingest.read_torrent, data))[1] if data else None
     except bencode.TooLarge as exc:
         names, out[META_UNREAD] = None, str(exc)
     if names:
-        return file_signals(names)
+        return {**out, **file_signals(names)}
     return {**out, **{name: missing(f"{which} could not be read") for name in _TORRENT_SIGNALS}}
 
 
@@ -921,6 +935,78 @@ async def _torrent_signals(item: Any, cfg: Any) -> dict[str, Any]:
         # The tracker counts a fetch as a download, so a dry run did not fetch it.
         return {name: unavailable("dry_run", dryrun.NOT_FETCHED) for name in _TORRENT_SIGNALS}
     return await _listed(fetched.data if fetched else None, "the linked torrent")
+
+
+# --- the torrent that is added ----------------------------------------------
+
+
+def files_read(item: Any) -> bool:
+    """Whether the decision about this item read the files of a torrent."""
+    return _read_before(item) is not None
+
+
+def files_unread(why: str) -> dict[str, Any]:
+    """The file signals of an item that downloads something nobody listed the files of."""
+    return {name: missing(why) for name in _TORRENT_SIGNALS}
+
+
+def file_rules(item: Any, cfg: Any) -> list[str]:
+    """The rules that read a torrent's files, for an item whose decision asked for them."""
+    signals = getattr(item, "signals", None)
+    if not isinstance(signals, Mapping) or not _TORRENT_SIGNALS & signals.keys():
+        return []
+    scope = applying_scope(cfg.policy, signals)
+    return [
+        rule.id for rule in applicable_rules(cfg.policy, _media_type(item), scope)
+        if any(leaf.check in _TORRENT_SIGNALS for leaf in rule.leaves())
+    ]
+
+
+def _against(reason: Reason) -> str:
+    if reason.rule is None:
+        return reason.text
+    said = "stops it" if reason.kind == RULE else "has no answer for it"
+    return f"the rule {reason.rule} {said} ({reason.text})"
+
+
+async def judge_files(
+    item: Any, data: bytes, cfg: Any, *, seen: list[str] | None = None,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """What the item's rules say against adding this torrent, and the signals with its files in them.
+
+    Nothing, and None, for the torrent the decision read, and for an item
+    whose decision asked for no files. Any other is judged by the same
+    rules, on everything else the decision read and at the time it was made.
+
+    ``seen`` is the reasons a person approved the item with, None when the
+    policy did. A person has overruled what else is wrong with the item, so
+    only the file rules speak. What one of them says was in sight only when
+    it is not known which torrent it was said of: an item decided before the
+    hash was kept.
+    """
+    from vettarr.searcher.qbittorrent_client import torrent_info_hash
+
+    before = getattr(item, "signals", None)
+    if not isinstance(before, Mapping) or not _TORRENT_SIGNALS & before.keys():
+        return [], None
+    known = before.get(META_TORRENT_HASH)
+    if known and known == await asyncio.to_thread(torrent_info_hash, data):
+        return [], None
+    replaced = {*_TORRENT_SIGNALS, META_TORRENT_HASH, META_UNREAD}
+    signals = {k: v for k, v in before.items() if k not in replaced} | await _listed(data, "the torrent")
+    # These end a decision before its rules, and were settled when the item was approved.
+    settled = {META_DUPLICATE, META_IDENTITY, META_NO_TITLE}
+    decision = evaluate(
+        item, {k: v for k, v in signals.items() if k not in settled}, cfg.policy,
+        now=getattr(item, "auto_decided_at", None), default_min_votes=cfg.integrations.imdb_guide.min_votes,
+    )
+    if decision.outcome == APPROVE:
+        return [], signals
+    found = [r for r in decision.reasons if r.kind not in (NOTIFY, SCOPE)]
+    if seen is not None:
+        rules = file_rules(item, cfg)
+        found = [r for r in found if r.rule in rules and (known or r.text not in seen)]
+    return [_against(r) for r in found], signals
 
 
 async def gather_signals(

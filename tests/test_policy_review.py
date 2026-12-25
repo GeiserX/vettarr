@@ -566,7 +566,7 @@ class SameSearchAsTheDownloadTests(GatherCase):
                         mock.AsyncMock(return_value=fetched)):
             out = costly({"file_count", "file_extensions"}, cfg=cfg,
                          item=stored_item(external_links=["https://x/details.php?id=1"]))
-        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"]})
+        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"], "_torrent_hash": mock.ANY})
 
     def test_seeders_come_from_the_search_the_download_uses(self) -> None:
         """Prowlarr, then each provider's own search: a setup with no Prowlarr has seeders too."""

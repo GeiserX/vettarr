@@ -138,6 +138,8 @@ META_IDENTITY = "_identity"
 META_NO_TITLE = "_no_title"
 #: Why the .torrent this item downloads was not read, when it is over a limit.
 META_UNREAD = "_unread"
+#: The info hash of the torrent ``file_count`` and ``file_extensions`` were read from.
+META_TORRENT_HASH = "_torrent_hash"
 #: Why delivering this one episode would order a whole series, when it would.
 META_EPISODE = "_episode"
 #: Why it is not known whether the item is a film or a series, while it is not.

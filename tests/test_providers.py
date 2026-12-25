@@ -1095,6 +1095,9 @@ class SearchForTests(unittest.TestCase):
 
 
 class _NullSession:
+    async def get(self, _model, _ident):
+        return None
+
     def add(self, obj) -> None:
         obj.id = 1
 
