@@ -43,7 +43,7 @@ class AddOutcome:
 def torrent_info_hash(data: bytes) -> str | None:
     """The info hash of a bencoded .torrent, or None if `data` is not one."""
     try:
-        span = bencode.info_span(data)
+        span = bencode.value_span(data, b"info")
     except ValueError:
         return None
     return hashlib.sha1(data[span[0]:span[1]]).hexdigest() if span else None

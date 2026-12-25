@@ -27,18 +27,20 @@ _LENGTH = re.compile(rb"(\d{1,10}):")
 class TooLarge(ValueError):
     """A file over a limit: perhaps an honest torrent, so a person is told."""
 
+    #: What the torrent calls itself, when whoever caught this looked (``name_of``).
+    name: str | None = None
 
-def info_span(data: bytes) -> tuple[int, int] | None:
-    """Where the ``info`` value of a torrent lies, in its original bytes: an info hash is taken of those.
 
-    None when there is none. Nothing is stored, so it has no limit of entries: a
+def value_span(data: bytes, wanted: bytes, pos: int = 0) -> tuple[int, int] | None:
+    """Where the value of a key lies in the dictionary at ``pos``: an info hash is taken of those very bytes.
+
+    None when it has no such key. Nothing is stored, so it has no limit of entries: a
     torrent too large to check can still be named to the download client. Reading stops
-    after ``info``, the first one if there are two, as in the download client.
+    after that value, the first one if there are two, as in the download client.
 
     Raises ValueError for anything malformed on the way there.
     """
     size = len(data)
-    pos = 0
     start = None
     # The containers around `pos`: None for a list, and for a dictionary
     # whether it expects a key next.
@@ -55,7 +57,7 @@ def info_span(data: bytes) -> tuple[int, int] | None:
                 raise ValueError("a string cut short")
             if wants_key:
                 around[-1] = False
-                if len(around) == 1 and data[m.end():pos] == b"info":
+                if len(around) == 1 and pos - m.end() == len(wanted) and data[m.end():pos] == wanted:
                     start = pos
                 continue
         elif token == 0x65:  # e
@@ -241,3 +243,17 @@ def file_names(info: dict, *, strict: bool = False) -> list[str] | None:
         if not found:
             return None
     return [_text(name) for name in found]
+
+
+def name_of(data: bytes, limit: int) -> str | None:
+    """``torrent_name`` of a torrent too large to decode, cut at ``limit`` characters."""
+    try:
+        info = value_span(data, b"info")
+        for key in (b"name.utf-8", b"name") if info else ():
+            span = value_span(data, key, info[0])
+            size = _LENGTH.match(data, span[0]) if span else None
+            if size and span[1] > size.end():
+                return _text(data[size.end():span[1]][:limit * 4])[:limit]
+    except ValueError:
+        pass
+    return None

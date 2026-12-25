@@ -124,7 +124,7 @@ LEGACY_NOT_IN_TYPE_LIST = " is not in the auto-approve list"
 # the matched TMDB record, so a wrong match answers them for another title.
 _TMDB_RECORD_SIGNALS = frozenset({"status", "episode_count", "in_library"})
 # Reasons that say something was found about the item itself.
-_FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY})
+_FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY, UNREAD})
 
 _SEVERITY_RANK = {name: n for n, name in enumerate(SEVERITIES)}
 _RESOLUTION_RANK = {name: n for n, name in enumerate(RESOLUTIONS)}

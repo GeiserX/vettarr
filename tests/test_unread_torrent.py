@@ -17,7 +17,7 @@ import test_sources as sources
 from vettarr import actions, ingest, pipeline, search_jobs
 from vettarr.bot import handlers
 from vettarr.checker import gather
-from vettarr.checker.policy import evaluate, unread_torrent
+from vettarr.checker.policy import act, evaluate, unread_torrent
 from vettarr.config.schema import Policy
 from vettarr.models import ItemStatus, MediaItem, MediaType, Recommendation
 from vettarr.searcher.prowlarr_client import SearchResult
@@ -168,6 +168,11 @@ class RefusedWhileDecidingTests(unittest.TestCase):
                 decision = self.decide(when_missing=when_missing)
                 self.assertEqual(decision.outcome, "review")
                 self.assertIn(WHY, unread_torrent([r.to_json() for r in decision.reasons]))
+
+    def test_it_is_a_finding_and_not_the_switch_s_doing(self) -> None:
+        """Else turning auto-approval on would decide it again."""
+        applied = act(self.decide(), "off")
+        self.assertIsNotNone(unread_torrent([applied.reasons[0].to_json()]))
 
     def test_one_that_is_read_is_decided_on_its_files(self) -> None:
         self.assertEqual(self.decide(nodes=1000).outcome, "reject")

@@ -534,7 +534,11 @@ async def read(
             # fetch it (`ingest` records that on the item).
             return "tracker_link", text, None
         data = await _linked_torrent(urls)
-        name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
+        try:
+            name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
+        except bencode.TooLarge as exc:
+            exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
+            raise
         if name:
             return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
         return "post", text, None
@@ -742,7 +746,9 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
             )
         except bencode.TooLarge as exc:
             log.warning("The torrent message %d links was not read: %s", message.message_id, exc)
-            kind, raw_text, resolved, unread = "tracker_link", text, None, str(exc)
+            kind, unread = "tracker_link", str(exc)
+            raw_text = "\n".join(part for part in (exc.name, text) if part)
+            resolved = await resolve_name(exc.name) if exc.name else None
     values: dict = {
         "telegram_message_id": message.message_id,
         "telegram_chat_id": message.chat_id,
@@ -759,6 +765,9 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
             values["season"] = resolved.season
     if unread is not None:
         values.update(status=ItemStatus.PENDING_REVIEW, reasons=[unread_reason(unread).to_json()])
+        if kind == "tracker_link":
+            # The pipeline would have read it off the text: approving adds this very torrent.
+            values["external_links"] = _URL.findall(text)
     item_id = await _insert(values)
     if item_id is None:
         return IngestResult("duplicate", kind)

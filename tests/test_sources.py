@@ -1028,7 +1028,10 @@ class HostileTorrentTests(unittest.TestCase):
                 self.assertEqual((result.outcome, result.kind), ("added", "tracker_link"))
                 self.assertEqual(h.inserted[0]["status"], ItemStatus.PENDING_REVIEW)
                 self.assertIn("not read", unread_torrent(h.inserted[0]["reasons"]))
-                self.assertEqual(h.inserted[0]["raw_text"], link)
+                self.assertEqual(h.inserted[0]["external_links"], [link])
+                self.assertTrue(h.inserted[0]["raw_text"].endswith("\n" + link))
+                self.assertLessEqual(len(h.inserted[0]["raw_text"]), ingest.MAX_NAME_CHARS + 1 + len(link))
+                self.assertEqual(result.title, "Some Film" if what == "entries" else "x" * 500)
                 self.assertTrue(h.queue.empty())
                 push.assert_awaited_once_with(result.item_id)
 

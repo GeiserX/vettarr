@@ -132,6 +132,21 @@ class InfoHashTests(unittest.TestCase):
         data = b"d1:ad4:info" + encode({"name": "other"}) + b"e4:info" + info + b"e"
         self.assertEqual(torrent_info_hash(data), hashlib.sha1(info).hexdigest())
 
+    def test_the_name_of_a_torrent_too_large_to_decode(self) -> None:
+        names = {what: "Pack" for what in GENERATED} | {
+            "single file": "Book.epub", "a comment that contains 4:info": "x", "cut short after info": "x",
+        }
+        with mock.patch.object(bencode, "MAX_NODES", 2):
+            for what, data in GENERATED.items():
+                with self.subTest(what=what):
+                    self.assertEqual(bencode.name_of(data, 4096), names[what])
+        self.assertEqual(bencode.name_of(torrent(name="é" * 50, length=1), 10), "é" * 10)
+        # A key that is only part of the one asked for is another key.
+        self.assertEqual(bencode.name_of(b"d1:id4:name1:xe4:infod1:n1:x4:name1:yee", 10), "y")
+        for data in (b"", b"<html>", b"de", b"d4:infoi1ee", b"d4:infod4:namei1eee", b"d4:infod4:name0:ee"):
+            with self.subTest(data=data):
+                self.assertIsNone(bencode.name_of(data, 10))
+
     def test_what_is_malformed_before_the_end_of_info_has_none(self) -> None:
         for data in (b"", b"i1e", b"d4:infoe", b"d4:infod4:nameee", KEYED_BY_A_LIST, b"d4:infol1:a", b"d4:info9:xe",
                      b"di1e4:infodee", b"<html>", b"d1:a1:be"):
