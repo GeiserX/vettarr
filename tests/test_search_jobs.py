@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import unittest
+from types import SimpleNamespace
 from typing import Self
 from unittest.mock import AsyncMock, patch
 
@@ -23,7 +24,7 @@ for name, value in {
 
 import httpx
 
-from vettarr import search_jobs
+from vettarr import delivery, search_jobs
 from vettarr.models import MediaType
 from vettarr.searcher.qbittorrent_client import QBittorrentClient
 from vettarr.searcher.search_service import ItemRef
@@ -35,12 +36,21 @@ _MESSAGE_ID = 4242
 _no_direct_add = patch.object(search_jobs, "add_direct", AsyncMock(return_value=None))
 
 
+# Nor did an earlier try add one, and what the item says after an error is
+# read from the database: both have their own tests (test_keep_trying.py).
+_no_earlier_add = patch.object(search_jobs, "_attach", AsyncMock(return_value=False))
+_no_error_text = patch.object(delivery, "_error_of", AsyncMock(return_value=None))
+_no_earlier_target = patch.object(delivery, "_leave_target", AsyncMock())
+
+
 def setUpModule() -> None:
-    _no_direct_add.start()
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target):
+        patcher.start()
 
 
 def tearDownModule() -> None:
-    _no_direct_add.stop()
+    for patcher in (_no_direct_add, _no_earlier_add, _no_error_text, _no_earlier_target):
+        patcher.stop()
 
 
 def _ref(item_id: int = 7) -> ItemRef:
@@ -283,8 +293,9 @@ class _RecordingSession:
     def __call__(self) -> Self:
         return self
 
-    async def execute(self, statement) -> None:
+    async def execute(self, statement) -> SimpleNamespace:
         self.statements.append(statement)
+        return SimpleNamespace(one_or_none=lambda: None)
 
     async def commit(self) -> None:
         return None
@@ -307,12 +318,14 @@ class MarkFailedTests(unittest.TestCase):
     def test_error_message_names_the_exception(self) -> None:
         self.assertEqual(
             self._error_message(5, TimeoutError("no answer")),
-            "Search/download failed; see service logs (TimeoutError)",
+            "Search or download failed (TimeoutError). Press Approve to try again, or Reject; "
+            "the service log has the details",
         )
 
     def test_error_message_without_exception_is_unchanged(self) -> None:
         self.assertEqual(
-            self._error_message(5), "Search/download failed; see service logs"
+            self._error_message(5),
+            "Search or download failed. Press Approve to try again, or Reject; the service log has the details",
         )
 
     def test_error_message_is_truncated(self) -> None:

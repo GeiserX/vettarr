@@ -11,6 +11,7 @@ import httpx
 from vettarr.config import settings
 from vettarr.config.schema import Provider
 from vettarr.models import MediaType
+from vettarr.retry import failure_of
 from vettarr.searcher.fits import too_small
 from vettarr.searcher.providers import on_provider
 
@@ -63,6 +64,12 @@ class SearchResult:
     results: list[TorrentResult] = field(default_factory=list)
     query: str = ""
     error: str | None = None
+    #: What failed, in words, when `error` is set.
+    problem: str | None = None
+    #: Whether the same search may work later (`retry.HandoverError`), and the
+    #: seconds the service asked to be left alone.
+    again: bool = False
+    retry_after: float | None = None
 
 
 _UNWANTED_QUALITY_RE = re.compile(
@@ -167,7 +174,11 @@ class ProwlarrClient:
             data = resp.json()
         except Exception as exc:
             log.exception("Prowlarr search failed for '%s'", query)
-            return SearchResult(query=query, error=type(exc).__name__)
+            failure = failure_of("Prowlarr", exc)
+            return SearchResult(
+                query=query, error=type(exc).__name__, problem=str(failure),
+                again=failure.again, retry_after=failure.retry_after,
+            )
 
         results = []
         for item in data:

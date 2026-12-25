@@ -668,6 +668,9 @@ def delivery_line(kind: str, payload: Mapping[str, Any]) -> str | None:
         if payload.get("rejected") and failed:
             # A rejection the target could not be told of: the reason is the whole sentence.
             return failed
+        if payload.get("no_release") and failed:
+            # Every service answered, and none has it: nobody refused anything.
+            return failed[0].upper() + failed[1:]
         if payload.get("retrying"):
             return f"{where or 'The target'} could not be asked{why}. It is tried again"
         if not where or target == delivery.NONE:

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
-from vettarr import delivery, dryrun, ingest
+from vettarr import delivery, dryrun, ingest, retry
 from vettarr.database import async_session
 from vettarr.models import (
     DELETABLE_ON_REJECT,
@@ -109,6 +109,8 @@ async def reject_item(item_id: int) -> RejectOutcome:
         asked = item.origin_key if delivery.request_kind(item.origin_key) else None
         item.status = ItemStatus.REJECTED
         item.reviewed_at = datetime.now(timezone.utc)
+        for column, value in retry.CLEARED.items():
+            setattr(item, column, value)
         await session.commit()
 
     return RejectOutcome(

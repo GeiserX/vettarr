@@ -1,4 +1,4 @@
-"""Fake Radarr, Sonarr and Seerr servers for the delivery and the Seerr source tests.
+"""Fake Radarr, Sonarr, Seerr and qBittorrent servers for the delivery and the Seerr source tests.
 
 Each one answers the routes the app calls in the shape the real service
 answers them (field names, status codes and error bodies as recorded from
@@ -10,11 +10,16 @@ is checked is the request the app really builds.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
+
+from vettarr.searcher.qbittorrent_client import torrent_info_hash
 
 API_KEY = "fake-key-0123456789abcdef"
 
@@ -42,6 +47,14 @@ class FakeServer:
         self.down: type[Exception] | None = None
         #: The key the server accepts. Change it to see a 401.
         self.accepts = API_KEY
+        #: (method, path) -> what the next calls to it get and the server does
+        #: not act on, one each: an exception to raise or a response.
+        self.instead: dict[tuple[str, str], list[Any]] = {}
+        #: (method, path) of calls the server carries out once and whose
+        #: answer never arrives.
+        self.lost: set[tuple[str, str]] = set()
+        #: (method, path) of calls the server carries out once and answers with a page.
+        self.garbled: set[tuple[str, str]] = set()
 
     def http(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
@@ -56,7 +69,23 @@ class FakeServer:
             raise self.down("fake failure", request=request)
         if request.headers.get("X-Api-Key") != self.accepts:
             return _json(401, {"error": "Unauthorized"})
-        return self.route(request.method, request.url.path, dict(request.url.params), body, request)
+        return self._answer(request, body)
+
+    def _answer(self, request: httpx.Request, body: Any) -> httpx.Response:
+        call = (request.method, request.url.path)
+        if self.instead.get(call):
+            answer = self.instead[call].pop(0)
+            if isinstance(answer, httpx.Response):
+                return answer
+            raise answer("fake failure", request=request)
+        real = self.route(request.method, request.url.path, dict(request.url.params), body, request)
+        if call in self.lost:
+            self.lost.discard(call)
+            raise httpx.ReadTimeout("the answer was lost", request=request)
+        if call in self.garbled:
+            self.garbled.discard(call)
+            return httpx.Response(200, text="<html></html>")
+        return real
 
     def route(self, method, path, params, body, request) -> httpx.Response:
         raise NotImplementedError
@@ -66,6 +95,33 @@ class FakeServer:
 
     def writes(self) -> list[Call]:
         return [c for c in self.calls if c.method != "GET"]
+
+
+class ArrQueue(FakeServer):
+    """The download queue Radarr and Sonarr share: ``queue/details`` and the delete of one row."""
+
+    #: The query field ``queue/details`` filters by.
+    OF = "movieId"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queue: dict[int, dict[str, Any]] = {}
+
+    def enqueue(self, row_id: int, **fields: Any) -> None:
+        self.queue[row_id] = {"id": row_id, "status": "downloading", "downloadId": f"DL{row_id}", **fields}
+
+    def queue_route(self, method, path, params) -> httpx.Response | None:
+        if (method, path) == ("GET", "/api/v3/queue/details"):
+            return _json(200, [r for r in self.queue.values() if r.get(self.OF) == int(params[self.OF])])
+        if method == "DELETE" and path.startswith("/api/v3/queue/"):
+            row = self.queue.pop(int(path.rsplit("/", 1)[1]), None)
+            if row is None:
+                return _json(404, {"message": "NotFound"})
+            if params.get("removeFromClient") == "true":
+                # The rows of one download (a season pack has one an episode) go together.
+                self.queue = {k: r for k, r in self.queue.items() if r["downloadId"] != row["downloadId"]}
+            return _json(200, {})
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +140,7 @@ def radarr_lookup(tmdb_id: int = 603, title: str = "Some Film", year: int = 1999
     }
 
 
-class FakeRadarr(FakeServer):
+class FakeRadarr(ArrQueue):
     def __init__(self) -> None:
         super().__init__()
         self.catalog: dict[int, dict[str, Any]] = {603: radarr_lookup()}
@@ -106,6 +162,9 @@ class FakeRadarr(FakeServer):
         return movie
 
     def route(self, method, path, params, body, request) -> httpx.Response:
+        queued = self.queue_route(method, path, params)
+        if queued is not None:
+            return queued
         if (method, path) == ("GET", "/api/v3/system/status"):
             return _json(200, {"appName": "Radarr", "instanceName": "Radarr", "version": "5.14.0.9383"})
         if (method, path) == ("GET", "/api/v3/qualityprofile"):
@@ -164,7 +223,9 @@ def sonarr_lookup(tvdb_id: int = TVDB_ID, seasons: int = 3) -> dict[str, Any]:
     }
 
 
-class FakeSonarr(FakeServer):
+class FakeSonarr(ArrQueue):
+    OF = "seriesId"
+
     def __init__(self) -> None:
         super().__init__()
         self.catalog: dict[int, dict[str, Any]] = {TVDB_ID: sonarr_lookup()}
@@ -216,6 +277,9 @@ class FakeSonarr(FakeServer):
         self._refresh(self.series[series_id])
 
     def route(self, method, path, params, body, request) -> httpx.Response:
+        queued = self.queue_route(method, path, params)
+        if queued is not None:
+            return queued
         if (method, path) == ("GET", "/api/v3/system/status"):
             return _json(200, {"appName": "Sonarr", "instanceName": "Sonarr", "version": "4.0.11.2680"})
         if (method, path) == ("GET", "/api/v3/qualityprofile"):
@@ -300,6 +364,8 @@ class FakeSeerr(FakeServer):
         #: answer, so a cookie jar never sends them back over http. False is
         #: 3.5.0 and before.
         self.csrf_secure = True
+        #: A request asked again fails again.
+        self.keeps_failing = False
 
     def _seasons_left(self, info: dict[str, Any], asked) -> list[int]:
         """The seasons of a request Seerr would still take.
@@ -409,6 +475,17 @@ class FakeSeerr(FakeServer):
         parts = path.strip("/").split("/")
         if method == "POST" and len(parts) == 5 and parts[2] == "request" and parts[4] in ("approve", "decline"):
             return self._decide(int(parts[3]), parts[4], request)
+        if method == "POST" and len(parts) == 5 and parts[2] == "request" and parts[4] == "retry":
+            if int(request.headers.get("X-API-User") or ADMIN_ID) != ADMIN_ID:
+                return _json(403, {"message": "You do not have permission to access this endpoint."})
+            found = self.requests.get(int(parts[3]))
+            if found is None:
+                return _json(404, {"message": "Request not found."})
+            if found["status"] != REQUEST_FAILED:
+                return _json(409, {"message": "Only failed requests can be retried."})
+            # Seerr approves it again, and hands it on again.
+            found["status"] = REQUEST_FAILED if self.keeps_failing else REQUEST_APPROVED
+            return _json(200, found)
         if method == "GET" and len(parts) == 4 and parts[2] in ("movie", "tv"):
             details: dict[str, Any] = {"id": int(parts[3]), "overview": ""}
             info = self.media.get((parts[2], int(parts[3])))
@@ -440,6 +517,9 @@ class FakeSeerr(FakeServer):
             if method == "GET":
                 return _json(200, found)
             if method == "DELETE":
+                user = int(request.headers.get("X-API-User") or ADMIN_ID)
+                if user != ADMIN_ID and (user != found["requestedBy"]["id"] or found["status"] != REQUEST_PENDING):
+                    return _json(401, {"message": "You do not have permission to delete this request."})
                 self.remove_request(found["id"])
                 return httpx.Response(204)
         return _json(404, {"message": "Not Found"})
@@ -484,7 +564,7 @@ class FakeAbreq(FakeServer):
             raise self.down("fake failure", request=request)
         if request.headers.get("Authorization") != f"Bearer {self.accepts}":
             return _json(401, {"detail": "Authentication required"})
-        return self.route(request.method, request.url.path, dict(request.url.params), None, request)
+        return self._answer(request, None)
 
     def ask(
         self, asin: str, title: str = "Some Book", authors=("Ann Author",), *, user: str = "reader",
@@ -542,3 +622,60 @@ class FakeAbreq(FakeServer):
             self.requests.pop(parts[2], None)
             return httpx.Response(204)
         return _json(404, {"detail": "Not Found"})
+
+
+# ---------------------------------------------------------------------------
+# qBittorrent
+# ---------------------------------------------------------------------------
+
+
+class FakeQbittorrent(FakeServer):
+    """qBittorrent 5: the login, the torrent list, an add and a delete."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.torrents: dict[str, dict[str, Any]] = {}
+        self.password_ok = True
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(Call(
+            request.method, request.url.path, dict(request.url.params), request.content,
+            {k.lower(): v for k, v in request.headers.items()}, str(request.url),
+        ))
+        if self.down is not None:
+            raise self.down("fake failure", request=request)
+        return self._answer(request, request.content)
+
+    def hold(self, info_hash: str, **fields: Any) -> dict[str, Any]:
+        self.torrents[info_hash] = {
+            "hash": info_hash, "name": info_hash, "state": "downloading", "progress": 0.1,
+            "category": "", **fields,
+        }
+        return self.torrents[info_hash]
+
+    def adds(self) -> list[Call]:
+        return self.sent("POST", "/api/v2/torrents/add")
+
+    def route(self, method, path, params, body, request) -> httpx.Response:
+        if path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.") if self.password_ok else httpx.Response(403, text="Forbidden")
+        if path == "/api/v2/torrents/info":
+            wanted = params.get("hashes")
+            return _json(200, [t for h, t in self.torrents.items() if not wanted or h in wanted.split("|")])
+        if path == "/api/v2/torrents/add":
+            if b"filename=" in body:
+                data = body.split(b'filename="file.torrent"', 1)[1].split(b"\r\n\r\n", 1)[1]
+                added = torrent_info_hash(data.rsplit(b"\r\n--", 1)[0])
+            else:
+                link = parse_qs(body.decode())["urls"][0]
+                named = re.search(r"btih:([0-9a-f]{40})", link)
+                added = named.group(1) if named else hashlib.sha1(link.encode()).hexdigest()
+            if added in self.torrents:
+                return httpx.Response(409, text="Conflict")
+            self.hold(added)
+            return _json(200, {"success_count": 1, "added_torrent_ids": [added]})
+        if path == "/api/v2/torrents/delete":
+            for info_hash in parse_qs(body.decode())["hashes"][0].split("|"):
+                self.torrents.pop(info_hash, None)
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)

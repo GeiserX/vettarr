@@ -36,7 +36,7 @@ for name, value in {
     os.environ.setdefault(name, value)
 
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.dml import Update
+from sqlalchemy.sql.dml import Delete, Update
 from sqlalchemy.sql.elements import (
     BinaryExpression,
     BindParameter,
@@ -218,6 +218,11 @@ class FakeSession:
         self.store.statements.append(statement)
         if isinstance(statement, Update):
             return self._update(statement)
+        if isinstance(statement, Delete):
+            rows = self.store.rows[_MODELS[statement.table.name]]
+            for key in [k for k, row in rows.items() if _matches(statement.whereclause, row)]:
+                del rows[key]
+            return _Result([])
         return self._select(statement)
 
     def _update(self, statement):

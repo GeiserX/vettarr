@@ -9,7 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import select, update
 
-from vettarr import delivery
+from vettarr import delivery, retry
 from vettarr.config import settings
 from vettarr.config.schema import Config, KeepAlive
 from vettarr.database import async_session
@@ -21,7 +21,7 @@ from vettarr.models import (
     MediaItem,
 )
 from vettarr.searcher import search_service
-from vettarr.searcher.qbittorrent_client import QBittorrentClient
+from vettarr.searcher.qbittorrent_client import BrokenTorrent, QBittorrentClient
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +41,11 @@ UNANSWERED_LIMIT = 12
 # Download id -> checks in a row its target left unanswered. In memory: a
 # restart starts the hour again.
 _unanswered: dict[int, int] = {}
+# How many checks in a row the download client may answer without the torrent
+# before a person is told: one that restarts lists its torrents bit by bit.
+MISSING_LIMIT = 3
+# Download id -> checks in a row that answered without its torrent.
+_missing: dict[int, int] = {}
 
 
 def keep_alive_wait(
@@ -91,6 +96,7 @@ async def _complete_item(
     ``error``, the item must still carry that error: a newer one stays.
     """
     values = {"error_message": None} if ItemStatus.ERROR in from_statuses else {}
+    values.update(retry.CLEARED)
     if reason:
         item = await session.get(MediaItem, item_id)
         values["reasons"] = delivery._with_reasons(item, [reason])
@@ -159,17 +165,18 @@ async def _check_remote(dl: Download, posts, silent: dict[str, Exception]) -> No
         await _left_unanswered(dl, silent[target])
         return
     try:
-        state = await delivery.poll(dl)
+        await _settle(dl, await delivery.poll(dl), posts)
     except delivery.DeliveryError as exc:
         if exc.status in (None, 401, 403):
             silent[target] = exc
         await _left_unanswered(dl, exc)
-        return
-    await _settle(dl, state, posts)
 
 
 async def _settle(dl: Download, state: delivery.RemoteState, posts) -> None:
     """Act on what the target answered about a live delivery."""
+    if state.failed_request is not None:
+        # Before the silence is over: a Seerr that answers and takes no write is still counted.
+        state = await delivery.ask_seerr_again(dl, state)
     _unanswered.pop(dl.id, None)
     if state.done:
         if await _complete(dl):
@@ -189,6 +196,39 @@ async def check_delivery(dl: Download, posts=None) -> None:
     the hour up in seconds.
     """
     await _settle(dl, await delivery.poll(dl), posts)
+
+
+async def _check_torrent(dl: Download) -> None:
+    """A torrent in the download client: its progress, its end, or that it will not get there."""
+    seen = _missing.pop(dl.id, 0)
+    try:
+        progress = await qbt.get_torrent_progress(dl.qbittorrent_hash)
+    except BrokenTorrent as exc:
+        await delivery.stalled(dl, delivery.RemoteState(problem=str(exc)))
+        return
+    if progress is None:
+        if seen + 1 < MISSING_LIMIT:
+            _missing[dl.id] = seen + 1
+            return
+        if await delivery.film_in_library(dl.media_item_id):
+            reason = "the torrent left the download client, and the library has the film"
+            if await _complete(dl, reason=reason):
+                await delivery.completed(dl, note=reason)
+            return
+        await delivery.stalled(dl, delivery.RemoteState(
+            problem=f"it no longer has the torrent, in {MISSING_LIMIT} checks in a row. Either it finished and the "
+            "client's seeding rule removed it, or somebody removed it. Look in the library before you approve "
+            "the item again, because that downloads it again; or reject it",
+        ))
+        return
+    if progress >= 1.0:
+        if await _complete(dl):
+            log.info("Download complete for item %d", dl.media_item_id)
+            await delivery.completed(dl)
+        return
+    async with async_session() as session:
+        await session.execute(update(Download).where(Download.id == dl.id).values(progress=progress))
+        await session.commit()
 
 
 async def _recover_remote(posts, live: set[int], silent: dict[str, Exception]) -> None:
@@ -259,8 +299,9 @@ async def _check_downloads(posts=None) -> None:
         downloads = result.scalars().all()
 
     live = {dl.id for dl in downloads}
-    for gone in [dl_id for dl_id in _unanswered if dl_id not in live]:
-        del _unanswered[gone]
+    for counted in (_unanswered, _missing):
+        for gone in [dl_id for dl_id in counted if dl_id not in live]:
+            del counted[gone]
     silent: dict[str, Exception] = {}
     # The download client's torrents first: a target that is down must not
     # hold up reading their progress.
@@ -269,20 +310,7 @@ async def _check_downloads(posts=None) -> None:
             if dl.delivery_target in delivery.REMOTE:
                 await _check_remote(dl, posts, silent)
             elif dl.qbittorrent_hash:
-                progress = await qbt.get_torrent_progress(dl.qbittorrent_hash)
-                if progress is None:
-                    continue
-                if progress >= 1.0:
-                    if await _complete(dl):
-                        log.info("Download complete for item %d", dl.media_item_id)
-                        await delivery.completed(dl)
-                    continue
-                async with async_session() as session:
-                    await session.execute(
-                        update(Download).where(Download.id == dl.id)
-                        .values(progress=progress)
-                    )
-                    await session.commit()
+                await _check_torrent(dl)
             else:
                 if dl.started_at and datetime.now(timezone.utc) - dl.started_at > _GRACE_PERIOD:
                     reason = "assumed complete after two hours because there was no torrent hash to confirm completion"
@@ -309,6 +337,16 @@ async def _recheck_waiting() -> None:
         log.exception("Waiting-item re-check failed")
 
 
+async def _ask_for_releases() -> None:
+    """Send the approved items no release was found for to the worker again, once a day each."""
+    try:
+        count = await delivery.ask_for_releases()
+        if count:
+            log.info("Asking again for a release of %d approved items", count)
+    except Exception:
+        log.exception("Asking again for missing releases failed")
+
+
 async def _flush_events() -> None:
     """Write queued events and hand each to the notifier."""
     from vettarr.events import flush
@@ -332,6 +370,9 @@ class Scheduler:
         )
         self._scheduler.add_job(
             _recheck_waiting, "interval", hours=1, id="recheck_waiting",
+        )
+        self._scheduler.add_job(
+            _ask_for_releases, "interval", hours=1, id="ask_for_releases",
         )
         self._scheduler.add_job(_flush_events, "interval", seconds=5, id="flush_events")
         kept = self.add_keep_alive_jobs(settings.config)
