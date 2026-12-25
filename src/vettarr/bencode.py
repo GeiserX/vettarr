@@ -116,14 +116,14 @@ def _same_file(utf8: bytes, plain: bytes) -> bool:
     """Whether a UTF-8 name and the plain one beside it say the same.
 
     A plain name in an old encoding is not a second name. One with another
-    extension is, whatever its encoding.
+    extension, or with one where the other has none, is, whatever its encoding.
     """
     if utf8 == plain:
         return True
     try:
         plain.decode("utf-8")
     except UnicodeDecodeError:
-        return utf8.rpartition(b".")[2].lower() == plain.rpartition(b".")[2].lower()
+        return utf8.lower().rpartition(b".")[1:] == plain.lower().rpartition(b".")[1:]
     return False
 
 

@@ -229,6 +229,17 @@ class FileListTests(unittest.TestCase):
         ])
         self.assert_files([name, "same.srt"], packed)
 
+    def test_an_old_encoding_that_says_something_else_is_a_second_name(self) -> None:
+        """"exe" has no extension and "x.exe" has: compared by their last part alone they were one."""
+        for plain, utf8 in ((b"\xff.exe", b"exe"), (b"\xffexe", b"x.exe"), (b"\xff.exe", b"film.mkv")):
+            both = [utf8.decode(), plain.decode("utf-8", "replace")]
+            with self.subTest(plain=plain, utf8=utf8):
+                self.assert_files(both, torrent(name="Pack", files=[
+                    {"length": 1, "path": [plain], "path.utf-8": [utf8]},
+                ]))
+                self.assert_files(both, torrent(name=plain, name_utf8=utf8, length=1))
+                self.assertIn("exe", gather.file_signals(both)["file_extensions"])
+
     def test_the_same_name_in_two_folders_is_two_files(self) -> None:
         files = [{"length": 1, "path": [d, "cover.jpg"]} for d in ("A", "B")]
         tree = {d: {"cover.jpg": leaf()} for d in ("A", "B")}
