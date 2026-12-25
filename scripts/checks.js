@@ -79,6 +79,7 @@ const fitting = (page) => page.evaluate(() => {
   const gap = parseFloat(style.rowGap);
   const nav = document.querySelector('.nav-links');
   const floor = getComputedStyle(nav).position === 'fixed' ? nav.getBoundingClientRect().top : window.innerHeight;
+  const top = rows.getBoundingClientRect().top + window.scrollY;
   const bottom = Math.max(...tiles.map((t) => t.getBoundingClientRect().bottom)) + window.scrollY;
   const line = Math.max(...tiles.map((t) => t.offsetHeight));
   const pager = document.querySelector('.pager');
@@ -90,7 +91,8 @@ const fitting = (page) => page.evaluate(() => {
     whole: shown % columns === 0 || !full,
     fits: bottom + 80 <= floor + 1,
     pagerInSight: !pager || pager.getBoundingClientRect().bottom + window.scrollY <= floor + 1,
-    noRoomForMore: !full || bottom + gap + line + 80 > floor,
+    // As if every line were as tall as the tallest: which posters come next is not known before they are read.
+    noRoomForMore: !full || top + (Math.ceil(shown / columns) + 1) * (line + gap) - gap + 80 > floor,
     cookie: /(^|; )per=\d+/.test(document.cookie),
     ok: (full || !pager) && shown % columns === 0 || !full,
   };
@@ -268,10 +270,12 @@ async function swipe(page, dx) {
     }));
     await page.goBack();
     await page.waitForLoadState('networkidle');
+    await page.waitForSelector('select[name="type"]');
     await settle(page);
     const wentBack = await shows();
     await page.goForward();
     await page.waitForLoadState('networkidle');
+    await page.waitForSelector('select[name="type"]');
     await settle(page);
     const wentForward = await shows();
     check('Back shows every type again, with the select saying so', !wentBack.search.includes('type=') && wentBack.select === '' && wentBack.types !== 'movie', wentBack);
@@ -564,6 +568,8 @@ async function swipe(page, dx) {
     await last.goto(`${BASE}/item/${item}`, { waitUntil: 'networkidle' });
     await Promise.all([last.waitForURL((url) => url.pathname === '/login'), last.click('form[action="/logout"] button')]);
     await last.goBack({ waitUntil: 'networkidle' }).catch(() => {});
+    // The way back may redirect once more. A page that never gets there fails the check below.
+    await last.waitForURL((url) => url.pathname === '/login', { waitUntil: 'networkidle', timeout: 5000 }).catch(() => {});
     const back = { path: new URL(last.url()).pathname, item: await last.evaluate(() => !!document.getElementById('item-panel')) };
     check('Back after signing out shows the login page, not the item', back.path === '/login' && !back.item, back);
     await plain.close();

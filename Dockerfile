@@ -1,7 +1,11 @@
+FROM ghcr.io/astral-sh/uv:0.12.15 AS uv
+
 FROM python:3.15-slim AS builder
 
+COPY --from=uv /uv /usr/local/bin/uv
+
 WORKDIR /app
-COPY pyproject.toml config.example.yaml ./
+COPY pyproject.toml uv.lock config.example.yaml ./
 COPY src/ src/
 # The stylesheet: the Tailwind standalone CLI (one binary, pinned and checked
 # by sha256 in the script) compiles static/src/app.css. Built here so neither
@@ -14,8 +18,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && rm -rf /tmp/tailwind
 # --prefix keeps the install apart from the base image, so the final stage
 # copies it without naming the Python minor version (a 3.14 path broke the
-# 3.15 bump).
-RUN pip install --no-cache-dir --prefix=/install .
+# 3.15 bump). Everything pip fetches is in uv.lock with its hash, the build
+# tools too: they go into this stage only, and --no-build-isolation makes pip
+# use them. --ignore-installed copies a package the app shares with them.
+RUN uv export --locked --only-group build -o /tmp/build.txt \
+    && uv export --locked --no-dev --no-emit-project -o /tmp/requirements.txt \
+    && pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/build.txt \
+    && pip install --no-cache-dir --require-hashes --no-build-isolation --ignore-installed --prefix=/install -r /tmp/requirements.txt \
+    && pip install --no-cache-dir --no-deps --no-build-isolation --prefix=/install . \
+    && rm -f /tmp/build.txt /tmp/requirements.txt
 
 FROM python:3.15-slim
 

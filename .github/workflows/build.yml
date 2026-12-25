@@ -5,13 +5,40 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  version:
+    name: Tag matches pyproject.toml
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.ref }}
+
+      - name: Compare tag to pyproject.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 -c '
+          import os, sys, tomllib
+          tag = os.environ["TAG"]
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          if tag.removeprefix("v") != version:
+              sys.exit(f"tag {tag} does not match pyproject.toml version {version}")
+          print(f"tag {tag} matches pyproject.toml {version}")
+          '
+
+  test:
+    needs: version
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
@@ -26,7 +53,29 @@ jobs:
 
       - name: Extract version from tag
         id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      # The image that is published is the one that started: the push below
+      # takes its amd64 layers from this build.
+      - name: Build the amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          no-cache: true
+          tags: smoke-app
+
+      # In a folder of its own: the containers write there as other users.
+      - name: It starts and answers
+        env:
+          COMPOSE_PROJECT_NAME: smoke
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          cp docker-compose.yml config.example.yaml "$RUNNER_TEMP/smoke/"
+          cd "$RUNNER_TEMP/smoke"
+          "$GITHUB_WORKSPACE/scripts/smoke.sh" --no-build || { docker compose logs --no-color; exit 1; }
+          docker compose down
 
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
@@ -35,6 +84,5 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          no-cache: true
           tags: |
             drumsergio/vettarr:${{ steps.version.outputs.VERSION }}

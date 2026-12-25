@@ -32,6 +32,10 @@ dependencies = [
     "ruamel.yaml>=0.18",
 ]
 
+[dependency-groups]
+# What the Dockerfile builds with, so uv.lock pins it. setuptools is for pyaes, which has no wheel.
+build = ["hatchling>=1.27", "setuptools"]
+
 [project.scripts]
 vettarr = "vettarr.__main__:main"
 # The name before the rename, so a compose file that still runs it keeps working.

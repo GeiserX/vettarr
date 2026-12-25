@@ -146,7 +146,7 @@ def _severity_breakdown(node: object) -> dict[str, int]:
     return spread
 
 
-def _parse_payload(imdb_id: str, payload: object) -> ParentsGuide:
+def _parse_payload(payload: object) -> ParentsGuide:
     if not isinstance(payload, dict):
         return ParentsGuide(error="malformed response")
 
@@ -205,7 +205,7 @@ def _parse_payload(imdb_id: str, payload: object) -> ParentsGuide:
 def _fetch_parents_guide_sync(imdb_id: str) -> ParentsGuide:
     canonical = _canonical_id(imdb_id)
     payload, error = _post_graphql(canonical)
-    guide = ParentsGuide(error=error) if error is not None else _parse_payload(canonical, payload)
+    guide = ParentsGuide(error=error) if error is not None else _parse_payload(payload)
     # The one line this module logs, at debug: the title and how it went.
     log.debug("Parents guide %s: %s", canonical, "fetched" if guide.fetched else guide.error)
     return guide

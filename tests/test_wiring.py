@@ -16,7 +16,6 @@ import logging
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest import mock
 
 logging.disable(logging.CRITICAL)
@@ -383,7 +382,7 @@ def _throwaway_postgres() -> str | None:
         return None
     import psycopg
 
-    with psycopg.connect(dsn, connect_timeout=3):
+    with psycopg.connect(dsn, connect_timeout=15):
         return dsn
 
 
