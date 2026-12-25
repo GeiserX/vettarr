@@ -1064,7 +1064,7 @@ def warnings(cfg: Config) -> list[tuple[Loc, str]]:
                  f"{' and '.join(unset)}; without, every such item comes back to you")
             )
     if cfg.web is not None and cfg.web.auth is None:
-        out.append((("web",), "the web UI has no auth; anyone who reaches the port can approve and reject"))
+        out.append((("web",), "the web UI has no auth; anyone who reaches the port can approve, reject and change the settings"))
     if cfg.telegram and cfg.telegram.bot_token and not cfg.telegram.reviewers:
         out.append((("telegram",), "telegram.bot_token starts the bot but telegram.reviewers is empty; "
                     "the bot answers no one"))

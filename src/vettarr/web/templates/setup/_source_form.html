@@ -62,7 +62,7 @@
                     <span>Remove it from the file</span>
                 </label>
                 {% endif %}
-                <p class="hint">What {{ app }}'s webhook sends as its Authorization header to <code>/hooks/{{ v.kind }}/{{ v.key or '&lt;key&gt;'|safe }}</code>: at least 16 characters, or a <code>${VAR}</code>. Without it there is no webhook, and the poll alone reads {{ app }}.</p>
+                <p class="hint">What {{ app }}'s webhook sends as its Authorization header to <code>/hooks/{{ v.kind }}/{{ v.key or '&lt;key&gt;'|safe }}</code>: at least 16 characters. To read it from the environment, write the <code>${VAR}</code> in config.yaml. Without it there is no webhook, and the poll alone reads {{ app }}.</p>
                 {{ error('webhook_secret') }}
             </div>
             {% endif %}

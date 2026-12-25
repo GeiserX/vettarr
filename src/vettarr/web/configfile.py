@@ -58,6 +58,7 @@ _SOURCE = "config"
 _ANCHORED = re.compile(rf"^{_SOURCE}:\d+: (?P<path>[^:]*): (?P<message>.*)$", re.S)
 _REFERENCE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 TOP = "(top)"
+TYPED_REFERENCE = "A ${VAR} goes in config.yaml, not here: edit the file to read this from the environment."
 # Where the schema answers with a regular expression or with parser talk, the sentence a field shows instead.
 _SAID = (
     (re.compile(r"^String should match pattern '\^https\?:"), "An address starts with http:// or https:// and names a host."),
@@ -141,15 +142,32 @@ def load() -> State:
     return State(config, doc, path, FILE if writer.readonly() else EDIT, pending=config != running)
 
 
-def validate(doc: CommentedMap) -> tuple[str, Config | None, dict[str, str]]:
+def _references(node: Any, path: str = "", field: str = "") -> list[tuple[str, tuple[str, str]]]:
+    """Each string that reads the environment: where it is, and its field with its text. An entry's place in a list is not part of its field."""
+    if isinstance(node, Mapping):
+        return [r for k, v in node.items() for r in _references(v, f"{path}.{k}".lstrip("."), f"{field}.{k}")]
+    if isinstance(node, list):
+        return [r for n, v in enumerate(node) for r in _references(v, f"{path}[{n}]", field)]
+    return [(path, (field, str(node)))] if loader.has_reference(node) else []
+
+
+def validate(state: State, doc: CommentedMap) -> tuple[str, Config | None, dict[str, str]]:
     """``doc`` as the text to write, with the config it stands for or its errors by the dotted path of the setting.
 
     What is validated is that text, parsed again: it is what the next start
     reads, and a node added to ``doc`` has no line of its own for the loader
     to point an error at. ``doc`` is turned into text here and nowhere else;
     ``write`` takes the text.
+
+    A ``${VAR}`` the file does not already have in the same field is refused
+    first. Whoever reaches the page could otherwise name any variable of the
+    container and have the app send its value to an address of their own.
     """
     text = loader.dump(doc)
+    kept = {written for _, written in _references(state.view)}
+    typed = {path: TYPED_REFERENCE for path, written in _references(doc) if written not in kept}
+    if typed:
+        return text, None, typed
     try:
         return text, loader.validate_document(loader.parse(text, _SOURCE), _SOURCE), {}
     except ConfigError as exc:
