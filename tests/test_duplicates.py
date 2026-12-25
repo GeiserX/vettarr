@@ -460,7 +460,7 @@ class SameWorkTests(unittest.TestCase):
         self.let_through([(asked, f"{LONG} - Kenji Sato.epub"), (asked, f"Kenji Sato - {LONG}.epub")])
         self.held([
             (asked, f"{LONG}.epub"), (asked, f"{LONG} - E. Vance.epub"), (asked, f"Vance, Elena - {LONG}.epub"),
-            (asked, f"{LONG} - Kenji Sato, Elena Vance.epub"), (asked, f"{LONG} - Voz Humana.mp3"),
+            (asked, f"{LONG} - Kenji Sato, Elena Vance.epub"), (asked, f"{LONG} - VozHumana.mp3"),
             (asked, f"{LONG} - Marco Vance.epub"), (asked, f"{LONG} - Planeta.epub"),
         ])
 

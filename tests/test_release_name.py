@@ -147,7 +147,7 @@ UNCHANGED = {
     "The.4x4.Story.2019.1080p.WEB-DL.x264-GRP": ("The 4x4 Story", 2019, None, M),
     "Open.Season.2006.1080p.BluRay.x264-GRP": ("Open Season", 2006, None, M),
     "The.Four.Seasons.1981.1080p.BluRay.x264-GRP": ("The Four Seasons", 1981, None, M),
-    "Season.of.the.Witch.2011.1080p.BluRay.x264-GRP": ("Season of the Witch", 2011, None, M),
+    "Season.of.the.Lantern.2011.1080p.BluRay.x264-GRP": ("Season of the Lantern", 2011, None, M),
     "A.Man.for.All.Seasons.1966.1080p.BluRay.x264-GRP": ("A Man for All Seasons", 1966, None, M),
     "Second.Season.2010.1080p.BluRay.x264-GRP": ("Second Season", 2010, None, M),
     "Terminator.T2.1991.1080p.BluRay.x264-GRP": ("Terminator T2", 1991, None, M),
