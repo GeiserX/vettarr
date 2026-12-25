@@ -89,10 +89,20 @@ def _failed_for_good(kind: str, payload: dict[str, Any]) -> bool:
     return kind == DELIVERY_FAILED and not payload.get("retrying") and not payload.get("rejected")
 
 
+#: Added to the payload of every event of this process. `demo-seed --serve` marks what its visitor does.
+_mark: dict[str, Any] = {}
+
+
+def mark_all(**payload: Any) -> None:
+    """Add this to every event emitted from now on, in place of an earlier mark."""
+    global _mark
+    _mark = payload
+
+
 def emit(kind: str, item_id: int | None = None, **payload: Any) -> None:
     """Queue one event. Never raises; a full queue drops the event."""
     try:
-        _pending.put_nowait((datetime.now(timezone.utc), kind, item_id, payload))
+        _pending.put_nowait((datetime.now(timezone.utc), kind, item_id, {**payload, **_mark}))
     except queue.Full:
         pass
 

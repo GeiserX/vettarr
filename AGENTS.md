@@ -1,11 +1,11 @@
 # AGENTS.md
 
-vettarr takes a link, a post, a magnet, a `.torrent` or a Seerr request, looks the title up, checks it against the user's rules and then downloads it, holds it for review or refuses it. Python 3.12, FastAPI with htmx templates, SQLAlchemy on Postgres, Telethon and python-telegram-bot.
+vettarr takes a Seerr request, a link, a post, a magnet or a `.torrent`, looks the title up, checks it against the user's rules and then downloads it, holds it for review or refuses it. Python 3.12, FastAPI with htmx templates, SQLAlchemy on Postgres, Telethon and python-telegram-bot.
 
 ## Commands
 
 - Install: `uv venv --python 3.12 && uv pip install -e .`
-- Tests: `.venv/bin/python -m unittest discover -s tests` (no database or browser needed)
+- Tests: `.venv/bin/python scripts/run_tests.py -j 4`. Tests that need Postgres are skipped without `MIGRATION_TEST_DSN`; CI runs them with `--no-skips`
 - Config check: `vettarr config check config.example.yaml`
 - Web UI with demo data, browser checks and screenshots: [docs/DEV.md](docs/DEV.md)
 
@@ -16,7 +16,7 @@ vettarr takes a link, a post, a magnet, a `.torrent` or a Seerr request, looks t
 - Migrations only add tables and nullable columns.
 - No secret value in a log line, a test fixture that looks real, or a screenshot. Screenshots come from `vettarr demo-seed`.
 - `static/app.js` stays small (a test holds its size); behaviour is htmx attributes first.
-- A release bumps `pyproject.toml` and runs `uv lock`, because the lock holds the project's version.
+- A release bumps `pyproject.toml` and the image in both compose files, and runs `uv lock`, because the lock holds the project's version.
 - Conventional commits that say why.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:970c3bf2 -->

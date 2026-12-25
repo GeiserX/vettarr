@@ -113,7 +113,7 @@ def get_config() -> Config:
 
 
 def reset() -> None:
-    """Forget the resolved Config; the next ``get_config()`` resolves again. For tests."""
+    """Forget the resolved Config; the next ``get_config()`` resolves again. For tests and the demo."""
     global _config
     with _lock:
         _config = None

@@ -64,7 +64,8 @@ jobs:
           platforms: linux/amd64
           load: true
           no-cache: true
-          tags: smoke-app
+          # The name docker-compose.yml runs, so the start below uses this build.
+          tags: drumsergio/vettarr:${{ steps.version.outputs.VERSION }}
 
       # In a folder of its own: the containers write there as other users.
       - name: It starts and answers

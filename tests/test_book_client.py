@@ -659,7 +659,7 @@ class SubtitleTests(unittest.TestCase):
     def test_the_same_subtitle_written_another_way_agrees(self) -> None:
         for asked, listed in (
             ("La vieja crónica: The Red Dawn", ("Vieja crónica", "Red dawn")),
-            ("La vieja crónica: Amor y guerra", "Vieja crónica: Amor & guerra"),
+            ("La vieja crónica: Amor y mar", "Vieja crónica: Amor & mar"),
             ("Saga: The Red Dawn", ("Saga: The Red Dawn", "A Novel")),
             ("Crónica 1: The Red Dawn", "Crónica: Book One: The Red Dawn"),
         ):

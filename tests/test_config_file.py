@@ -626,9 +626,11 @@ class ScopeConfigTests(unittest.TestCase):
             if not line.startswith("  # "):
                 break
             block.append("  " + line[len("  # "):])
+        # The key the same file's Seerr source has: uncommented together, they have to fit.
+        key = re.search(r"^#   - key: (\S+)\n#     kind: seerr$", EXAMPLE.read_text(), re.M)[1]
         cfg = load_text(
             "telegram: {bot_token: t}\nintegrations:\n  seerr: {url: 'http://seerr', api_key: k}\n"
-            "sources:\n  - {key: seerr, kind: seerr}\n"
+            f"sources:\n  - {{key: {key}, kind: seerr}}\n"
             "policy:\n  rules:\n    - {id: nudity, check: imdb.nudity, at_least: moderate}\n" + "\n".join(block) + "\n",
             "c.yaml", {},
         )

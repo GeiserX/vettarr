@@ -26,7 +26,7 @@ scripts/leak-gate.sh <words-file>
 
 `<words-file>` is a private list, one case-insensitive Perl regular expression per line, of the names and words that must never be published: hosts, trackers, groups, people and personal lists. Keep it outside the repository. A line that is one plain word matches whole words only; anything else matches as written. The gate searches every tracked file and every commit message, prints each hit as `path:line` with the words masked, and exits 1 on any hit. `--self-test` first proves the gate can fail: it plants one canary per pattern in a scratch clone and passes only if every one is caught. Release only when both pass.
 
-Then bump `version` in `pyproject.toml`, run `uv lock`, commit both and tag the commit `v<version>`. The tag must match the version, and the image is published only after every check passed on that commit.
+Then bump `version` in `pyproject.toml` and the image in `docker-compose.yml` and `docker-compose.demo.yml`, run `uv lock`, commit them and tag the commit `v<version>`. The tag must match the version, and the image is published only after every check passed on that commit.
 
 `git archive` leaves out the agents' and the issue tracker's plumbing (`.gitattributes`), so an archive of a clean commit is what gets published.
 

@@ -61,7 +61,7 @@ export CONFIG_PATH="$PWD/config.yaml"
 .venv/bin/vettarr web serve
 ```
 
-`web serve` runs the web UI alone. Nothing reads a source, searches or downloads, so the seeded rows stay as they are. The full app would pick the approved items up and move them. An action you take in the UI still writes to the database, and seeding again puts the rows back.
+`demo-seed --serve` does steps 3 and 4 with no password, on `127.0.0.1:4850` unless `--bind` says otherwise. `docker-compose.demo.yml` runs it in the released image. Each start puts the rows and the settings back. `web serve` runs the web UI alone. Nothing reads a source, searches or downloads, so the seeded rows stay as they are. The full app would pick the approved items up and move them. An action you take in the UI still writes to the database, and seeding again puts the rows back.
 
 To sign in by hand, the password is in `.dev.password`. The app keeps its session secret in `/data/sessions/web-session.key`. A local checkout has no `/data`, so the start logs one warning and a restart signs you out.
 

@@ -605,7 +605,7 @@ policy:
       name: The kids' Seerr accounts
       when:
         all:
-          - {check: source, any_of: [seerr]}
+          - {check: source, any_of: [requests]}
           - {check: sender, any_of: [17, 23]}
       types:
         movie: {when_data_missing: review}       # only the fields given change

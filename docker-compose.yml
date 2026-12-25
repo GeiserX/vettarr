@@ -9,8 +9,9 @@
 # next to this file.
 services:
   app:
+    # The released image. `docker compose up -d --build` builds this checkout.
+    image: drumsergio/vettarr:1.6.0
     build: .
-    # Or a released image instead of building: image: drumsergio/vettarr:<version>
     restart: unless-stopped
     # Longer than the 30 seconds the app gives its components to stop.
     stop_grace_period: 40s
@@ -48,7 +49,7 @@ services:
     volumes:
       - ./postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vettarr -d vettarr"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vettarr -d vettarr"]
       interval: 5s
       timeout: 3s
       retries: 5
