@@ -12,6 +12,7 @@ jobs:
   version:
     name: Tag matches pyproject.toml
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
 
@@ -35,6 +36,7 @@ jobs:
   build:
     needs: [version, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
