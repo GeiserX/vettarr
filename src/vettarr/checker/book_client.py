@@ -68,6 +68,8 @@ _last_request_at: dict[str, float] = {}
 # Retry-After, or this long when it sends none that can be read.
 _COOLDOWN = 60.0
 _SHORTEST_COOLDOWN = 2.0
+# A daily limit is over by then. Without an end, one absurd value would last until a restart.
+_LONGEST_COOLDOWN = 86400.0
 # When both catalogues are cooling, a lookup waits this long at most.
 _LONGEST_WAIT = 30.0
 _cooling_until: dict[str, float] = {}
@@ -455,7 +457,7 @@ def _cooldown_seconds(retry_after: str | None) -> float:
             pass
     if seconds is None or not math.isfinite(seconds):
         seconds = _COOLDOWN
-    return max(seconds, _SHORTEST_COOLDOWN)
+    return min(max(seconds, _SHORTEST_COOLDOWN), _LONGEST_COOLDOWN)
 
 
 def _cool_down(host: str, retry_after: str | None) -> None:
@@ -487,7 +489,7 @@ def _get_json(url: str) -> tuple[object | None, str | None]:
         exc.close()  # it is the answer, with its connection
         # 403 is final: no retry, and no second source. 429 rests this host only.
         if exc.code == 429:
-            _cool_down(host, exc.headers.get("Retry-After") if exc.headers else None)
+            _cool_down(host, exc.headers.get("Retry-After"))
         else:
             log.warning("Book lookup on %s: HTTP %s", host, exc.code)
         return None, f"http {exc.code}"

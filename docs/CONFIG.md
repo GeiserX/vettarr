@@ -738,7 +738,7 @@ A book's signals come from a catalogue record, so the record must be the same bo
 
 Each catalogue has its own request limit. A burst of books can reach it, and the catalogue then answers `http 429`:
 
-- That catalogue gets no request for as long as its `Retry-After` asks. Without a valid one, the pause is 60 seconds. The shortest pause is 2 seconds.
+- That catalogue gets no request for as long as its `Retry-After` asks. Without a valid one, the pause is 60 seconds. The shortest pause is 2 seconds, and the longest is 24 hours.
 - The other catalogue is asked at once, with the same rules for the title and the author.
 - When both are paused, the lookup waits for the first one to be back, if that takes 30 seconds or less, and asks it once more.
 - When neither can be read, the signals are missing. The reason names both catalogues and says that they are limiting requests, so it is not about the book.
