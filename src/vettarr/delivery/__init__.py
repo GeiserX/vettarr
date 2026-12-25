@@ -1067,8 +1067,11 @@ async def ask_for_releases() -> int:
     """Hand the worker the items whose day is over and that still have no release, a few at a time. How many.
 
     Only what a decision approved (``reviewed_at``): a person's own search
-    leaves items in ``NO_MATCH`` that nobody approved.
+    leaves items in ``NO_MATCH`` that nobody approved. One whose title another
+    post was approved for since is not asked for beside it (``pipeline.ask_or_leave``).
     """
+    from vettarr import pipeline
+
     async with async_session() as session:
         due = (await session.execute(
             select(MediaItem)
@@ -1081,10 +1084,10 @@ async def ask_for_releases() -> int:
             .limit(_ASKS_AN_HOUR)
             .with_for_update(skip_locked=True)
         )).scalars().all()
-        for item in due:
-            item.status, item.error_message, item.retry_after = ItemStatus.APPROVED, None, None
+        asked, tell = await pipeline.ask_or_leave(session, due)
         await session.commit()
-    return len(due)
+    await tell()
+    return asked
 
 
 _APPROVED_IN_SEERR = f"{DECIDED_IN_SEERR}: its request was approved there"
