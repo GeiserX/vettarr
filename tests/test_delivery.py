@@ -900,6 +900,31 @@ class RadarrDeliveryTests(DeliveryCase):
             auto_decision=AutoDecision.AUTO_APPROVE, auto_decided_at=decided, reviewed_at=decided, **fields,
         )
 
+    def test_delivery_preserves_the_policy_approval_in_history(self) -> None:
+        from vettarr.web.cards import history
+
+        item, ref = self._approved_by_the_policy()
+        self.work(ref)
+        self.assertEqual(item.reviewed_at, item.auto_decided_at)
+        self.assertNotIn("Approved by a person", [m.text for m in history(item, [], self.download())])
+
+    def test_only_a_manual_grab_stamps_a_new_review(self) -> None:
+        item, _ref = self._approved_by_the_policy()
+
+        async def record(op):
+            item.status, item.error_message = ItemStatus.SEARCHING, op
+            async with self.store.session() as session:
+                await search_service.record_download(
+                    session, item.id, AddOutcome("abc", True), op=op,
+                    media_type=item.media_type, download_url=None,
+                )
+
+        run(record(OP_APPROVAL))
+        self.assertEqual(item.reviewed_at, item.auto_decided_at)
+        run(record(OP_MANUAL_DOWNLOAD))
+        self.assertNotEqual(item.reviewed_at, item.auto_decided_at)
+        self.assertIsNotNone(item.reviewed_at)
+
     def test_a_tmdb_match_the_policy_doubts_is_not_sent_on_the_policy_s_own_approval(self) -> None:
         """The download client is searched by the post's title; Radarr gets only the id."""
         item, ref = self._approved_by_the_policy(signals=self.DOUBTED)
@@ -1295,6 +1320,35 @@ class CompletionCase(DeliveryCase):
 
 
 class RadarrCompletionTests(CompletionCase):
+    def test_history_includes_the_time_the_file_arrived(self) -> None:
+        from vettarr.web.cards import history
+
+        item, ref = self.claimed()
+        dl = self.delivered(ref)
+        self.radarr.movies[11]["hasFile"] = True
+        self.poll()
+        self.assertIsNotNone(dl.completed_at)
+        self.assertGreaterEqual(dl.completed_at, dl.started_at)
+        self.assertIn((dl.completed_at, "Download finished"), [(m.at, m.text) for m in history(item, [], dl)])
+
+    def test_only_after_grace_is_a_missing_hash_recorded_as_an_assumption(self) -> None:
+        reason = {"kind": "rule", "rule": "first", "text": "allowed"}
+        item, _ref = self.claimed(status=ItemStatus.DOWNLOADING, reasons=[reason])
+        dl = self.store.put(Download(
+            media_item_id=item.id, status=DownloadStatus.DOWNLOADING, started_at=datetime.now(timezone.utc),
+        ))
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+        self.assertEqual(item.reasons, [reason])
+        dl.started_at -= timedelta(hours=3)
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.COMPLETED)
+        self.assertEqual(item.reasons[0], reason)
+        self.assertEqual(len(self.reasons(item)), 1)
+        self.assertIn("assumed complete", delivery.where(item, dl))
+        self.assertIn("no torrent hash", delivery.where(item, dl))
+        self.assertIsNotNone(dl.completed_at)
+
     def test_a_movie_without_a_file_keeps_waiting_however_long(self) -> None:
         """The hashless grace period completed any download after two hours."""
         item, ref = self.claimed()
@@ -2064,6 +2118,15 @@ class ConfigCheckTests(unittest.TestCase):
 
 
 class WhereTests(DeliveryCase):
+    def test_an_audiobook_handoff_does_not_confirm_arrival(self) -> None:
+        item, _ref = self.claimed()
+        dl = Download(media_item_id=item.id, delivery_target=delivery.ABREQ, status=DownloadStatus.COMPLETED)
+        line = delivery.where(item, dl)
+        self.assertNotIn("the files are there", line)
+        self.assertIn("handed", line)
+        self.assertIn("download client", line)
+        self.assertIn("arrival is not tracked here", line)
+
     def test_a_delivered_item_says_where_it_went(self) -> None:
         item, ref = self.claimed()
         self.work(ref)

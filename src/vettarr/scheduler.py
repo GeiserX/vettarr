@@ -79,29 +79,30 @@ def _live_downloads_query():
     return select(Download).where(Download.status == DownloadStatus.DOWNLOADING)
 
 
-async def _complete_item(session, item_id: int, from_statuses=COMPLETABLE_STATUSES) -> bool:
+async def _complete_item(session, item_id: int, from_statuses=COMPLETABLE_STATUSES, *, reason=None) -> bool:
     """Mark the item done, unless somebody moved it out of DOWNLOADING. True when it was marked.
 
     A poll iteration takes as long as qBittorrent takes to answer, and a
     rejection can land inside it. Rejecting cancels the download row, but this
     poller is already holding the list it read before that happened.
     """
+    values = {"error_message": None} if ItemStatus.ERROR in from_statuses else {}
+    if reason:
+        item = await session.get(MediaItem, item_id)
+        values["reasons"] = delivery._with_reasons(item, [reason])
     moved = await session.execute(
         update(MediaItem)
         .where(
             MediaItem.id == item_id,
             MediaItem.status.in_(list(from_statuses)),
         )
-        .values(
-            status=ItemStatus.COMPLETED,
-            **({"error_message": None} if ItemStatus.ERROR in from_statuses else {}),
-        )
+        .values(status=ItemStatus.COMPLETED, **values)
         .returning(MediaItem.id)
     )
     return moved.scalar_one_or_none() is not None
 
 
-async def _complete(dl: Download) -> bool:
+async def _complete(dl: Download, *, reason: str | None = None) -> bool:
     """Mark a live download and its item done. False when a rejection got there first.
 
     The row is completed only while it is still DOWNLOADING: one a rejection
@@ -112,10 +113,10 @@ async def _complete(dl: Download) -> bool:
         live = await session.execute(
             update(Download)
             .where(Download.id == dl.id, Download.status == DownloadStatus.DOWNLOADING)
-            .values(status=DownloadStatus.COMPLETED, progress=1.0)
+            .values(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
             .returning(Download.id)
         )
-        done = live.scalar_one_or_none() is not None and await _complete_item(session, dl.media_item_id)
+        done = live.scalar_one_or_none() is not None and await _complete_item(session, dl.media_item_id, reason=reason)
         await session.commit()
     return done
 
@@ -219,7 +220,7 @@ async def _recover_seerr(posts=None) -> None:
                 continue
             await session.execute(
                 update(Download).where(Download.id == dl.id, Download.status == DownloadStatus.ERROR)
-                .values(status=DownloadStatus.COMPLETED, progress=1.0)
+                .values(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
             )
             await session.commit()
         await delivery.completed(dl)
@@ -260,7 +261,8 @@ async def _check_downloads(posts=None) -> None:
                     await session.commit()
             else:
                 if dl.started_at and datetime.now(timezone.utc) - dl.started_at > _GRACE_PERIOD:
-                    if await _complete(dl):
+                    reason = "assumed complete after two hours because there was no torrent hash to confirm completion"
+                    if await _complete(dl, reason=reason):
                         await delivery.completed(dl)
                         log.info("Marked hashless download as complete for item %d (past grace period)", dl.media_item_id)
         except Exception:

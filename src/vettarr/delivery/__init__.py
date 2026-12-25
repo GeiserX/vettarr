@@ -589,7 +589,6 @@ async def _record_handed(
             dl.progress = 0.0
             dl.started_at = now
             values["status"] = ItemStatus.DOWNLOADING
-            values["reviewed_at"] = now
         await session.execute(_claimed(item.id).values(**values))
         await session.commit()
 
@@ -1585,7 +1584,10 @@ def where(item: Any, download: Any = None, config: Config | None = None) -> str 
     ]
     sent = getattr(download, "delivery_target", None)
     if sent in REMOTE:
-        line = f"{LABELS[sent]}: {_STATES.get(download.status, 'sent')}"
+        state = _STATES.get(download.status, "sent")
+        if sent == ABREQ and download.status in (DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED):
+            state = "it handed the book to its download client. Its arrival is not tracked here"
+        line = f"{LABELS[sent]}: {state}"
         if download.remote_id:
             line += f" (id {download.remote_id})"
         return "; ".join([line, *notes])
