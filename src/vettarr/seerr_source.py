@@ -228,7 +228,10 @@ async def take(source: Source, request: dict[str, Any], config: Config | None = 
             return "known"
         await _retire(source, held, request_id)
 
-    resolved = await ingest.resolve_id(kind, str(tmdb_id))
+    try:
+        resolved = await ingest.resolve_id(kind, str(tmdb_id))
+    except ingest.LookupFailed:
+        resolved = None
     if resolved is None or not resolved.title:
         log.warning(
             "Source %s: TMDB did not name Seerr request %d (integrations.tmdb must be on); "

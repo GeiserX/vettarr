@@ -32,7 +32,7 @@ from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
-from vettarr.ingest import held_for_review, source_for, tmdb_link
+from vettarr.ingest import LINK_NOT_READ, held_for_review, read_link_again, source_for, tmdb_link
 from vettarr.models import (
     OP_RECHECK,
     OP_REPARSE,
@@ -520,7 +520,8 @@ def _source_key(item: MediaItem) -> str | None:
 
 
 @dryrun.about_item("item_id")
-async def process_item(item_id: int) -> None:
+async def process_item(item_id: int, *, link_again: bool = False) -> None:
+    """Read, look up and decide one item. ``link_again`` first resolves the link it was kept for."""
     async with async_session() as session:
         item = await session.get(MediaItem, item_id)
         if not item or item.status != ItemStatus.PENDING_PARSE:
@@ -528,6 +529,14 @@ async def process_item(item_id: int) -> None:
 
         # A post is read with the formats of the source it came from.
         source = _source_key(item)
+        if link_again:
+            for column, value in (await read_link_again(item.raw_text, source=source)).items():
+                setattr(item, column, value)
+            if item.status != ItemStatus.PENDING_PARSE:
+                await session.commit()
+                if item.status == ItemStatus.PENDING_REVIEW:
+                    await held_for_review(item.id)
+                return
         parsed = parse_message(item.raw_text, source=source)
         if item.title and item.media_type != MediaType.UNKNOWN:
             # Intake already named it (a torrent's name, an id link, a typed
@@ -683,13 +692,16 @@ async def _run_content_check(
 
     # A Seerr request names its title by TMDB id, and that id is what gets
     # approved there: the record is read by it, never searched for by name.
+    # So is a title a link named, on every check.
     asked = tmdb_link(item.raw_text) if seerr_api.request_of(item.origin_key) else None
+    named = asked[1] if asked is not None else item.named_tmdb_id
     try:
-        if asked is not None:
-            tmdb_result = await tmdb_client.by_id(asked[1], item.media_type)
+        if named is not None:
+            tmdb_result = await tmdb_client.by_id(named, item.media_type)
         else:
             tmdb_result = await tmdb_client.search(item.title, item.year, item.media_type)
     except Exception:
+        tmdb_result.lookup_failed = True
         log.exception("TMDB search failed for item %d", item.id)
 
     # The parents guide is asked for only while a rule reads it.
@@ -1065,12 +1077,12 @@ async def reprocess_failed() -> int:
     """Re-parse items that previously failed parsing."""
     async with async_session() as session:
         result = await session.execute(
-            select(MediaItem.id).where(MediaItem.status == ItemStatus.PARSE_FAILED)
+            select(MediaItem.id, MediaItem.error_message).where(MediaItem.status == ItemStatus.PARSE_FAILED)
         )
-        ids = result.scalars().all()
+        rows = result.all()
 
     count = 0
-    for item_id in ids:
+    for item_id, said in rows:
         async with async_session() as session:
             result = await session.execute(
                 update(MediaItem)
@@ -1088,7 +1100,7 @@ async def reprocess_failed() -> int:
                 continue
             await session.commit()
         try:
-            await process_item(item_id)
+            await process_item(item_id, link_again=said in LINK_NOT_READ)
         except Exception:
             log.exception("Reparse failed for item %d", item_id)
             async with async_session() as session:

@@ -519,7 +519,7 @@ RERUN_STILL_WAITING = (
     "The policy could not be run again just now. "
     "The item waits for data and is tried again within the hour."
 )
-RERUN_NO_MATCH = " TMDB has no match for the title, so it was decided without that data."
+RERUN_NO_MATCH = " TMDB gave nothing for the title, so it was decided without that data."
 RERUN_UNREAD = (
     "Its .torrent was not read, so the policy has nothing to decide it on. "
     "Nothing was changed: approve or reject it yourself."
