@@ -130,7 +130,7 @@ Every message of a userbot or bot source that `allowed_senders` lets in is read 
 
 | The message | What becomes of it |
 |---|---|
-| A `.torrent` attachment, up to 20 MB | An item named by the torrent's name. A [direct add](#direct-adds) when `direct_adds` allows its sender. A file that is not a torrent is not read. One too large to check (over 1,500,000 entries, or a name over 4,096 characters) is held for a person, with the reason. |
+| A `.torrent` attachment, up to 20 MB | An item named by the torrent's name. A [direct add](#direct-adds) when `direct_adds` allows its sender. A file that is not a torrent is not read. One too large to check (over 1,500,000 entries, or a name over 4,096 characters) is held for a person, with the reason, and the policy never decides it. |
 | A `magnet:` link anywhere in the text | An item named by the magnet's display name (`dn`). A direct add when `direct_adds` allows its sender. |
 | A post one of the source's formats reads | Stored as written, and the parser reads it. |
 | A link to IMDb, TMDB or TVDB | TMDB names the title and the type. This needs [`integrations.tmdb`](#integrations). Without it the parser reads the message. |
@@ -658,7 +658,7 @@ Every decision made in `shadow` raises a `would_have` event, whatever it was. A 
 
 Each decided item keeps, beside the 0.11 columns (`auto_decision`, `auto_reasons` as plain text):
 
-- `reasons`: a list of `{kind, rule, text}`. Kinds: `rule` (a rule hit; `rule` is its id), `missing` and `unavailable` (a rule that could not be checked), `notify`, `duplicate`, `identity`, `type`, `setting`, `shadow`, `expired` (waited `max_wait_hours`), `clear` (what an approval rested on), `scope` (the scope the decision was made under, last among the decision's reasons, with `delivery` reasons added later after it; `rule` is the scope's id), `delivery` (added after the decision: `not delivered`, `already in the library`, `delivered by title`, `sent on a person's approval`, and `rejected:` with what the rejection did at the target).
+- `reasons`: a list of `{kind, rule, text}`. Kinds: `rule` (a rule hit; `rule` is its id), `missing` and `unavailable` (a rule that could not be checked), `notify`, `duplicate`, `identity`, `type`, `setting`, `shadow`, `expired` (waited `max_wait_hours`), `clear` (what an approval rested on), `scope` (the scope the decision was made under, last among the decision's reasons, with `delivery` reasons added later after it; `rule` is the scope's id), `delivery` (added after the decision: `not delivered`, `already in the library`, `delivered by title`, `sent on a person's approval`, and `rejected:` with what the rejection did at the target), `unread` (written at intake, not by a decision: the item's `.torrent` was not read, so only a person decides it).
 - `policy_version`: the first 12 hex characters of a SHA-256 over the `policy` block.
 - `policy_outcome`: what the policy decided (`approve`, `review`, `reject`, `wait`), which under `shadow` or `off` is not what was done.
 - `signals`: the snapshot the decision read, including the per-severity vote breakdown, genre ids, certifications by country and the book verdict.

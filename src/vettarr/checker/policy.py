@@ -84,7 +84,8 @@ OUTCOMES = (APPROVE, REVIEW, REJECT, WAIT)
 # Reason kinds. `rule` is a rule that hit; `missing` and `unavailable` a rule
 # that could not be checked; `clear` what an approval rested on; `scope` the
 # scope a decision was made under, always the last reason; `legacy` a reason
-# written before reasons were structured.
+# written before reasons were structured; `unread` no decision's at all, but
+# intake's, on an item whose .torrent it could not check.
 RULE = "rule"
 MISSING = "missing"
 UNAVAILABLE = "unavailable"
@@ -98,6 +99,7 @@ EXPIRED = "expired"
 CLEAR = "clear"
 SCOPE = "scope"
 LEGACY = "legacy"
+UNREAD = "unread"
 
 # Reasons a review came from the settings, not from anything found about the
 # item. The backlog re-run re-decides exactly these.
@@ -206,6 +208,16 @@ def legacy_reasons(reasons: Any, auto_reasons: Iterable[str] | None) -> list[Rea
             kind = LEGACY
         out.append(Reason(kind, None, text))
     return out
+
+
+def unread_torrent(reasons: Any) -> str | None:
+    """Why the item's ``.torrent`` was not read, when it was not.
+
+    Such an item is a person's alone: what the policy would decide it on is
+    the name its sender gave the file. The reason stays on the row whatever
+    its status and ``error_message`` become.
+    """
+    return next((r.text for r in legacy_reasons(reasons, None) if r.kind == UNREAD), None)
 
 
 def unavailable(integration: str, why: str | None = None) -> dict[str, str]:

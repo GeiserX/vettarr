@@ -51,6 +51,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from vettarr import bencode, dryrun, events
+from vettarr.checker.policy import UNREAD, Reason
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
@@ -752,9 +753,10 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         if resolved.season:
             values["season"] = resolved.season
     if unread is not None:
+        why = f"The .torrent was not read: {unread}. Nothing in it was checked."
+        # The reason is also what keeps the item from the policy (`unread_torrent`).
         values.update(
-            status=ItemStatus.PARSE_FAILED,
-            error_message=f"The .torrent was not read: {unread}. Nothing in it was checked.",
+            status=ItemStatus.PARSE_FAILED, error_message=why, reasons=[Reason(UNREAD, None, why).to_json()],
         )
     item_id = await _insert(values)
     if item_id is None:

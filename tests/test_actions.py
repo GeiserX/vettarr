@@ -134,6 +134,7 @@ class _Scalars:
 class _Result:
     def __init__(self, rows):
         self._rows = list(rows)
+        self.rowcount = len(self._rows)
 
     def all(self):
         return list(self._rows)
