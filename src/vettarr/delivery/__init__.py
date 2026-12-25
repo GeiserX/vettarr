@@ -813,12 +813,52 @@ async def _not_now(item: Any, target: str, exc: HandoverError) -> str:
     return await (_retry_later(item, exc, target) if exc.again else _failed(item, target, str(exc)))
 
 
+def held_by(row: Any, op: str) -> bool:
+    """Whether the item is still claimed by the operation ``op``."""
+    return row is not None and (row.status, row.error_message) == (ItemStatus.SEARCHING, op)
+
+
+async def answered_late(
+    session: Any, item_id: int, item: Any, dl: Any, same: bool, write: Callable[[Download], None],
+) -> bool:
+    """Whether to undo an add that was answered after its item was taken from the worker.
+
+    The rejection of an item could not take back what was not there yet, and
+    an item that goes on with something else needs no second one: both are
+    True. ``same`` says that the row names this very add already. Otherwise
+    the row gets it (``write``) as an add whose end nobody recorded, which is
+    where the next try takes it up and a rejection takes it back.
+    """
+    if item is None or item.status == ItemStatus.REJECTED:
+        return True
+    if dl is not None and dl.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED):
+        return not same
+    if dl is None:
+        dl = Download(media_item_id=item_id)
+        session.add(dl)
+    write(dl)
+    dl.status, dl.started_at = DownloadStatus.PENDING, retry.now()
+    return False
+
+
+async def _undo(item_id: int, origin_key: str | None, target: str, remote_id: Any, handed: Handed) -> None:
+    """Take back what this very hand-over did, as a rejection does."""
+    if handed.asked_again:
+        await _rejected_meanwhile(item_id, remote_id, handed.created)
+    elif request_kind(origin_key):
+        await decline_for(item_id, origin_key)
+    elif handed.created:
+        await take_back(item_id, target, str(remote_id), True, handed.changes)
+
+
 async def _record_handed(
     item: Any, target: str, handed: Handed, notes: list[str], *, by_title: bool = False,
 ) -> str:
     """Write what a hand-over did: the download row a poll reads, the item's status, the event."""
     label = LABELS[target]
     now = datetime.now(timezone.utc)
+    # A dry run's delivery is marked: the poll finds it done (`poll`).
+    remote = dryrun.mark(handed.remote_id) if dryrun.active() else handed.remote_id
     async with async_session() as session:
         row = await session.get(MediaItem, item.id, with_for_update=True)
         values: dict[str, Any] = {"error_message": None, **(_asked_again(0) if handed.asked_again else retry.CLEARED)}
@@ -827,6 +867,16 @@ async def _record_handed(
         dl = (
             await session.execute(select(Download).where(Download.media_item_id == item.id))
         ).scalar_one_or_none()
+        if not held_by(row, OP_APPROVAL):
+            same = dl is not None and dl.delivery_target == target and dl.remote_id in (None, str(remote))
+            undo = not handed.in_library and await answered_late(
+                session, item.id, row, dl, same,
+                lambda late: record_delivery(late, target, remote, handed.created, handed.changes),
+            )
+            await session.commit()
+            if undo:
+                await _undo(item.id, getattr(row, "origin_key", None), target, remote, handed)
+            raise retry.ClaimLost(f"item {item.id}")
         if handed.in_library:
             values["status"] = ItemStatus.COMPLETED
             if dl is not None:
@@ -844,8 +894,6 @@ async def _record_handed(
             dl.magnet_url = None
             dl.download_url = None
             dl.category = None
-            # A dry run's delivery is marked: the poll finds it done (`poll`).
-            remote = dryrun.mark(handed.remote_id) if dryrun.active() else handed.remote_id
             record_delivery(dl, target, remote, handed.created, handed.changes)
             dl.status = DownloadStatus.DOWNLOADING
             dl.progress = 0.0
@@ -894,6 +942,9 @@ async def deliver(
     ``DELIVERED``, ``ERROR``, ``DECIDED_ELSEWHERE`` or ``RETRY_LATER``. The same
     goes for an AudioBookRequest request, which AudioBookRequest is asked to
     download, and which answers 'no_match' when it found no release.
+
+    Raises ``retry.ClaimLost`` when the item was taken from the worker before
+    the target answered, with what the hand-over added undone or on record.
 
     ``none`` completes the item with nothing fetched. A type the map does
     not list at all is not completed: it comes back to a person (``ERROR``).
@@ -2140,21 +2191,21 @@ async def take_back(
 async def _note_taken_back(item_id: int, taken: TakenBack, target: str | None, remote_id: str | None) -> None:
     """Keep what a rejection did at the target on the item, and raise the event when it could not be told.
 
+    Added to the reasons the item has now, and only while it is rejected: the
+    target can answer long after the rejection.
+
     The event is raised once for an item and a problem: a decline the poll
     sends again every few minutes, and that fails the same way each time,
     does not notify each time.
     """
     text = f"rejected: {taken.note}"
     async with async_session() as session:
-        row = await session.get(MediaItem, item_id)
+        row = await session.get(MediaItem, item_id, with_for_update=True)
         reasons = _with_reasons(row, []) if row is not None else []
         said_before = any(r["kind"] == REASON_KIND and r["text"] == text for r in reasons)
-        if row is not None and not said_before:
-            await session.execute(
-                update(MediaItem).where(MediaItem.id == item_id)
-                .values(reasons=_with_reasons(row, [text]))
-            )
-            await session.commit()
+        if row is not None and row.status == ItemStatus.REJECTED and not said_before:
+            row.reasons = _with_reasons(row, [text])
+        await session.commit()
     if taken.failed and not said_before:
         events.emit(
             events.DELIVERY_FAILED, item_id,

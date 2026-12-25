@@ -338,6 +338,9 @@ async def _process_item(
         # `deliver` in config.yaml says where this type goes; the path above
         # runs only when that is the download client.
         result = await delivery.deliver(ref, download_client=_to_download_client)
+    except retry.ClaimLost:
+        log.warning("Item %d was taken from the worker before its hand-over was answered", ref.id)
+        return
     except Exception as exc:
         log.exception("Background search/download failed for item %d", ref.id)
         await _mark_failed(ref.id, exc)

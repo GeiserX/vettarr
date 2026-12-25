@@ -60,6 +60,10 @@ class HandoverError(Exception):
         self.down = down
 
 
+class ClaimLost(Exception):
+    """The item was taken from its worker before what it asked for was answered. Nothing is recorded as done."""
+
+
 def now() -> datetime:
     return datetime.now(timezone.utc)
 

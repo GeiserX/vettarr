@@ -672,6 +672,21 @@ def still_ours(dl: Download, add_result: Any) -> Any:
     return add_result
 
 
+async def _added_late(session, item_id: int, item: Any, dl: Download | None, add_result: Any, write: Callable) -> None:
+    """The client answered an add whose item somebody took: remove what it added, or leave it on record."""
+    from vettarr import delivery
+
+    undo = bool(add_result) and await delivery.answered_late(
+        session, item_id, item, dl, dl is not None and dl.qbittorrent_hash == add_result.hash, write)
+    # Before the client is asked: this lets go of the item.
+    await session.commit()
+    if not undo or not add_result.created or add_result.hash and await qbittorrent.remove_torrent(add_result.hash):
+        return
+    await delivery._note_taken_back(item_id, delivery.TakenBack(
+        "qBittorrent had just been given its torrent, and it could not be removed. Remove it in qBittorrent.", failed=True,
+    ), delivery.QBITTORRENT, add_result.hash)
+
+
 async def record_download(
     session,
     item_id: int,
@@ -687,25 +702,35 @@ async def record_download(
 
     Every add goes through here: the worker's two paths and a person's grab.
     `op` is the stamp the caller claimed the item with, so the item only moves
-    on if nobody else took it in the meantime.
+    on if nobody else took it in the meantime. When somebody did, nothing is
+    recorded as downloading and `retry.ClaimLost` is raised (`_added_late`).
     """
+    from vettarr import delivery
     from vettarr.models import OP_MANUAL_DOWNLOAD
 
     # The item first, as a rejection locks them.
-    await session.get(MediaItem, item_id, with_for_update=True)
+    item = await session.get(MediaItem, item_id, with_for_update=True)
     dl_result = await session.execute(
         select(Download).where(Download.media_item_id == item_id)
     )
     dl = dl_result.scalar_one_or_none()
+
+    def write(dl: Download) -> None:
+        dl.torrent_search_id = torrent_search_id
+        dl.magnet_url = magnet_url
+        dl.download_url = download_url
+        dl.category = category_for(media_type) or None
+        record_torrent_origin(dl, add_result)
+
+    if dl is not None:
+        add_result = still_ours(dl, add_result)
+    if not delivery.held_by(item, op):
+        await _added_late(session, item_id, item, dl, add_result, write)
+        raise retry.ClaimLost(f"item {item_id}")
     if dl is None:
         dl = Download(media_item_id=item_id)
         session.add(dl)
-    dl.torrent_search_id = torrent_search_id
-    dl.magnet_url = magnet_url
-    dl.download_url = download_url
-    dl.category = category_for(media_type) or None
-    add_result = still_ours(dl, add_result)
-    record_torrent_origin(dl, add_result)
+    write(dl)
     dl.status = DownloadStatus.DOWNLOADING if add_result else DownloadStatus.ERROR
     dl.started_at = datetime.now(timezone.utc) if add_result else None
     # A failed add says why on the item. The claim marker it was taken with

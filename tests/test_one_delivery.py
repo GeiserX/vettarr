@@ -74,13 +74,12 @@ class Slow:
 
 @unittest.skipUnless(_throwaway_postgres(), "no throwaway PostgreSQL offered (set MIGRATION_TEST_DSN)")
 class OneDeliveryCase(unittest.IsolatedAsyncioTestCase):
-    DATABASE = "one_delivery_probe"
-
     @classmethod
     def setUpClass(cls) -> None:
         import psycopg
         from sqlalchemy import URL, create_engine
 
+        cls.DATABASE = f"one_delivery_{cls.__name__.lower()}"
         cls.admin = psycopg.connect(_throwaway_postgres(), autocommit=True)
         cls.addClassCleanup(cls.admin.close)
         cls._drop()
@@ -208,6 +207,8 @@ class OneDeliveryCase(unittest.IsolatedAsyncioTestCase):
         async def go():
             await self.released(item_id)
             await self.reject(item_id)
+            # What the rejection itself asked for came before there was anything to remove.
+            self.qbt.remove_torrent.reset_mock()
         return go
 
 
@@ -497,6 +498,208 @@ class NoReleaseTests(OneDeliveryCase):
                 item = await self.item(ids[name])
                 self.assertEqual(item.status, S.APPROVED if again else S.NO_MATCH)
                 self.assertEqual(item.retry_count, values.get("retry_count"))
+
+
+# ---------------------------------------------------------------------------
+# An answer to an add whose item is not the worker's any more
+# ---------------------------------------------------------------------------
+
+
+class LostClaimTests(OneDeliveryCase):
+    async def handed(self, handed: delivery.Handed, meanwhile, target="radarr", **values) -> int:
+        """The worker hands the item over, and loses it before the target answers."""
+        item_id = await self.put(S.APPROVED, **values)
+        ref = await self.ref(item_id)
+        add = Slow(handed)
+
+        async def hand_over(item, _config):
+            # The mark a real hand-over leaves before it asks.
+            await delivery._mark(item, target, changes=handed.changes)
+            return await add()
+
+        with (
+            mock.patch.object(settings, "_config", config({"movie": target})),
+            mock.patch.dict(delivery._HAND_OVER, {target: hand_over}),
+            mock.patch.object(delivery, "_entry_of", mock.AsyncMock(return_value=None)),
+        ):
+            await add.during(search_jobs._process_item(ref, self.posts), meanwhile(item_id))
+        return item_id
+
+    async def test_an_entry_added_for_a_rejected_item_is_taken_back(self) -> None:
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True), self.release_and_reject)
+        self.assertEqual(await self.statuses(item_id), (S.REJECTED, D.CANCELLED))
+        self.radarr.set_monitored.assert_awaited_once()
+        self.radarr.cancel_downloads.assert_awaited_once_with(11)
+        self.assertIn("rejected: Radarr no longer monitors it", (await self.reasons(item_id))[-1])
+        self.assertEqual(said(), [])
+        self.posts.after.assert_not_awaited()
+
+    async def test_an_entry_that_was_there_before_is_left(self) -> None:
+        item_id = await self.handed(delivery.Handed(remote_id=11), self.release_and_reject)
+        self.assertEqual(await self.statuses(item_id), (S.REJECTED, D.CANCELLED))
+        self.radarr.set_monitored.assert_not_awaited()
+        self.assertEqual(said(), [])
+
+    async def test_a_title_in_the_library_does_not_complete_a_rejected_item(self) -> None:
+        item_id = await self.handed(delivery.Handed(remote_id=11, in_library=True), self.release_and_reject)
+        self.assertEqual(await self.statuses(item_id), (S.REJECTED, D.CANCELLED))
+        self.assertEqual(said(), [])
+        self.posts.after.assert_not_awaited()
+
+    async def test_a_seerr_request_asked_again_for_a_rejected_item_is_settled(self) -> None:
+        item_id = await self.handed(
+            delivery.Handed(remote_id=31, created=True, asked_again=True), self.release_and_reject, "seerr",
+        )
+        self.assertEqual(await self.statuses(item_id), (S.REJECTED, D.CANCELLED))
+        self.seerr.remove.assert_awaited_once_with(31)
+
+    async def test_an_item_that_waits_for_its_next_try_keeps_the_mark_it_is_found_by(self) -> None:
+        def released(item_id):
+            return lambda: self.released(item_id)
+
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True), released)
+        self.assertEqual(await self.statuses(item_id), (S.APPROVED, D.PENDING))
+        self.radarr.set_monitored.assert_not_awaited()
+        self.assertEqual(said(), [])
+        # A rejection from here still finds the entry.
+        with mock.patch.object(delivery, "_entry_of", mock.AsyncMock(return_value=11)):
+            await self.reject(item_id)
+        self.radarr.cancel_downloads.assert_awaited_once_with(11)
+
+    async def test_an_item_back_with_a_person_says_what_was_added(self) -> None:
+        def failed(item_id):
+            async def go():
+                await self.released(item_id)
+                await self.set_item(item_id, status=S.ERROR, error_message="Radarr delivery failed: no")
+                async with self.session() as session:
+                    await delivery.forget_marks(session, [item_id])
+                    await session.commit()
+            return go
+
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True), failed)
+        dl = await self.download(item_id)
+        self.assertEqual((await self.item(item_id)).status, S.ERROR)
+        self.assertEqual((dl.status, dl.remote_id, dl.created_torrent), (D.PENDING, "11", True))
+        await self.reject(item_id)
+        self.radarr.cancel_downloads.assert_awaited_once_with(11)
+
+    # --- the download client ---
+
+    async def added(self, meanwhile, outcome=AddOutcome(HASH, True), mark=True, op=OP_APPROVAL) -> int:
+        """A torrent is added for an item the worker loses before the client answers."""
+        item_id = await self.put(S.APPROVED)
+        ref = await self.ref(item_id)
+        add = Slow(outcome)
+
+        async def client(_ref):
+            if mark:
+                await search_jobs._remember_add(item_id, HASH, False)
+            result = await add()
+            async with self.session() as session:
+                await search_service.record_download(
+                    session, item_id, result, op=op, media_type=MediaType.MOVIE, download_url="http://x.invalid/1",
+                )
+            return "downloading" if result else "error"
+
+        with (
+            mock.patch.object(settings, "_config", config({"movie": "qbittorrent"})),
+            mock.patch.object(search_jobs, "_to_download_client", client),
+        ):
+            await add.during(search_jobs._process_item(ref, self.posts), meanwhile(item_id))
+        return item_id
+
+    async def test_a_torrent_added_for_a_rejected_item_is_removed(self) -> None:
+        for mark in (True, False):
+            with self.subTest(mark=mark):
+                self.qbt.remove_torrent.reset_mock()
+                item_id = await self.added(self.release_and_reject, mark=mark)
+                self.assertEqual(await self.statuses(item_id), (S.REJECTED, D.CANCELLED if mark else None))
+                self.assertEqual(self.qbt.remove_torrent.await_args_list, [mock.call(HASH)])
+                self.assertEqual(said(), [])
+                self.posts.after.assert_not_awaited()
+
+    async def test_a_torrent_the_client_held_before_is_not(self) -> None:
+        item_id = await self.added(self.release_and_reject, AddOutcome(HASH, False), mark=False)
+        self.assertEqual(await self.statuses(item_id), (S.REJECTED, None))
+        self.qbt.remove_torrent.assert_not_awaited()
+
+    async def test_one_that_cannot_be_removed_is_said(self) -> None:
+        self.qbt.remove_torrent.return_value = False
+        item_id = await self.added(self.release_and_reject, mark=False)
+        self.assertIn("could not be removed", (await self.reasons(item_id))[-1])
+        self.assertEqual(said(), [events.DELIVERY_FAILED])
+
+    async def test_a_failed_add_says_nothing_on_an_item_that_was_taken(self) -> None:
+        item_id = await self.added(self.release_and_reject, search_service.AddRefused("no"), mark=False)
+        item = await self.item(item_id)
+        self.assertEqual((item.status, item.error_message, await self.download(item_id)), (S.REJECTED, None, None))
+        self.assertEqual(said(), [])
+
+    async def test_the_next_try_takes_up_a_torrent_that_had_no_mark(self) -> None:
+        def released(item_id):
+            return lambda: self.released(item_id)
+
+        item_id = await self.added(released, mark=False)
+        dl = await self.download(item_id)
+        self.assertEqual((dl.status, dl.qbittorrent_hash, dl.created_torrent), (D.PENDING, HASH, True))
+        self.qbt.remove_torrent.assert_not_awaited()
+        [ref] = await search_jobs._claim_approved_items(1)
+        self.assertTrue(await search_jobs._attach(ref))
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+
+    async def test_a_second_torrent_never_runs_beside_the_one_the_item_has(self) -> None:
+        def goes_on(info_hash):
+            def meanwhile(item_id):
+                async def go():
+                    await self.set_item(item_id, status=S.DOWNLOADING, error_message=None)
+                    await self.set_download(item_id, status=D.DOWNLOADING, qbittorrent_hash=info_hash)
+                return go
+            return meanwhile
+
+        for info_hash, removed in ((OTHER_HASH, [mock.call(HASH)]), (HASH, [])):
+            with self.subTest(info_hash=info_hash):
+                self.qbt.remove_torrent.reset_mock()
+                item_id = await self.added(goes_on(info_hash))
+                self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+                self.assertEqual((await self.download(item_id)).qbittorrent_hash, info_hash)
+                self.assertEqual(self.qbt.remove_torrent.await_args_list, removed)
+
+
+class RejectionNoteTests(OneDeliveryCase):
+    TAKEN = delivery.TakenBack("Radarr no longer monitors it.")
+
+    async def note(self, meanwhile) -> int:
+        """A note written while somebody else holds the item and changes it."""
+        item_id = await self.put(S.REJECTED, reasons=[{"kind": "rule", "rule": "a", "text": "first"}])
+        async with self.session() as session:
+            item = await session.get(MediaItem, item_id, with_for_update=True)
+            task = asyncio.create_task(delivery._note_taken_back(item_id, self.TAKEN, "radarr", "11"))
+            for _ in range(1000):
+                if self.admin.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'",
+                    (self.DATABASE,),
+                ).fetchone()[0]:
+                    break
+                await asyncio.sleep(0.01)
+            meanwhile(item)
+            await session.commit()
+        await asyncio.wait_for(task, 20)
+        return item_id
+
+    async def test_it_keeps_a_reason_written_meanwhile(self) -> None:
+        def newer(item):
+            item.reasons = [*item.reasons, {"kind": "rule", "rule": "b", "text": "second"}]
+
+        self.assertEqual(
+            await self.reasons(await self.note(newer)),
+            ["first", "second", "rejected: Radarr no longer monitors it."],
+        )
+
+    async def test_it_is_not_written_once_the_item_is_not_rejected(self) -> None:
+        def approved(item):
+            item.status = S.APPROVED
+
+        self.assertEqual(await self.reasons(await self.note(approved)), ["first"])
 
 
 if __name__ == "__main__":
