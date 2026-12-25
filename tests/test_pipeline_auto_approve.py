@@ -1015,7 +1015,7 @@ class QbtNameCacheTests(unittest.TestCase):
             return await asyncio.gather(*(pipeline._get_qbt_names() for _ in range(3)))
 
         with mock.patch.object(pipeline, "_qbt_name_cache", []), \
-                mock.patch.object(pipeline, "_qbt_cache_ts", 0), \
+                mock.patch.object(pipeline, "_qbt_cache_ts", float("-inf")), \
                 mock.patch.object(pipeline, "_qbt_cache_lock", asyncio.Lock()), \
                 mock.patch.object(pipeline._qbt, "list_all_names", _list_all_names):
             results = asyncio.run(_three_at_once())
