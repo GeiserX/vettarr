@@ -21,6 +21,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -621,6 +622,12 @@ async def _latest_search(session, item_id: int):
     return found if isinstance(found, TorrentSearch) else None
 
 
+def _still_new(stored: Any) -> bool:
+    """Whether a stored search is no older than one that is kept here may be."""
+    made = stored.searched_at
+    return made is not None and datetime.now(timezone.utc) - made <= timedelta(seconds=SEARCH_SECONDS)
+
+
 async def _count(session, statement) -> int | None:
     value = (await session.execute(statement)).scalar_one_or_none()
     return value if isinstance(value, int) else None
@@ -817,17 +824,19 @@ async def _search_signals(
 ) -> dict[str, Any]:
     """Seeders (and a size the post did not state) of the release that would download.
 
-    The item's stored search when it has one. Else the one search the worker
-    runs after an approval (Prowlarr, then each provider's own search), so
-    the rule reads the release that would be added. A post that carries or
-    links its own torrent downloads that torrent, which no search describes:
-    its seeders are missing, not another release's. ``stored_search=False``
+    A post that carries or links its own torrent downloads that torrent, which
+    no search describes, not even a stored one: its seeders are missing, not
+    another release's. Else the item's stored search, while it is as new as
+    one kept here would be and its best release is one the worker would take.
+    Else the one search the worker runs after an approval (Prowlarr, then each
+    provider's own search), so the rule reads the release that would be added.
+    ``stored_search=False``
     is for an item that just became another title: what is stored is not its.
     """
     from vettarr import ingest
     from vettarr.searcher import providers
-    from vettarr.searcher.fits import episode_of, fits
-    from vettarr.searcher.search_service import NO_SEARCH, SearchItem, first_that_fits, search_for
+    from vettarr.searcher.fits import episode_of
+    from vettarr.searcher.search_service import NO_SEARCH, SearchItem, _doubt, first_that_fits, search_for
 
     def gap(value: dict[str, str]) -> dict[str, Any]:
         return {"seeders": value} if "seeders" in needed else {}
@@ -840,15 +849,18 @@ async def _search_signals(
         tmdb_original_title=tmdb.original_title if tmdb else None,
         episode=episode_of(item),
     )
+    links = list(getattr(item, "external_links", None) or [])
+    if ingest.direct_add_of(item, cfg) or providers.linked_torrent(cfg.providers, links) is not None:
+        return gap(missing("the post's own torrent is what downloads, and no search describes it"))
     stored = await _latest_search(session, item.id) if stored_search else None
-    if stored is not None and (stored.best_match_title or stored.prowlarr_results):
-        if not fits(stored.best_match_title, asked)[0]:
+    if stored is not None and _still_new(stored) and (stored.best_match_title or stored.prowlarr_results):
+        # As the worker judges a release: by the size too, and never by a match the policy doubts.
+        doubted = (identity(tmdb, item) or {}).get("ok") is False
+        ours = replace(asked, tmdb_title=None, tmdb_original_title=None) if doubted else asked
+        if _doubt(stored.best_match_title, stored.best_match_size, ours) is not None:
             return none_fits
         seeders, size = stored.best_match_seeders, stored.best_match_size
     else:
-        links = list(getattr(item, "external_links", None) or [])
-        if ingest.direct_add_of(item, cfg) or providers.linked_torrent(cfg.providers, links) is not None:
-            return gap(missing("the post's own torrent is what downloads, and no search describes it"))
         if not getattr(item, "title", None):
             return gap(missing("no title to search for"))
         kept = ("search", item.id, asked.tmdb_id)  # Another match is another search.

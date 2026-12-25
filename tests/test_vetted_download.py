@@ -9,7 +9,7 @@ import asyncio
 import pathlib
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -102,6 +102,9 @@ class WorkerCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.drain()
         self.addCleanup(self.drain)
+        # A search one test made is not the answer to another's.
+        gather.forget_kept()
+        self.addCleanup(gather.forget_kept)
 
     def drain(self) -> list[tuple[str, dict]]:
         out = []
@@ -510,16 +513,61 @@ class SearchChoiceTests(WorkerCase):
         self.search.return_value = SearchResult(results=[hit("Some.Other.Film.2019")])
         for stored in (
             None,
-            TorrentSearch(id=1, media_item_id=1, result_count=1, prowlarr_results=[{"title": "Some.Other.Film.2019"}]),
+            TorrentSearch(id=1, media_item_id=1, result_count=1, searched_at=retry.now(), prowlarr_results=[{"title": "Some.Other.Film.2019"}]),
             # As an earlier version stored it.
             TorrentSearch(id=1, media_item_id=1, result_count=1, prowlarr_results=[{"title": "Some.Other.Film.2019"}],
-                          best_match_title="Some.Other.Film.2019", best_match_size=GIB, best_match_seeders=9),
+                          best_match_title="Some.Other.Film.2019", best_match_size=GIB, best_match_seeders=9, searched_at=retry.now()),
         ):
             with self.subTest(stored=stored and stored.best_match_title):
                 gather._kept.clear()
                 with mock.patch.object(gather, "_latest_search", mock.AsyncMock(return_value=stored)):
                     found = run(gather._search_signals(self.store.session(), self.film(), None, needed, CONFIG))
                 self.assertEqual(found, dict.fromkeys(needed, {"missing": "no release the search found is this title"}))
+
+    def seeders(self, item, *, name="Some.Film.2024.1080p", size=4 * GIB, age=timedelta(minutes=5)) -> object:
+        """What a rule reads as the seeders of an item that has this search with 500 of them stored."""
+        self.store.rows[TorrentSearch].clear()
+        self.store.put(TorrentSearch(
+            media_item_id=item.id, result_count=1, searched_at=retry.now() - age, prowlarr_results=[{"title": name}],
+            best_match_title=name, best_match_size=size, best_match_seeders=500,
+        ))
+        gather.forget_kept()
+        return run(gather._search_signals(self.store.session(), item, None, {"seeders"}, CONFIG))["seeders"]
+
+    def test_a_stored_search_answers_for_the_release_it_found(self) -> None:
+        self.assertEqual(self.seeders(self.film()), 500)
+        self.search.assert_not_awaited()
+
+    def test_a_stored_search_says_nothing_about_the_torrent_a_post_brings(self) -> None:
+        for name, item in (
+            ("linked", self.film(external_links=[LINK])),
+            ("a magnet", self.film(raw_text=f"Some Film (2024) {MAGNET}", sender_id=1)),
+        ):
+            with self.subTest(name):
+                self.assertIn("own torrent", self.seeders(item)["missing"])
+
+    def test_a_stored_release_the_worker_would_refuse_answers_nothing(self) -> None:
+        for name, size in (("Some.Film.2024.1080p", 1024), ("Some.Other.Film.2019", 4 * GIB)):
+            with self.subTest(name=name, size=size):
+                self.assertIn("missing", self.seeders(self.film(), name=name, size=size))
+
+    def test_a_stored_release_of_a_doubted_match_answers_nothing(self) -> None:
+        """The worker leaves a match the policy doubts out of its search, so its title is not the item's."""
+        wrong = TMDBResult(tmdb_id=603, title="The Wrong Film", original_title="The Wrong Film", year=1999)
+        item = self.film()
+        self.seeders(item, name="The.Wrong.Film.1080p")
+        self.assertIs(gather.identity(wrong, item)["ok"], False)
+        found = run(gather._search_signals(self.store.session(), item, wrong, {"seeders"}, CONFIG))
+        self.assertIn("missing", found["seeders"])
+
+    def test_an_old_search_is_made_again(self) -> None:
+        """As long as the policy keeps one of its own, and no longer."""
+        found = hit("Some.Film.2024.1080p")
+        found.seeders = 1
+        self.search.return_value = SearchResult(results=[found])
+        self.assertEqual(self.seeders(self.film(), age=timedelta(seconds=gather.SEARCH_SECONDS - 60)), 500)
+        self.assertEqual(self.seeders(self.film(), age=timedelta(seconds=gather.SEARCH_SECONDS + 60)), 1)
+        self.assertEqual(self.seeders(self.film(), age=timedelta(days=900)), 1)
 
     def test_the_size_a_post_states_is_the_one_a_rule_reads(self) -> None:
         self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p", 9 * GIB)])
