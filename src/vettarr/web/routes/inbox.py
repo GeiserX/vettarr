@@ -8,9 +8,9 @@ line, which the page shows as a toast.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
 
 from vettarr import actions
@@ -97,8 +97,8 @@ async def row(request: Request, item_id: ItemId):
 
 
 @router.post("/inbox/{item_id}/{action}", response_class=HTMLResponse)
-async def act(request: Request, item_id: ItemId, action: str):
-    result = await cards.act(action, item_id, request.app.state.posts)
+async def act(request: Request, item_id: ItemId, action: str, match: str | None = Form(None)):
+    result = await cards.act(action, item_id, request.app.state.posts, match)
     if result is None:
         return HTMLResponse("Not found", status_code=404)
     refusal = cards.refusal(result)
@@ -122,6 +122,12 @@ async def _selected(request: Request, name: str = "ids") -> list[int]:
     return ids[:BULK_MAX]
 
 
+async def _shown(request: Request) -> dict[int, int | None]:
+    """The match each ticked row was drawn with (``<id>:<TMDB id>``, 0 for none), by item."""
+    pairs = [str(v).partition(":") for v in (await request.form()).getlist("shown")[:BULK_MAX]]
+    return {int(i): cards.match_shown(match)["card_match"] for i, _, match in pairs if i.isascii() and i.isdigit() and len(i) < 11}
+
+
 def _left_out(asked: int, done: int) -> str:
     left = asked - done
     if not left:
@@ -131,13 +137,19 @@ def _left_out(asked: int, done: int) -> str:
 
 def _not_approved(
     ids: Sequence[int], done: Sequence[int], loaded: Sequence[cards.Card], confirmed: Sequence[int],
+    shown: Mapping[int, int | None],
 ) -> str:
     """How many of the ticked items were not approved, and why."""
     left = [card for card in loaded if card.id not in done]
+    # Said first, and only once: what else is true of it, the row now shows.
+    changed = {c.id for c in left if c.can_approve and c.id in shown and (shown[c.id] or 0) != c.match_id}
+    left = [card for card in left if card.id not in changed]
     rejected = sum(card.rejected_by_policy for card in left)
     untitled = sum(card.item.status in REVIEWABLE_STATUSES and not card.can_approve for card in left)
     waiting = sum(card.held == "wait" and card.can_approve and card.id not in confirmed for card in left)
     said = ""
+    if changed:
+        said += f" {len(changed)} left out: the match was changed since this page was drawn."
     if waiting:
         said += (
             f" {waiting} left out: waiting for data since this page was drawn."
@@ -147,7 +159,7 @@ def _not_approved(
         said += f" {rejected} left out: rejected by the policy. Use Approve anyway on the item itself."
     if untitled:
         said += f" {untitled} left out: no title to search for."
-    return said + _left_out(len(ids) - waiting - rejected - untitled, len(done))
+    return said + _left_out(len(ids) - len(changed) - waiting - rejected - untitled, len(done))
 
 
 @router.post("/bulk/approve", response_class=HTMLResponse)
@@ -157,10 +169,11 @@ async def bulk_approve(request: Request):
         return HTMLResponse("Select at least one item.", status_code=422)
     # The ticked rows the page drew as waiting for data, which its dialog named.
     confirmed = await _selected(request, "waiting")
-    done = await actions.approve_many(ids, waiting=confirmed)
+    shown = await _shown(request)
+    done = await actions.approve_many(ids, waiting=confirmed, shown=shown)
 
     def said(loaded: list[cards.Card]) -> dict[str, str]:
-        text = f"{actions.queued_word()} {len(done)} for download." + _not_approved(ids, done, loaded, confirmed)
+        text = f"{actions.queued_word()} {len(done)} for download." + _not_approved(ids, done, loaded, confirmed, shown)
         return cards.announce(text, "ok" if done else "error")
 
     return await _rows(request, ids, oob=True, headers=said)

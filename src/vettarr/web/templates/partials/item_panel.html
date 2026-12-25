@@ -29,7 +29,7 @@
             {% if card.match_set %}<p class="notice notice-info mt-2">{{ card.match_set }}</p>{% endif %}
             <div class="panel-actions">
                 {% if card.can_approve %}
-                <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>
+                <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-vals='{"match": "{{ card.match_id }}"}' hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>
                 {% endif %}
                 {{ bits.teach(card, "btn btn-secondary btn-lg") }}
                 {% if card.can_reject %}

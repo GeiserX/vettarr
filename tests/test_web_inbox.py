@@ -873,7 +873,7 @@ class BulkTests(PageCase):
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids)) as ran:
             resp = self.send("approve")
         self.assertEqual(resp.status_code, 200)
-        ran.assert_awaited_once_with(self.ids, waiting=[])
+        ran.assert_awaited_once_with(self.ids, waiting=[], shown={})
         for item_id in self.ids:
             self.assertRegex(resp.text, rf'<article id="row-{item_id}" class="row[^"]*" data-id="{item_id}" hx-swap-oob="true"')
         self.assertRegex(resp.text, r'<nav id="inbox-tabs"[^>]*hx-swap-oob="true"')
@@ -1345,7 +1345,7 @@ class ItemPageTests(PageCase):
         item = self.rows.violent
         self.show(item)
         page = self.get(f"/item/{item.id}").text
-        offered = re.findall(rf'<button[^>]*hx-post="/item/{item.id}/(\w+)" hx-target="#item-panel" hx-swap="outerHTML"', page)
+        offered = re.findall(rf'<button[^>]*hx-post="/item/{item.id}/(\w+)"(?: hx-vals=\'[^\']*\')? hx-target="#item-panel" hx-swap="outerHTML"', page)
         self.assertEqual(offered, ["approve", "reject", "search", "rerun"])
         self.assertRegex(page, r">Rerun policy</button>")
         # What Rerun does is on the page, where a phone shows it: a title tooltip never does.

@@ -205,13 +205,13 @@ class BulkPageTests(PageCase):
         ids = [held.id, wait.id]
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=[held.id])) as ran:
             said = toast(self.post("/bulk/approve", data={"ids": ids}, headers=FROM_INBOX))["text"]
-            self.assertEqual(ran.await_args, mock.call(ids, waiting=[]))
+            self.assertEqual(ran.await_args, mock.call(ids, waiting=[], shown={}))
             self.assertEqual(said, (
                 "Queued 1 for download. 1 left out: waiting for data since this page was drawn. "
                 "Use Approve on the item itself to go on without that data."
             ))
             self.post("/bulk/approve", data={"ids": ids, "waiting": [wait.id]}, headers=FROM_INBOX)
-            self.assertEqual(ran.await_args, mock.call(ids, waiting=[wait.id]))
+            self.assertEqual(ran.await_args, mock.call(ids, waiting=[wait.id], shown={}))
 
     def test_the_page_sends_which_ticked_rows_it_said_were_waiting(self) -> None:
         wait, held = self.rows.one(_S.AWAITING_DATA), self.rows.violent
@@ -221,6 +221,7 @@ class BulkPageTests(PageCase):
         self.assertNotIn('name="waiting"', self.row_of(page, held.id))
         button = re.search(r'<button[^>]*hx-post="/bulk/approve"[^>]*>', page).group(0)
         self.assertIn("[name='waiting']", button)
+        self.assertIn("[name='shown']", button)
 
     def test_the_page_marks_what_an_approval_has_to_ask_about(self) -> None:
         wait, no, held = self.rows.one(_S.AWAITING_DATA), self.rows.rejected_by_policy, self.rows.violent

@@ -153,7 +153,7 @@ class MatchSetTests(BotCase):
                 asyncio.run(handlers.on_callback(
                     SimpleNamespace(effective_user=SimpleNamespace(id=1), callback_query=self.query), None))
                 approve.assert_awaited_once_with(7, card_match=mark)
-                self.assertEqual(respond.await_args.kwargs["text"], "This item has changed. Open it again.")
+                self.assertEqual(respond.await_args.kwargs["text"], actions.CARD_CHANGED)
                 send.assert_awaited_once_with(77, item)
 
 

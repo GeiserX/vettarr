@@ -41,7 +41,7 @@
             {% if card.selectable or card.unreadable %}
             <div class="review-actions">
                 {% if card.can_approve %}
-                <button class="btn btn-primary btn-lg" data-key="a" hx-post="/review/{{ card.id }}/approve" hx-target="#review-card" hx-swap="outerHTML" hx-disabled-elt="#review-card button">{{ card.approve_label }} <kbd class="kbd">A</kbd></button>
+                <button class="btn btn-primary btn-lg" data-key="a" hx-post="/review/{{ card.id }}/approve" hx-vals='{"match": "{{ card.match_id }}"}' hx-target="#review-card" hx-swap="outerHTML" hx-disabled-elt="#review-card button">{{ card.approve_label }} <kbd class="kbd">A</kbd></button>
                 {% endif %}
                 {{ bits.teach(card, "btn btn-secondary btn-lg") }}
                 {% if card.can_reject %}

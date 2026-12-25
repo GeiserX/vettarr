@@ -68,8 +68,8 @@ async def _answer(request: Request, item_id: int, result: actions.ActionResult):
 
 
 @router.post("/item/{item_id}/approve")
-async def approve_item(request: Request, item_id: ItemId):
-    return await _answer(request, item_id, await actions.approve(item_id))
+async def approve_item(request: Request, item_id: ItemId, match: str | None = Form(None)):
+    return await _answer(request, item_id, await actions.approve(item_id, **cards.match_shown(match)))
 
 
 @router.post("/item/{item_id}/reject")

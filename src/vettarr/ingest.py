@@ -39,7 +39,7 @@ import asyncio
 import logging
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,13 +84,15 @@ REACTIONS = {"download": "\U0001f44d", "reject": "\U0001f44e"}
 
 _MAGNET = re.compile(r"magnet:\?[^\s<>\"']+", re.IGNORECASE)
 _URL = re.compile(r"https?://\S+")
-_IMDB = re.compile(r"imdb\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?title/(tt\d{5,})", re.IGNORECASE)
-# The whole host: one that only ends in it, or has it in its path, names no title.
-_TMDB = re.compile(r"(?:(?<![\w.@/-])|(?<=://))(?:www\.)?themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
+# The whole host, with its www or m: one that only ends in it is somebody else's. `_links` drops
+# what stands inside another address.
+_HOST = r"(?:(?<![\w.@/-])|(?<=://))(?:[a-z]{1,6}\.)?"
+_IMDB = re.compile(_HOST + r"imdb\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?title/(tt\d{5,})", re.IGNORECASE)
+_TMDB = re.compile(_HOST + r"themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
 _TVDB_ID = re.compile(
-    r"thetvdb\.com/(?:\?\S*?\bid=(\d+)|(?:dereferrer/)?series/(\d+)(?:[/?#\s]|$))", re.IGNORECASE
+    _HOST + r"thetvdb\.com/(?:\?\S*?\bid=(\d+)|(?:dereferrer/)?series/(\d+)(?:[/?#\s]|$))", re.IGNORECASE
 )
-_TVDB_SLUG = re.compile(r"thetvdb\.com/series/([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
+_TVDB_SLUG = re.compile(_HOST + r"thetvdb\.com/series/([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
 
 _YEAR = re.compile(r"\(?((?:19|20)\d{2})\)?")
 _SEASON = re.compile(r"S(\d{1,2})(?:E\d{1,3})*", re.IGNORECASE)
@@ -506,22 +508,31 @@ async def resolve_name(name: str, files: list[str] | None = None) -> Resolved:
     return Resolved(title=title, year=year, media_type=media_type, season=season)
 
 
+def _links(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """Every link of one site in a text, but none that is only part of another address."""
+    for m in pattern.finditer(text):
+        before = text[:m.start()]
+        run = "" if not before or before[-1].isspace() else before.rsplit(None, 1)[-1]
+        if run.endswith("://") or not ("/" in run or "?" in run):
+            yield m
+
+
 def _id_link(text: str) -> tuple[str, str] | None:
     """("imdb" | "movie" | "tv" | "tvdb" | "tvdb_slug", value) of the first id link."""
-    if (m := _IMDB.search(text)) is not None:
+    if (m := next(_links(_IMDB, text), None)) is not None:
         return "imdb", m.group(1)
-    if (m := _TMDB.search(text)) is not None:
+    if (m := next(_links(_TMDB, text), None)) is not None:
         return m.group(1).lower(), m.group(2)
-    if (m := _TVDB_ID.search(text)) is not None:
+    if (m := next(_links(_TVDB_ID, text), None)) is not None:
         return "tvdb", m.group(1) or m.group(2)
-    if (m := _TVDB_SLUG.search(text)) is not None:
+    if (m := next(_links(_TVDB_SLUG, text), None)) is not None:
         return "tvdb_slug", m.group(1)
     return None
 
 
 def tmdb_link(text: str | None) -> tuple[str, int] | None:
     """("movie" | "tv", TMDB id) of the first TMDB link in a text, or None."""
-    m = _TMDB.search(text or "")
+    m = next(_links(_TMDB, text or ""), None)
     return (m.group(1).lower(), int(m.group(2))) if m else None
 
 
@@ -630,8 +641,8 @@ def names_several(text: str) -> bool:
     linked = (providers.linked_torrent(settings.config.providers, [url]) for url in _URL.findall(text))
     return len({found.download_url for found in linked if found}) > 1 or any(
         # By the id, for one title is linked in several ways; a magnet has none.
-        len({tuple(g.lower() for g in m.groups() if g) or m.group(0).lower() for m in p.finditer(text)}) > 1
-        for p in (_MAGNET, _IMDB, _TMDB, _TVDB_ID, _TVDB_SLUG)
+        len({tuple(g.lower() for g in m.groups() if g) or m.group(0).lower() for m in found}) > 1
+        for found in (_MAGNET.finditer(text), *(_links(p, text) for p in (_IMDB, _TMDB, _TVDB_ID, _TVDB_SLUG)))
     )
 
 

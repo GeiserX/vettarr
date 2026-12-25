@@ -22,7 +22,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from sqlalchemy import and_, or_, select, update
 
@@ -257,16 +257,21 @@ async def _without_title(item_ids: list[int]) -> dict[int, str]:
     }
 
 
-CARD_CHANGED = "This item has changed. Open it again."
+CARD_CHANGED = "This item has changed. Look at it again before you approve it."
 #: What `approve` takes for "nobody was shown a card that is kept".
 _ANY = object()
+
+
+def _match_is(tmdb_id: int | None):
+    """The TMDB id a person set for the item is this one; None: nobody set one."""
+    return MediaItem.signals[META_MATCH_SET]["id"].as_integer().is_not_distinct_from(tmdb_id)
 
 
 async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
     """Queue the item for the worker, which hands it to its `deliver` target.
 
-    ``card_match`` is for a card that stays in a chat: the TMDB id a person
-    had set when it was sent, or None. It approves the title it showed, so
+    ``card_match`` is what the card or page showed: the TMDB id a person
+    had set when it was drawn, or None. It approves the title it showed, so
     nothing is approved once a person set another one.
     """
     if message := (await _without_title([item_id])).get(item_id):
@@ -274,8 +279,7 @@ async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
     async with async_session() as session:
         statement = _approve_statement([item_id])
         if card_match is not _ANY:
-            shown = MediaItem.signals[META_MATCH_SET]["id"].as_integer().is_not_distinct_from(card_match)
-            statement = statement.where(shown)
+            statement = statement.where(_match_is(card_match))
         row = (await session.execute(statement)).one_or_none()
         if row is None:
             item = await session.get(MediaItem, item_id)
@@ -296,12 +300,15 @@ async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
     )
 
 
-async def approve_many(item_ids: Iterable[int], *, waiting: Iterable[int] = ()) -> list[int]:
+async def approve_many(
+    item_ids: Iterable[int], *, waiting: Iterable[int] = (), shown: Mapping[int, int | None] | None = None,
+) -> list[int]:
     """Approve every item that may be approved; return the ids that were.
 
     Never one the policy rejected: overruling it is a decision about that one item (`approve`).
     One that waits for data only when it is in `waiting`: the ids the person
-    was told are approved without that data.
+    was told are approved without that data. ``shown`` is ``card_match`` of
+    `approve` by item: one whose match was changed since is left.
     """
     ids = [int(i) for i in item_ids]
     if not ids:
@@ -313,7 +320,7 @@ async def approve_many(item_ids: Iterable[int], *, waiting: Iterable[int] = ()) 
     async with async_session() as session:
         rows = (await session.execute(_approve_statement(ids, overrule=False).where(or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
-        )))).all()
+        ), *(or_(MediaItem.id != i, _match_is(match)) for i, match in (shown or {}).items() if i in ids)))).all()
         await delivery.forget_marks(session, [row.id for row in rows])
         await session.commit()
     retry.forget_outages()

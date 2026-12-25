@@ -371,9 +371,10 @@ async function swipe(page, dx) {
     const [sentWaiting] = await Promise.all([
       page.waitForRequest('**/bulk/approve'), page.click('#confirm [value="yes"]'),
     ]);
-    check('a confirmed approval says which waiting items were confirmed', sentWaiting.postData() === `ids=${lone}&waiting=${lone}`, sentWaiting.postData());
+    check('a confirmed approval says which waiting items were confirmed', new URLSearchParams(sentWaiting.postData()).getAll('waiting').join() === lone, sentWaiting.postData());
+    check('and which match each ticked row was drawn with', new URLSearchParams(sentWaiting.postData()).getAll('shown').join() === `${lone}:0`, sentWaiting.postData());
     await page.goto(`${BASE}/?tab=done&outcome=reject`);
-    await page.evaluate(() => document.querySelectorAll('[data-held="reject"] input').forEach((box) => box.click()));
+    await page.evaluate(() => document.querySelectorAll('[data-held="reject"] input[name="ids"]').forEach((box) => box.click()));
     const asksRejected = await page.evaluate(() => ({ n: document.querySelectorAll('[data-held="reject"]').length, text: document.querySelector('#bulk-bar [data-wait]').dataset.confirm }));
     check('approving items the policy rejected asks first and says how many', asksRejected.n > 0 && asksRejected.text.startsWith(`Rejected by the policy: ${asksRejected.n}.`), asksRejected);
     await page.goto(`${BASE}/?tab=needs`);

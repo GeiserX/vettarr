@@ -359,6 +359,11 @@ class Card:
         return f"TMDB matched this post to \u201c{name}\u201d, which may be another title{why}. The poster, plot and ratings are from that match."
 
     @property
+    def match_id(self) -> int:
+        """The TMDB id a person set, 0 without one. Approve carries it, so it approves the title it is drawn beside."""
+        return (gather.match_set(self.item) or {}).get("id") or 0
+
+    @property
     def match_set(self) -> str | None:
         """Who says which title this is, when a person did: to what, from what, and what the post calls it."""
         chosen = gather.match_set(self.item)
@@ -1046,19 +1051,35 @@ class Review:
 _INLINE = ("approve", "reject", "search")
 
 
-async def act(action: str, item_id: int, posts: Any) -> actions.ActionResult | None:
+def match_shown(value: str | None) -> dict[str, Any]:
+    """What an Approve button says its page showed (``Card.match_id``), as `actions.approve` takes it.
+
+    Nothing for a request that does not say. What is no id is no item's match.
+    """
+    if value is None:
+        return {}
+    known = value.isascii() and value.isdigit() and len(value) < 10
+    return {"card_match": (int(value) or None) if known else -1}
+
+
+async def act(action: str, item_id: int, posts: Any, match: str | None = None) -> actions.ActionResult | None:
     """Run approve, reject or search. None for any other word."""
     if action not in _INLINE:
         return None
     if action == "reject":
         return await actions.reject(item_id, posts)
-    return await getattr(actions, action)(item_id)
+    if action == "approve":
+        return await actions.approve(item_id, **match_shown(match))
+    return await actions.search(item_id)
 
 
 def refusal(result: actions.ActionResult) -> HTMLResponse | None:
     """The 409, 404 or 422 for an action that did not run; its body is the toast."""
     refused = ui.refused(result)
     if refused is not None:
+        if result.message == actions.CARD_CHANGED:
+            # The card, the row and the panel read the item again, so the next click is about what it is now.
+            refused.headers["HX-Trigger"] = json.dumps({f"item-{result.item_id}": True, f"over-{result.item_id}": True})
         return refused
     if isinstance(result, actions.SearchOutcome) and result.status is actions.Status.FAILED and not result.ran:
         # The search never ran: no title to search for, or nothing set up to search with.
