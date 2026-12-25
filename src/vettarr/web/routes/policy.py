@@ -435,7 +435,7 @@ def build(state: configfile.State, form: dict[str, Any]) -> tuple[str, Config | 
     doc = state.candidate()
     old = loader.plain(doc.get("policy") or {})
     configfile.put(doc, "policy", policy_yaml(form, old if isinstance(old, dict) else {}, policy_form(state)))
-    text, config, errors = configfile.validate(doc)
+    text, config, errors = configfile.validate(state, doc)
     attach(form, errors)
     if _own_errors(form) or form["problems"]:
         config = None

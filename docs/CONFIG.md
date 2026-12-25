@@ -33,7 +33,7 @@ Status: the app boots from this file. At start it loads `CONFIG_PATH` when that 
 | `CONFIG_READONLY` | unset | `1`, `true`, `yes` or `on`: every writer refuses (`ConfigReadOnly`). Use it when the file is managed in git and deployed; the UI then shows the config as managed by file. |
 | `DRY_RUN` | unset | `1`, `true`, `yes` or `on`: [`dry_run`](#dry_run) is on, whatever the file says. |
 
-The web UI's Policy and Setup pages write the file through the same writer: validated first, `config.yaml.bak` kept, comments and `${VAR}` references left as they were. The app reads the file once, at start, so a change saved there takes effect at the next restart, and the pages say so until then. Under `CONFIG_READONLY`, with no file (an environment boot), or with a file that does not load, the two pages show the config and change nothing. A secret is never shown: a page says whether one is set, and which `${VAR}` it comes from when the file names one. One thing those pages write is not the config file and works under `CONFIG_READONLY` too: a provider's cookie file, from a pasted browser export. Under [`dry_run`](#dry_run) that write is refused.
+The web UI's Policy and Setup pages write the file through the same writer: validated first, `config.yaml.bak` kept, comments and `${VAR}` references left as they were. The pages take no new `${VAR}`: write it in the file. They also refuse to move an integration to another scheme, host or port with its stored secret: enter the secret again, or clear it. The app reads the file once, at start, so a change saved there takes effect at the next restart, and the pages say so until then. Under `CONFIG_READONLY`, with no file (an environment boot), or with a file that does not load, the two pages show the config and change nothing. A secret is never shown: a page says whether one is set, and which `${VAR}` it comes from when the file names one. One thing those pages write is not the config file and works under `CONFIG_READONLY` too: a provider's cookie file, from a pasted browser export. Under [`dry_run`](#dry_run) that write is refused.
 
 These stay environment variables and are not in the file: `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `LOG_LEVEL`, `TZ`.
 
@@ -130,7 +130,7 @@ Every message of a userbot or bot source that `allowed_senders` lets in is read 
 
 | The message | What becomes of it |
 |---|---|
-| A `.torrent` attachment, up to 20 MB | An item named by the torrent's name. A [direct add](#direct-adds) when `direct_adds` allows its sender. A file that is not a torrent is not read. |
+| A `.torrent` attachment, up to 20 MB | An item named by the torrent's name. A [direct add](#direct-adds) when `direct_adds` allows its sender. A file that is not a torrent is not read. One too large to check (over 1,500,000 entries, or a name over 4,096 characters) is held for review, with the reason, and the policy never decides it. So is one a post links to, when the link is all there is or a rule asks for its files. An `approve` rule that hits before that rule still approves, as it does for any file. |
 | A `magnet:` link anywhere in the text | An item named by the magnet's display name (`dn`). A direct add when `direct_adds` allows its sender. |
 | A post one of the source's formats reads | Stored as written, and the parser reads it. |
 | A link to IMDb, TMDB or TVDB | TMDB names the title and the type. This needs [`integrations.tmdb`](#integrations). Without it the parser reads the message. |
@@ -347,7 +347,7 @@ A list of trackers the operator has an account on. Each entry starts the provide
 | `base_url` | http(s) URL | required | |
 | `aliases` | list of hosts | `[]` | Other hosts of the same site, as `host` or `host:port`. Credentials and cookies are only ever sent to `base_url`'s host and these. |
 | `auth.from` | `prowlarr` \| `cookie_file` \| `login` | `prowlarr` | `prowlarr`: use the cookie in the matching Prowlarr indexer (needs `integrations.prowlarr`). `cookie_file`: a Netscape cookie file. `login`: log in with username and password, keeping the session in `cookie_file` when given, and in memory until the next restart when not. One login serves every later request until the session dies. |
-| `auth.cookie_file` | path | none | Required for `cookie_file`. |
+| `auth.cookie_file` | path | none | Required for `cookie_file`. The app saves it readable by its own user only, and replaces the file when it saves. A tool of yours that writes new cookies into this file must run as the same user as the app, or as root. |
 | `auth.username` / `auth.password` | string / secret | none | Required for `login`. |
 | `links` | list | `[]` | Turns a details link in a post into the exact torrent, with no search. |
 | `links[].pattern` | regex | required | Must compile and have a named group `(?P<id>...)`. An id is letters, digits, `-` and `_`. The id goes into the download URL and the thank request as it is, so a link whose `id` reads as anything else (a slash, a dot, a `?`) is ignored. Write the group as narrowly as the tracker's ids are (`\d+`, `[0-9a-f]{40}`). |
@@ -658,7 +658,7 @@ Every decision made in `shadow` raises a `would_have` event, whatever it was. A 
 
 Each decided item keeps, beside the 0.11 columns (`auto_decision`, `auto_reasons` as plain text):
 
-- `reasons`: a list of `{kind, rule, text}`. Kinds: `rule` (a rule hit; `rule` is its id), `missing` and `unavailable` (a rule that could not be checked), `notify`, `duplicate`, `identity`, `type`, `setting`, `shadow`, `expired` (waited `max_wait_hours`), `clear` (what an approval rested on), `scope` (the scope the decision was made under, last among the decision's reasons, with `delivery` reasons added later after it; `rule` is the scope's id), `delivery` (added after the decision: `not delivered`, `already in the library`, `delivered by title`, `sent on a person's approval`, an assumed completion without a torrent hash, and `rejected:` with what the rejection did at the target).
+- `reasons`: a list of `{kind, rule, text}`. Kinds: `rule` (a rule hit; `rule` is its id), `missing` and `unavailable` (a rule that could not be checked), `notify`, `duplicate`, `identity`, `type`, `setting`, `shadow`, `expired` (waited `max_wait_hours`), `clear` (what an approval rested on), `scope` (the scope the decision was made under, last among the decision's reasons, with `delivery` reasons added later after it; `rule` is the scope's id), `delivery` (added after the decision: `not delivered`, `already in the library`, `delivered by title`, `sent on a person's approval`, an assumed completion without a torrent hash, and `rejected:` with what the rejection did at the target), `unread` (the item's `.torrent` was too large to check, at intake or while deciding, so only a person decides it, whatever `when_data_missing` says).
 - `policy_version`: the first 12 hex characters of a SHA-256 over the `policy` block.
 - `policy_outcome`: what the policy decided (`approve`, `review`, `reject`, `wait`), which under `shadow` or `off` is not what was done.
 - `signals`: the snapshot the decision read, including the per-severity vote breakdown, genre ids, certifications by country and the book verdict.
@@ -727,7 +727,7 @@ With `notify`, each row is POSTed as JSON (under `dry_run` it is a would-have in
 | `auth.trusted_header` | string, not empty | none | Header a trusted reverse proxy sets to the signed-in user, e.g. `Remote-User`. |
 | `base_url` | http(s) URL | none | The address a reviewer's phone reaches the UI at. With it, every review card the bot sends links to the item's page (`<base_url>/item/<id>`), as a link in the text and as an "Open in vettarr" button. Telegram refuses a button to `localhost` or to a host without a dot, so for such an address the card carries the text link only. When it is `https`, the session cookie is `Secure`. |
 
-No `auth` block is valid, and `config check` warns: anyone who reaches the port can approve and reject. The app logs the same warning at start and every page shows an `unprotected` badge. Running the UI for development is in [DEV.md](DEV.md).
+No `auth` block is valid, and `config check` warns: anyone who reaches the port can approve, reject and change the settings. The app logs the same warning at start and every page shows an `unprotected` badge. Running the UI for development is in [DEV.md](DEV.md).
 
 **A password.** `vettarr web hash-password` asks for the password twice without echo (or reads one line from stdin) and prints one line, `scrypt:<n>:<r>:<p>:<salt>:<key>`. Put it in an environment variable and reference it: `password_hash: ${WEB_PASSWORD_HASH}`. The line has no `$` in it, so a compose `.env` file leaves it alone. The password needs at least 8 characters.
 

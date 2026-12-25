@@ -22,16 +22,33 @@ _SOURCE_RE = re.compile(
     r"|Encode|UHD\s*Custom|CUSTOM)\b",
     re.IGNORECASE,
 )
+# A run of digits, spaces or dashes is read from its start (the lookbehinds
+# here and below): trying every place in a long run costs its square.
 _SIZE_RE = re.compile(
-    r"(\d+(?:[.,]\d+)?\s*(?:GiB|GB|MiB|MB|TiB|TB))", re.IGNORECASE
+    r"(?<!\d)(\d+(?:[.,]\d+)?\s*(?:GiB|GB|MiB|MB|TiB|TB))", re.IGNORECASE
 )
 _GROUP_RE = re.compile(r"-(\w+)\s*$", re.MULTILINE)
 _URL_RE = re.compile(r"https?://\S+")
 _SEASON_RE = re.compile(r"\bS(\d{2})", re.IGNORECASE)
 _PACK_RE = re.compile(r"\[PACK\]", re.IGNORECASE)
-_FREELEECH_RE = re.compile(r"(\d+)%\s*Free", re.IGNORECASE)
+_FREELEECH_RE = re.compile(r"(?<!\d)(\d+)%\s*Free", re.IGNORECASE)
+
+_OPEN_PAREN_END = re.compile(r"(?<![\s(])[\s(]+$")
+_OPEN_END = re.compile(r"(?<![\s(\[])[\s(\[]+$")
+_DASH_END = re.compile(r"(?<!\s)\s*(?<![-–])[-–]+\s*$")
 
 _INSTAGRAM_RE = re.compile(r"(?:instagram\.com|instagr\.am)", re.IGNORECASE)
+
+
+def drop_bracketed(text: str, pair: str, instead: str) -> str:
+    """``text`` with every ``[...]`` or ``(...)`` replaced; ``pair`` is the two brackets.
+
+    What follows the last closing bracket holds no pair. It is left out of
+    the search, which would run to the end of the text from every open one.
+    """
+    end = text.rfind(pair[1]) + 1
+    return re.sub(rf"\{pair[0]}[^\{pair[1]}]*\{pair[1]}", instead, text[:end]) + text[end:]
+
 
 # --- Formats ---
 #
@@ -349,7 +366,7 @@ def _extract_structured_fields(fmt: Format, text: str, item: ParsedItem) -> None
     m = fmt.title_field.search(text)
     if m:
         raw_title = m.group("value").strip()
-        raw_title = re.sub(r"[\s(]+$", "", raw_title)
+        raw_title = _OPEN_PAREN_END.sub("", raw_title)
         item.title = raw_title
 
     link_m = fmt.link_field.search(text) if fmt.link_field is not None else None
@@ -360,7 +377,7 @@ def _extract_structured_fields(fmt: Format, text: str, item: ParsedItem) -> None
             if u not in item.external_links and not _INSTAGRAM_RE.search(u):
                 item.external_links.append(u)
         if not item.title and not urls:
-            item.title = re.sub(r"[\s(]+$", "", link_text.strip())
+            item.title = _OPEN_PAREN_END.sub("", link_text.strip())
 
     if not item.title:
         item.title = _fallback_title(fmt, text, item.media_type)
@@ -454,7 +471,7 @@ def _dotted_title(line: str, item: ParsedItem) -> str | None:
     if years:
         item.year = int(years[-1].group(1))
         name = name[: years[-1].start()]
-    return re.sub(r"[\s(\[]+$", "", name)
+    return _OPEN_END.sub("", name)
 
 
 def _extract_release_from_line(line: str, item: ParsedItem) -> None:
@@ -471,7 +488,7 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     if m:
         item.release_group = m.group(1)
 
-    title = re.sub(r"\[.*?\]", "", line).strip()
+    title = drop_bracketed(line, "[]", "").strip()
 
     dotted = _dotted_title(title, item)
     year_m = _YEAR_PAREN_RE.search(title)
@@ -497,7 +514,7 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     if season_m and not item.season:
         item.season = f"S{season_m.group(1)}"
     title = re.sub(r"\s+S\d{2}(?:E\d{2,3})?$", "", title, flags=re.IGNORECASE).strip()
-    title = re.sub(r"\s*[-–]+\s*$", "", title).strip()
+    title = _DASH_END.sub("", title).strip()
     if title:
         item.title = title
 

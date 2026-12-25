@@ -35,7 +35,7 @@
             <span class="badge badge-warn" title="dry_run is on: nothing outside this database is changed. Every action is recorded as what it would have done.">dry run</span>
             {% endif %}
             {% if auth.mode == 'none' %}
-            <span class="badge badge-warn" title="This instance has no sign-in: anyone who reaches it can approve and reject. Set web.auth in the config.">unprotected</span>
+            <span class="badge badge-warn" title="This instance has no sign-in: anyone who reaches it can approve, reject and change the settings. Set web.auth in the config.">unprotected</span>
             {% elif auth.user %}
             <span class="text-sm text-muted truncate max-w-32" title="Signed in by the reverse proxy">{{ auth.user }}</span>
             {% endif %}
