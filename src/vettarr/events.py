@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import logging
 import queue
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -70,7 +70,8 @@ _pending: queue.Queue[tuple[datetime, str, int | None, dict[str, Any]]] = queue.
 
 
 #: Handed the item's id and the payload of each approved title that failed for good.
-FailurePusher = Callable[[int | None, dict[str, Any]], Awaitable[None]]
+#: It takes them and returns: a flush does not wait for a message to be sent.
+FailurePusher = Callable[[int | None, dict[str, Any]], None]
 _failure_pusher: FailurePusher | None = None
 
 
@@ -147,10 +148,12 @@ async def flush(limit: int = 500) -> int:
             len(rows), type(exc).__name__,
         )
         return 0
+    # Before the notifier, which the last flush of a stop may not get through.
+    for row in rows:
+        if _failure_pusher is not None and _failed_for_good(row.kind, row.payload or {}):
+            _failure_pusher(row.item_id, row.payload or {})
     for row in rows:
         await send(row_json(row))
-        if _failure_pusher is not None and _failed_for_good(row.kind, row.payload or {}):
-            await _failure_pusher(row.item_id, row.payload or {})
     return len(rows)
 
 

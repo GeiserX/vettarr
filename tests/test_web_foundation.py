@@ -831,7 +831,7 @@ class LayoutTests(WebCase):
         # page. What the browser does with both is checked by scripts/checks.js.
         inbox = (WEB_DIR / "templates" / "inbox.html").read_text()
         for action in ("approve", "reject"):
-            self.assertRegex(inbox, rf'<button[^>]*hx-post="/bulk/{action}"[^>]*hx-include="\[name=\'ids\'\]:checked"')
+            self.assertRegex(inbox, rf'<button[^>]*hx-post="/bulk/{action}"[^>]*hx-include="\[name=\'ids\'\]:checked')
         self.assertNotIn("fetch(", inbox)
         self.assertNotIn("<script", inbox)
         # Every select sits in the label that names it.

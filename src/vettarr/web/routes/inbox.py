@@ -110,10 +110,10 @@ async def act(request: Request, item_id: ItemId, action: str):
     )
 
 
-async def _selected(request: Request) -> list[int]:
+async def _selected(request: Request, name: str = "ids") -> list[int]:
     form = await request.form()
     ids: list[int] = []
-    for value in form.getlist("ids"):
+    for value in form.getlist(name):
         # ASCII digits only: "²" is a digit to str.isdigit and an error to int.
         # And an id a row can have: one past int4 would fail the whole batch.
         if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) < 11 \
@@ -129,17 +129,25 @@ def _left_out(asked: int, done: int) -> str:
     return f" {left} {'was' if left == 1 else 'were'} left as {'it is' if left == 1 else 'they are'}: already decided or being processed."
 
 
-def _not_approved(ids: Sequence[int], done: Sequence[int], loaded: Sequence[cards.Card]) -> str:
+def _not_approved(
+    ids: Sequence[int], done: Sequence[int], loaded: Sequence[cards.Card], confirmed: Sequence[int],
+) -> str:
     """How many of the ticked items were not approved, and why."""
     left = [card for card in loaded if card.id not in done]
     rejected = sum(card.rejected_by_policy for card in left)
     untitled = sum(card.item.status in REVIEWABLE_STATUSES and not card.can_approve for card in left)
+    waiting = sum(card.held == "wait" and card.can_approve and card.id not in confirmed for card in left)
     said = ""
+    if waiting:
+        said += (
+            f" {waiting} left out: waiting for data since this page was drawn."
+            " Use Approve on the item itself to go on without that data."
+        )
     if rejected:
         said += f" {rejected} left out: rejected by the policy. Use Approve anyway on the item itself."
     if untitled:
         said += f" {untitled} left out: no title to search for."
-    return said + _left_out(len(ids) - rejected - untitled, len(done))
+    return said + _left_out(len(ids) - waiting - rejected - untitled, len(done))
 
 
 @router.post("/bulk/approve", response_class=HTMLResponse)
@@ -147,10 +155,12 @@ async def bulk_approve(request: Request):
     ids = await _selected(request)
     if not ids:
         return HTMLResponse("Select at least one item.", status_code=422)
-    done = await actions.approve_many(ids)
+    # The ticked rows the page drew as waiting for data, which its dialog named.
+    confirmed = await _selected(request, "waiting")
+    done = await actions.approve_many(ids, waiting=confirmed)
 
     def said(loaded: list[cards.Card]) -> dict[str, str]:
-        text = f"{actions.queued_word()} {len(done)} for download." + _not_approved(ids, done, loaded)
+        text = f"{actions.queued_word()} {len(done)} for download." + _not_approved(ids, done, loaded, confirmed)
         return cards.announce(text, "ok" if done else "error")
 
     return await _rows(request, ids, oob=True, headers=said)

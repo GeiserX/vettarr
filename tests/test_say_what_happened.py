@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import inspect
+import logging
 import os
 import re
 import time
@@ -11,10 +12,13 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-from test_actions import ActionTestCase, make_item
+from test_actions import ActionTestCase, make_item, release
 from test_bot_parity import BASE, BotCase
 from test_web_inbox import FROM_INBOX, NOW, PageCase, counts, esc, toast
 
+from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
+
+from vettarr import __main__ as main
 from vettarr import actions, dryrun, events, ingest
 from vettarr.bot import handlers
 from vettarr.config import runtime
@@ -51,10 +55,11 @@ def doubted(**values) -> cards.Card:
 
 class SearchLeavesTheDecisionTests(ActionTestCase):
     EMPTY = SearchResult(results=[])
+    FOUND = SearchResult(results=[release(1)])
     DOWN = SearchResult(error="ConnectError")
 
     def search(self, answer, **fields):
-        self.prowlarr.search.return_value = answer
+        self.prowlarr.search = mock.AsyncMock(side_effect=[answer] * 9)
         item = make_item(self.store, 1, **fields)
         return item, self.run_(actions.search(1))
 
@@ -67,6 +72,41 @@ class SearchLeavesTheDecisionTests(ActionTestCase):
                 with self.subTest(status=status, error=answer.error):
                     item, _ = self.search(answer, status=status, error_message=error)
                     self.assertEqual((item.status, item.error_message, item.reviewed_at), (status, error, None))
+
+    def test_one_waiting_for_a_person_goes_on_waiting_though_it_was_approved_once(self) -> None:
+        """An approved item whose releases did not fit comes back to a person with `reviewed_at` still set."""
+        for status, error in ((_S.PENDING_REVIEW, None), (_S.AWAITING_DATA, None), (_S.ERROR, "Download failed")):
+            for answer in (self.EMPTY, self.DOWN, RuntimeError("no answer")):
+                with self.subTest(status=status, answer=answer):
+                    item, _ = self.search(answer, status=status, error_message=error, reviewed_at=AT)
+                    self.assertEqual((item.status, item.error_message, item.reviewed_at), (status, error, AT))
+
+    def test_a_no_release_item_searched_with_and_then_without_results_stays_with_the_person(self) -> None:
+        item, _ = self.search(self.FOUND, status=_S.NO_MATCH, reviewed_at=AT)
+        self.assertEqual(item.status, _S.PENDING_REVIEW)
+        self.prowlarr.search = mock.AsyncMock(return_value=self.EMPTY)
+        self.run_(actions.search(1))
+        self.assertEqual(item.status, _S.PENDING_REVIEW)
+
+    def test_a_search_that_raises_is_a_search_that_failed(self) -> None:
+        item, result = self.search(RuntimeError("no answer"), status=_S.PENDING_REVIEW, error_message="Possible duplicate")
+        self.assertEqual((item.status, item.error_message), (_S.PENDING_REVIEW, "Possible duplicate"))
+        self.assertEqual(result.status, actions.Status.FAILED)
+        item, _ = self.search(RuntimeError("no answer"), status=_S.NO_MATCH, reviewed_at=AT)
+        self.assertEqual((item.status, item.error_message), (_S.ERROR, "Prowlarr search unavailable"))
+
+    def test_found_releases_decide_nothing_and_are_on_offer(self) -> None:
+        for status, error in (
+            (_S.AWAITING_DATA, None), (_S.AWAITING_DATA, "Possible duplicate"), (_S.PENDING_REVIEW, "Possible duplicate"),
+            (_S.PARSE_FAILED, "No format read it"), (_S.ERROR, "Interrupted operation; recheck item"), (_S.NO_MATCH, None),
+        ):
+            with self.subTest(status=status, error=error):
+                item, result = self.search(self.FOUND, status=status, error_message=error)
+                self.assertEqual((item.status, item.error_message, item.reviewed_at), (status, error, None))
+                self.assertEqual((result.message, len(result.releases)), ("Found 1 release.", 1))
+                card = cards.Card(item)
+                self.assertTrue(card.can_grab and card.can_approve)
+                self.assertTrue(self.run_(actions.grab(1, result.search_id, 0)).ok)
 
     def test_the_answer_says_so(self) -> None:
         _, result = self.search(self.EMPTY)
@@ -100,6 +140,27 @@ class SearchLeavesTheDecisionTests(ActionTestCase):
                 self.assertEqual(card.approve_label, label)
 
 
+class FoundOnTheItemPageTests(PageCase):
+    def test_every_undecided_state_offers_the_releases_and_approve_and_keeps_the_warning(self) -> None:
+        warning = "Already in qBittorrent: Some Film 2024"
+        for status in (_S.PENDING_REVIEW, _S.AWAITING_DATA, _S.NO_MATCH, _S.ERROR, _S.PARSE_FAILED):
+            with self.subTest(status=status):
+                item = doubted(
+                    status=status, signals=None, error_message=warning, policy_outcome="review",
+                    reasons=[{"kind": "duplicate", "rule": None, "text": warning}],
+                ).item
+                found = TorrentSearch(
+                    id=3, media_item_id=7, result_count=1, searched_at=NOW,
+                    prowlarr_results=[{"title": "The.Glass.Harbour.2024", "size": 1, "seeders": 2, "indexer": "x"}],
+                )
+                self.load_detail.return_value = cards.Detail(cards.Card(item), searches=[found])
+                page = self.get("/item/7").text
+                self.assertIn("The.Glass.Harbour.2024", page)
+                self.assertIn("/item/7/download/3/0", page)
+                self.assertIn("/item/7/approve", page)
+                self.assertIn(warning, page)
+
+
 # --- 2. bulk approve ----------------------------------------------------------------
 
 
@@ -108,10 +169,17 @@ class BulkApproveTests(ActionTestCase):
         make_item(self.store, 1)
         no = make_item(self.store, 2, status=_S.REJECTED, policy_outcome="reject")
         make_item(self.store, 3, status=_S.AWAITING_DATA)
-        self.assertEqual(sorted(self.run_(actions.approve_many([1, 2, 3]))), [1, 3])
+        self.assertEqual(sorted(self.run_(actions.approve_many([1, 2, 3], waiting=[3]))), [1, 3])
         self.assertEqual((no.status, no.reviewed_at), (_S.REJECTED, None))
         self.assertTrue(self.run_(actions.approve(2)).ok)
         self.assertEqual(no.status, _S.APPROVED)
+
+
+    def test_what_waits_for_data_takes_a_confirmation_of_that_item(self) -> None:
+        drawn, since = (make_item(self.store, i, status=_S.AWAITING_DATA) for i in (1, 2))
+        self.assertEqual(self.run_(actions.approve_many([1, 2], waiting=[1])), [1])
+        self.assertEqual((since.status, since.reviewed_at), (_S.AWAITING_DATA, None))
+        self.assertEqual(self.run_(actions.approve_many([2])), [])
 
 
 class BulkPageTests(PageCase):
@@ -130,6 +198,29 @@ class BulkPageTests(PageCase):
             "Queued 1 for download. 1 left out: rejected by the policy. Use Approve anyway on the item itself. "
             "1 left out: no title to search for. 1 was left as it is: already decided or being processed."
         ))
+
+    def test_a_stale_page_does_not_approve_what_waits_for_data_since(self) -> None:
+        held, wait = self.rows.violent, self.rows.one(_S.AWAITING_DATA)
+        self.load_rows.return_value = ([self.rows.card(i) for i in (held, wait)], counts())
+        ids = [held.id, wait.id]
+        with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=[held.id])) as ran:
+            said = toast(self.post("/bulk/approve", data={"ids": ids}, headers=FROM_INBOX))["text"]
+            self.assertEqual(ran.await_args, mock.call(ids, waiting=[]))
+            self.assertEqual(said, (
+                "Queued 1 for download. 1 left out: waiting for data since this page was drawn. "
+                "Use Approve on the item itself to go on without that data."
+            ))
+            self.post("/bulk/approve", data={"ids": ids, "waiting": [wait.id]}, headers=FROM_INBOX)
+            self.assertEqual(ran.await_args, mock.call(ids, waiting=[wait.id]))
+
+    def test_the_page_sends_which_ticked_rows_it_said_were_waiting(self) -> None:
+        wait, held = self.rows.one(_S.AWAITING_DATA), self.rows.violent
+        self.inbox([wait, held])
+        page = self.get("/?tab=all").text
+        self.assertIn(f'<input type="hidden" name="waiting" value="{wait.id}">', self.row_of(page, wait.id))
+        self.assertNotIn('name="waiting"', self.row_of(page, held.id))
+        button = re.search(r'<button[^>]*hx-post="/bulk/approve"[^>]*>', page).group(0)
+        self.assertIn("[name='waiting']", button)
 
     def test_the_page_marks_what_an_approval_has_to_ask_about(self) -> None:
         wait, no, held = self.rows.one(_S.AWAITING_DATA), self.rows.rejected_by_policy, self.rows.violent
@@ -198,8 +289,10 @@ class _Session:
 class FailurePushTests(BotCase):
     def setUp(self) -> None:
         super().setUp()
+        self.addCleanup(logging.disable, logging.root.manager.disable)
+        logging.disable(logging.NOTSET)
         events._drain(10_000)
-        events.set_failure_pusher(handlers._push_failure)
+        events.set_failure_pusher(handlers._failure_to_tell)
         self.addCleanup(events.set_failure_pusher, None)
         for patcher in (
             mock.patch("vettarr.database.async_session", _Session),
@@ -209,10 +302,15 @@ class FailurePushTests(BotCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    async def flushed(self) -> None:
+        """The flush, which waits for no push, and then the pushes."""
+        await asyncio.wait_for(events.flush(), 1)
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
+
     def failed(self, **payload) -> list:
         values = {"title": "The Lantern <Keeper>", "target": "radarr", "reason": "HTTP 400", **payload}
         events.emit(events.DELIVERY_FAILED, 7, **values)
-        self.assertEqual(asyncio.run(events.flush()), 1)
+        asyncio.run(self.flushed())
         return self.bot.send_message.await_args_list
 
     def test_each_reviewer_gets_one_line(self) -> None:
@@ -222,6 +320,72 @@ class FailurePushTests(BotCase):
         self.assertIn("<b>The Lantern &lt;Keeper&gt;</b>: Radarr did not take it: HTTP 400.", text)
         self.assertIn(f'<a href="{BASE}/item/7">Open in vettarr</a>', text)
         self.assertNotIn("\n", text)
+
+    def test_the_reason_is_escaped_and_cut(self) -> None:
+        self.assertIn("take it: &lt;b&gt;no &amp; no.", self.failed(reason="<b>no & no")[0].kwargs["text"])
+        self.bot.send_message.reset_mock()
+        room = 500 - len("Radarr did not take it: ")
+        self.assertIn(f"take it: {'x' * room}\u2026.", self.failed(reason="x" * 600)[0].kwargs["text"])
+
+    def test_a_telegram_that_does_not_answer_holds_up_nothing(self) -> None:
+        async def hang(**_) -> None:
+            await asyncio.sleep(3600)
+
+        self.bot.send_message.side_effect = hang
+
+        async def go() -> None:
+            for item_id in (7, 8):
+                events.emit(events.DELIVERY_FAILED, item_id, title="A", target="radarr", reason="HTTP 400")
+            self.assertEqual(await asyncio.wait_for(events.flush(), 1), 2)
+            await asyncio.sleep(0)
+            with self.assertLogs("vettarr", "WARNING") as logs:
+                await asyncio.wait_for(handlers.stop_telling(0.01), 1)
+                # The last flush comes after the bot has stopped.
+                events.emit(events.DELIVERY_FAILED, 9, title="A", target="radarr", reason="HTTP 400")
+                await asyncio.wait_for(events.flush(), 1)
+            for item_id in (7, 8, 9):
+                self.assertEqual(sum(f"item {item_id} failed" in line for line in logs.output), 1, logs.output)
+
+        asyncio.run(go())
+        self.assertEqual(self.bot.send_message.await_count, 1)
+
+    def test_after_no_answer_it_pauses_and_then_goes_on(self) -> None:
+        for exc, paused in (
+            (TimedOut(), True), (NetworkError("down"), True), (BadRequest("chat not found"), False), (Forbidden("no"), False),
+        ):
+            with self.subTest(exc=exc), mock.patch("asyncio.sleep", mock.AsyncMock()) as slept, \
+                    mock.patch.object(handlers, "_silent_until", 0.0), self.assertLogs("vettarr", "WARNING") as logs:
+                self.bot.send_message.reset_mock()
+                self.bot.send_message.side_effect = [exc, None]
+                self.assertEqual([c.kwargs["chat_id"] for c in self.failed()], [501, 502])
+                self.assertEqual(any(c.args[0] > 200 for c in slept.await_args_list), paused)
+                self.assertEqual(len(logs.output), 1)
+
+    def test_a_full_line_is_a_log_line_and_no_bot_is_nothing(self) -> None:
+        with mock.patch.object(handlers, "_FAILURES_MAX", 0), self.assertLogs("vettarr", "WARNING") as logs:
+            self.assertEqual(self.failed(), [])
+        self.assertIn("item 7 failed", logs.output[0])
+        with mock.patch.object(handlers, "_bot_app", None), self.assertNoLogs("vettarr", "WARNING"):
+            self.assertEqual(self.failed(), [])
+
+    def test_the_bot_stops_telling_before_it_closes(self) -> None:
+        order = []
+
+        def step(name):
+            async def run(*_):
+                order.append(name)
+            return run
+
+        bot = SimpleNamespace(updater=None, running=True, **{n: step(n) for n in ("initialize", "start", "stop", "shutdown")})
+
+        async def go() -> None:
+            stop = asyncio.Event()
+            stop.set()
+            await main.run_bot(bot, None, stop)
+
+        with mock.patch.object(handlers, "stop_telling", step("telling")):
+            asyncio.run(go())
+        self.assertEqual(order, ["initialize", "start", "telling", "stop", "shutdown"])
 
     def test_nothing_is_sent_while_it_is_retried_or_for_a_rejection(self) -> None:
         self.assertEqual(self.failed(retrying=True), [])
@@ -250,7 +414,7 @@ class FailurePushTests(BotCase):
         self.assertEqual(seen, [7, 7])
 
     def test_the_bot_registers_the_push(self) -> None:
-        self.assertIn("events.set_failure_pusher(_push_failure)", inspect.getsource(handlers.create_bot_app))
+        self.assertIn("events.set_failure_pusher(_failure_to_tell)", inspect.getsource(handlers.create_bot_app))
 
 
 # --- 5. and 7. what the bot asks and shows ------------------------------------------------
@@ -274,6 +438,8 @@ class BotWordsTests(BotCase):
             with self.subTest(origin=origin):
                 card = cards.Card(MediaItem(id=7, status=_S.PENDING_REVIEW, title="Salt", origin_key=origin))
                 self.assertEqual(self.asked(card), f"Reject <b>Salt</b>? {said}")
+        words = SimpleNamespace(title="Salt", reject_label="Reject", reject_confirm="Its post in <A & B> goes.")
+        self.assertEqual(self.asked(words), "Reject <b>Salt</b>? Its post in &lt;A &amp; B&gt; goes.")
         self.assertEqual(self.asked(None), actions.NOT_FOUND_MESSAGE)
 
     def test_a_card_and_its_details_say_the_reason_in_words(self) -> None:

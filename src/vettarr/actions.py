@@ -249,10 +249,12 @@ async def approve(item_id: int) -> ActionResult:
     )
 
 
-async def approve_many(item_ids: Iterable[int]) -> list[int]:
+async def approve_many(item_ids: Iterable[int], *, waiting: Iterable[int] = ()) -> list[int]:
     """Approve every item that may be approved; return the ids that were.
 
     Never one the policy rejected: overruling it is a decision about that one item (`approve`).
+    One that waits for data only when it is in `waiting`: the ids the person
+    was told are approved without that data.
     """
     ids = [int(i) for i in item_ids]
     if not ids:
@@ -262,7 +264,9 @@ async def approve_many(item_ids: Iterable[int]) -> list[int]:
     if not ids:
         return []
     async with async_session() as session:
-        rows = (await session.execute(_approve_statement(ids, overrule=False))).all()
+        rows = (await session.execute(_approve_statement(ids, overrule=False).where(or_(
+            MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
+        )))).all()
         await session.commit()
     return [row.id for row in rows]
 
@@ -313,9 +317,12 @@ async def search(
     The query is the worker's: the season, never the quality, and no year for
     books. `/rescan` passes NO_MATCH as the only status it may claim from.
 
-    Searching decides nothing: when it finds nothing or fails, an item nobody
-    approved goes back to the status and the message it had. Only an approved
-    one is NO_MATCH or ERROR, as after the worker's own search.
+    Searching decides nothing: the item goes back to the status and the message
+    it had, with what was found on offer. The state it was in tells, not
+    `reviewed_at`: an approved item whose releases did not fit waits for a
+    person with that still set. Only an approved item that waits for a release
+    (NO_MATCH) takes the search's outcome, and one that failed (ERROR) moves
+    when there are releases to pick from.
     """
     statuses = list(from_statuses)
     async with async_session() as session:
@@ -331,6 +338,7 @@ async def search(
             # It could only fail: nothing is claimed, stored or changed.
             return SearchOutcome(item_id=item_id, status=Status.FAILED, message=NO_SEARCH_MESSAGE)
         before, error_before, approved = item.status, item.error_message, item.reviewed_at is not None
+        moves_on = {ItemStatus.NO_MATCH, ItemStatus.ERROR} if approved else set()
         claim = await session.execute(
             update(MediaItem)
             .where(
@@ -367,11 +375,16 @@ async def search(
         tmdb_title, tmdb_id, imdb_id, tmdb_original_title = check
         await session.commit()
 
-    result = await search_service.search_for(search_service.SearchItem(
-        claimed.title, claimed.year, claimed.season, claimed.media_type,
-        tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id, tmdb_original_title=tmdb_original_title,
-        episode=episode_asked(claimed.season, claimed.raw_text),
-    ))
+    try:
+        result = await search_service.search_for(search_service.SearchItem(
+            claimed.title, claimed.year, claimed.season, claimed.media_type,
+            tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id, tmdb_original_title=tmdb_original_title,
+            episode=episode_asked(claimed.season, claimed.raw_text),
+        ))
+    except Exception as exc:
+        # A search that failed, or the item would stay claimed until the next start.
+        log.exception("The search for item %d raised", item_id)
+        result = search_service.SearchResult(error=type(exc).__name__)
     failure = search_service.search_failure(result)
 
     async with async_session() as session:
@@ -384,7 +397,7 @@ async def search(
             if result.results
             else ItemStatus.ERROR if result.error else ItemStatus.NO_MATCH
         )
-        put_back = not approved and not result.results
+        put_back = before not in moves_on or (before is ItemStatus.ERROR and not result.results)
         await session.execute(
             update(MediaItem)
             .where(

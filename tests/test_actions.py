@@ -494,7 +494,7 @@ class SearchTests(ActionTestCase):
         self.prowlarr.build_query.assert_called_once_with("Un Titulo - Nombre Ejemplo", None, None)
 
     def test_found_releases_are_stored_and_the_item_waits_for_a_pick(self) -> None:
-        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
@@ -508,7 +508,7 @@ class SearchTests(ActionTestCase):
 
     def test_nothing_found_for_an_approved_item_is_no_match(self) -> None:
         self.prowlarr.search.return_value = SearchResult(results=[])
-        item = make_item(self.store, 1, status=ItemStatus.ERROR, reviewed_at=T0)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.NO_MATCH)

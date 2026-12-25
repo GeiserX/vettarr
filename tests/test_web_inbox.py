@@ -865,7 +865,7 @@ class BulkTests(PageCase):
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids)) as ran:
             resp = self.send("approve")
         self.assertEqual(resp.status_code, 200)
-        ran.assert_awaited_once_with(self.ids)
+        ran.assert_awaited_once_with(self.ids, waiting=[])
         for item_id in self.ids:
             self.assertRegex(resp.text, rf'<article id="row-{item_id}" class="row[^"]*" data-id="{item_id}" hx-swap-oob="true"')
         self.assertRegex(resp.text, r'<nav id="inbox-tabs"[^>]*hx-swap-oob="true"')
