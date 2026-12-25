@@ -66,29 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Start it as the quick start does
-        run: |
-          mkdir -p data && cp config.example.yaml data/config.yaml
-          printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
-          docker compose up -d --build
-
-      # Up to 60 seconds, then / and the stylesheet must both answer 200.
-      - name: It answers, with its stylesheet
-        run: |
-          status() { curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:4850$1" || true; }
-          until [ "$(status /)" = 200 ] || [ "$SECONDS" -ge 60 ]; do sleep 1; done
-          for path in / /static/app.css; do
-            code=$(status "$path")
-            echo "$path $code"
-            [ "$code" = 200 ]
-          done
-
-      # An image without alembic/ logs a warning and starts all the same.
-      - name: Its migrations ran to the head
-        run: |
-          revision=$(docker compose exec -T app alembic current) || true
-          echo "$revision"
-          grep -q '(head)' <<< "$revision"
+      - name: Start it as the quick start does, and see that it answers
+        run: scripts/smoke.sh --build
 
       # The containers wrote data/ and postgres/ into the checkout as other
       # users. Keep the steps after the start to ones that do not read them.

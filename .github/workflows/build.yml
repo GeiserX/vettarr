@@ -53,6 +53,28 @@ jobs:
         id: version
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      # The image that is published is the one that started: the push below
+      # takes its amd64 layers from this build.
+      - name: Build the amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          no-cache: true
+          tags: smoke-app
+
+      # In a folder of its own: the containers write there as other users.
+      - name: It starts and answers
+        env:
+          COMPOSE_PROJECT_NAME: smoke
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          cp docker-compose.yml config.example.yaml "$RUNNER_TEMP/smoke/"
+          cd "$RUNNER_TEMP/smoke"
+          "$GITHUB_WORKSPACE/scripts/smoke.sh" --no-build || { docker compose logs --no-color; exit 1; }
+          docker compose down
+
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           DOCKER_BUILD_RECORD_RETENTION_DAYS: 7
@@ -60,6 +82,5 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          no-cache: true
           tags: |
             drumsergio/vettarr:${{ steps.version.outputs.VERSION }}

@@ -182,7 +182,9 @@ def try_again(item: Any, retry_after: float | None = None) -> dict[str, Any]:
 
 def note_down(service: str, retry_after: float | None = None) -> None:
     """The service met one item with an outage: the others leave it alone until the first of them could ask."""
-    _down[service] = now() + timedelta(seconds=max(FIRST_SECONDS, min(retry_after or 0.0, _LONGEST_SECONDS)))
+    until = now() + timedelta(seconds=max(FIRST_SECONDS, min(retry_after or 0.0, _LONGEST_SECONDS)))
+    # An outage with no time stated does not end the wait an earlier one asked for.
+    _down[service] = max(until, _down.get(service, until))
 
 
 def forget_outages() -> None:

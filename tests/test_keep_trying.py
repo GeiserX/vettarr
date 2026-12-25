@@ -565,8 +565,21 @@ class TrackerOutageTests(unittest.TestCase):
 
         self.assertEqual(self.client(requests.ConnectionError()).outage(), 0.0)
         self.assertEqual(self.client(requests.Timeout()).outage(), 0.0)
-        self.assertEqual(self.client(429).outage(), 90.0)
-        self.assertEqual(self.client(503).outage(), 90.0)
+        self.assertEqual(self.client(requests.exceptions.ChunkedEncodingError()).outage(), 0.0)
+        for status in (429, 503):
+            limited = self.client(status)
+            self.assertAlmostEqual(limited.outage(), 90.0, delta=2)
+            # What is left of it, not the whole of it again.
+            limited.session.outage -= 60
+            self.assertAlmostEqual(limited.outage(), 30.0, delta=2)
+            limited.session.outage -= 60
+            self.assertEqual(limited.outage(), 0.0)
+
+    def test_a_shorter_outage_does_not_end_a_longer_wait(self) -> None:
+        with mock.patch.object(retry, "_down", {}):
+            retry.note_down("service", 1800)
+            retry.note_down("service")
+            self.assertGreater(retry.down_for("service"), 1700)
 
     def test_an_answer_is_none(self) -> None:
         for status in (200, 401, 403, 404):

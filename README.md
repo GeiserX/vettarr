@@ -49,7 +49,7 @@ printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
 docker compose up -d
 ```
 
-Open http://localhost:4850. The example config starts the web UI, the policy in shadow mode, and the IMDb guide (idle until an item arrives), and nothing else: no source reads anything and nothing downloads until you turn it on. The database starts empty; the app creates its schema on the first start.
+Open http://localhost:4850. The example config starts the web UI, the policy in shadow mode, and the IMDb guide (asked only once `tmdb` is on), and nothing else: no source reads anything and nothing downloads until you turn it on. The database starts empty; the app creates its schema on the first start.
 
 Then edit `data/config.yaml`:
 

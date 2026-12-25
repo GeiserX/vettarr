@@ -991,12 +991,12 @@ class LookupTests(unittest.TestCase):
     def test_a_record_with_subjects_beats_an_earlier_one_without(self) -> None:
         bodies = [
             _openlibrary([{"title": "Dune", "author_name": ["Nombre Ejemplo"]}]),
-            _google([{"volumeInfo": {"title": "Dune", "authors": ["Nombre Ejemplo"], "categories": ["Fiction"]}}]),
+            _google([{"volumeInfo": {"title": "Dune", "authors": ["Nombre Ejemplo"], "categories": ["list-a-word"]}}]),
         ]
         with mock.patch.object(book_client.urllib.request, "urlopen",
                                side_effect=[_FakeResponse(b) for b in bodies]):
             verdict = check_book_sync("Dune - Nombre Ejemplo")
-        self.assertEqual((verdict.source, verdict.subjects), ("googlebooks", ["Fiction"]))
+        self.assertEqual((verdict.source, verdict.subjects), ("googlebooks", ["list-a-word"]))
 
     def test_a_match_with_no_subjects_is_reported_empty(self) -> None:
         bodies = [
