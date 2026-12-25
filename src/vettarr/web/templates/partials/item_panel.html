@@ -94,6 +94,7 @@
         </ul>
         {% endif %}
         {% if card.failed %}<p class="notice notice-error mt-3">{{ card.failed }}</p>{% endif %}
+        {% if card.delayed %}<p class="notice notice-warn mt-3">{{ card.delayed }}</p>{% endif %}
         {% if d.delivery %}<p class="text-sm mt-3"><strong>Delivery:</strong> {{ d.delivery }}</p>{% endif %}
         {% if d.read %}
         <details class="search mt-3">

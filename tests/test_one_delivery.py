@@ -826,6 +826,54 @@ class SilentClientTests(OneDeliveryCase):
         self.qbt.get_torrent_progress.assert_not_awaited()
 
 
+class RejectedTorrentTests(OneDeliveryCase):
+    """What a rejection does with the torrent, when it is wanted elsewhere or the client is away."""
+
+    def torrent(self, **values) -> dict:
+        return {"delivery_target": "qbittorrent", "qbittorrent_hash": HASH, "created_torrent": True, **values}
+
+    async def test_the_torrent_of_another_approved_item_stays_and_becomes_its_own(self) -> None:
+        for status in (D.PENDING, D.DOWNLOADING, D.COMPLETED):
+            with self.subTest(status=status.value):
+                first = await self.put(S.DOWNLOADING, self.torrent())
+                second = await self.put(S.DOWNLOADING, self.torrent(created_torrent=False, status=status))
+                result = await actions.reject(first, None)
+                self.assertIn("Another item downloads the same torrent", result.message)
+                self.qbt.remove_torrent.assert_not_awaited()
+                self.assertTrue((await self.download(second)).created_torrent)
+                # The last one that wants it takes it away.
+                await self.set_download(second, status=D.DOWNLOADING)
+                await self.reject(second)
+                self.qbt.remove_torrent.assert_awaited_once_with(HASH)
+                self.qbt.remove_torrent.reset_mock()
+
+    async def test_a_row_that_is_over_keeps_nothing(self) -> None:
+        first = await self.put(S.DOWNLOADING, self.torrent())
+        await self.put(S.REJECTED, self.torrent(created_torrent=False, status=D.CANCELLED))
+        await self.put(S.DOWNLOADING, self.torrent(qbittorrent_hash=OTHER_HASH))
+        await self.reject(first)
+        self.qbt.remove_torrent.assert_awaited_once_with(HASH)
+
+    async def test_two_rejections_at_once_leave_no_torrent(self) -> None:
+        for _ in range(10):
+            both = [await self.put(S.DOWNLOADING, self.torrent(created_torrent=n == 0)) for n in range(2)]
+            await asyncio.gather(*(self.reject(i) for i in both))
+            self.qbt.remove_torrent.assert_awaited_once_with(HASH)
+            self.qbt.remove_torrent.reset_mock()
+
+    async def test_a_client_that_is_away_is_said_on_the_item(self) -> None:
+        for answer in ({"return_value": False}, {"side_effect": RuntimeError("away")}):
+            with self.subTest(answer=answer):
+                self.qbt.remove_torrent = mock.AsyncMock(**answer)
+                item_id = await self.put(S.DOWNLOADING, self.torrent())
+                drain()
+                result = await actions.reject(item_id, None)
+                self.assertTrue(result.ok and result.remote_failed)
+                self.assertIn(review.NOT_REMOVED, result.message)
+                self.assertEqual(await self.reasons(item_id), [f"rejected: {review.NOT_REMOVED}"])
+                self.assertEqual(said(), [events.DELIVERY_FAILED])
+
+
 class SweepTests(OneDeliveryCase):
     async def test_a_sweep_costs_the_same_however_many_items_it_has(self) -> None:
         counts = []

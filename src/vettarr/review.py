@@ -24,6 +24,7 @@ from vettarr.models import (
     DownloadStatus,
     ItemStatus,
     MediaItem,
+    pass_torrent_on,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +65,30 @@ class RejectOutcome:
     request_origin: str | None = None
 
 
+KEPT_FOR_ANOTHER = "Another item downloads the same torrent, so it stays in qBittorrent."
+NOT_REMOVED = "qBittorrent could not be told, and may still have its torrent. Remove it in qBittorrent."
+
+
+async def _left_to_another(session, download: Download) -> bool:
+    """Whether another item still wants the torrent this one added. It is then that item's to remove."""
+    # Every row of the torrent is locked and read again, this one too, whoever added it: of two
+    # rejections at once, the second sees what the first one passed on to it.
+    rows = (
+        await session.execute(
+            select(Download).where(Download.qbittorrent_hash == download.qbittorrent_hash)
+            .order_by(Download.id).with_for_update().execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    if not download.created_torrent:
+        return False
+    wanted = (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED)
+    other = next((d for d in rows if d is not download and d.status in wanted), None)
+    if other is None:
+        return False
+    pass_torrent_on(download, other)
+    return True
+
+
 async def reject_item(item_id: int) -> RejectOutcome:
     """Mark an item rejected, if its current status allows it.
 
@@ -78,7 +103,7 @@ async def reject_item(item_id: int) -> RejectOutcome:
             return RejectOutcome(item_id=item_id, rejected=False)
 
         deletable = item.status in DELETABLE_ON_REJECT
-        torrent_hash = None
+        torrent_hash = kept = None
         delivered: dict = {}
 
         download = (
@@ -90,7 +115,9 @@ async def reject_item(item_id: int) -> RejectOutcome:
             # qBittorrent answers an add with the hash of a torrent it was
             # already holding, so a recorded hash is not proof we put it there.
             # Only a torrent this item created is ours to delete with its files.
-            if download.created_torrent:
+            if download.qbittorrent_hash and await _left_to_another(session, download):
+                kept = KEPT_FOR_ANOTHER
+            elif download.created_torrent:
                 torrent_hash = download.qbittorrent_hash
             if download.delivery_target in delivery.REMOTE:
                 delivered = {
@@ -119,6 +146,7 @@ async def reject_item(item_id: int) -> RejectOutcome:
         telegram_message_id=message_id if deletable else None,
         torrent_hash=torrent_hash,
         request_origin=asked,
+        remote_note=kept,
         **delivered,
     )
 
@@ -147,9 +175,17 @@ async def finish_rejection(
 
     if outcome.torrent_hash and qbittorrent is not None:
         try:
-            await qbittorrent.remove_torrent(outcome.torrent_hash)
+            removed = await qbittorrent.remove_torrent(outcome.torrent_hash)
         except Exception:
             log.exception("Could not remove torrent for item %d", outcome.item_id)
+            removed = False
+        if not removed:
+            outcome.remote_note, outcome.remote_failed = NOT_REMOVED, True
+            try:
+                await delivery._note_taken_back(
+                    outcome.item_id, delivery.TakenBack(NOT_REMOVED, failed=True), delivery.QBITTORRENT, outcome.torrent_hash)
+            except Exception:
+                log.exception("Could not write that the torrent of item %d is still there", outcome.item_id)
 
     if outcome.request_origin is not None:
         # The item is a request: the app it came from is told no. A request

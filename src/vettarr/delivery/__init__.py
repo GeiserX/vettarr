@@ -1190,6 +1190,11 @@ def _decided(status: int | None) -> str:
     )
 
 
+def _approved_before(row: Any) -> list[str]:
+    """What an item keeps of a person's approval once the request's own app declined it: `reviewed_at` is then about that."""
+    return ["a person had approved it here before that"] if _approved_by_a_person(row) else []
+
+
 async def _answer_request(item: Any, request_id: int, config: Config) -> str:
     """Carry out the approval of an item that is a Seerr request.
 
@@ -1243,11 +1248,10 @@ async def _answer_request(item: Any, request_id: int, config: Config) -> str:
             # A person approved an item the policy had rejected: nobody in Seerr declined it.
             reason = _DECLINED_HERE
         async with async_session() as session:
-            await session.execute(_claimed(item.id).values(
-                status=ItemStatus.REJECTED, error_message=reason[0].upper() + reason[1:],
-                reviewed_at=datetime.now(timezone.utc), reasons=_with_reasons(row, [reason]),
-                **retry.CLEARED,
-            ))
+            await _end(
+                session, item, status=ItemStatus.REJECTED, error_message=reason[0].upper() + reason[1:],
+                reviewed_at=datetime.now(timezone.utc), reasons=_with_reasons(row, [*_approved_before(row), reason]),
+            )
             await session.commit()
         _emit(events.DECLINED, item, SEERR, remote_id=str(request_id), reason=reason)
         log.info("Item %d ('%s'): %s", item.id, item.title, reason)
@@ -1541,6 +1545,16 @@ _ABREQ_NOTHING = (
 )
 
 
+def declined_there(row: Any) -> str | None:
+    """The app a request came from, for an item that is rejected because it was declined or removed there."""
+    said = str(getattr(row, "error_message", None) or "").lower()
+    if row.status != ItemStatus.REJECTED or not said:
+        return None
+    if said in (_decided(None).lower(), _decided(seerr_api.REQUEST_DECLINED).lower()):
+        return LABELS[SEERR]
+    return LABELS[ABREQ] if said == _ABREQ_REMOVED.lower() else None
+
+
 def deleted_here(row: Any) -> bool:
     """Whether the item's own rejection deleted its AudioBookRequest request."""
     return row is not None and any(
@@ -1618,11 +1632,10 @@ async def _answer_abreq(item: Any, asin: str, config: Config) -> str:
     if entry is None:
         reason = _ABREQ_DELETED_HERE if deleted_here(row) else _ABREQ_REMOVED
         async with async_session() as session:
-            await session.execute(_claimed(item.id).values(
-                status=ItemStatus.REJECTED, error_message=reason[0].upper() + reason[1:],
-                reviewed_at=datetime.now(timezone.utc), reasons=_with_reasons(row, [reason]),
-                **retry.CLEARED,
-            ))
+            await _end(
+                session, item, status=ItemStatus.REJECTED, error_message=reason[0].upper() + reason[1:],
+                reviewed_at=datetime.now(timezone.utc), reasons=_with_reasons(row, [*_approved_before(row), reason]),
+            )
             await session.commit()
         _emit(events.DECLINED, item, ABREQ, remote_id=asin, reason=reason)
         log.info("Item %d ('%s'): %s", item.id, item.title, reason)

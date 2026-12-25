@@ -199,6 +199,20 @@ class BulkPageTests(PageCase):
             "1 left out: no title to search for. 1 was left as it is: already decided or being processed."
         ))
 
+    def test_an_approved_item_that_waits_for_a_service_says_why(self) -> None:
+        why = "Not delivered yet: qBittorrent could not be reached. This is tried again (try 2 of 8)"
+        later = datetime.now(timezone.utc)
+        for status, message, after, shown in (
+            (_S.APPROVED, why, later, True), (_S.APPROVED, why, None, False), (_S.APPROVED, None, later, False),
+            (_S.SEARCHING, "operation:approval", later, False), (_S.REJECTED, why, later, False),
+        ):
+            with self.subTest(status=status, message=message, after=after):
+                card = cards.Card(MediaItem(
+                    id=1, status=status, title="A", media_type=MediaType.MOVIE, error_message=message, retry_after=after))
+                self.assertEqual(card.delayed, why if shown else None)
+                for name, given in ("inbox_row", {"card": card}), ("item_panel", {"d": cards.Detail(card)}):
+                    self.assertEqual(why in cards.render(f"partials/{name}.html", **given), shown, name)
+
     def test_a_stale_page_does_not_approve_what_waits_for_data_since(self) -> None:
         held, wait = self.rows.violent, self.rows.one(_S.AWAITING_DATA)
         self.load_rows.return_value = ([self.rows.card(i) for i in (held, wait)], counts())

@@ -396,6 +396,11 @@ def record_torrent_origin(download: Download, add_result) -> None:
     download.remote_changes = None
 
 
+def pass_torrent_on(download: Download, other: Download) -> None:
+    """The torrent `download` added is `other`'s to remove from here on."""
+    download.created_torrent, other.created_torrent = False, True
+
+
 def record_delivery(
     download: Download, target: str, remote_id, created: bool, changes: dict | None = None,
 ) -> None:

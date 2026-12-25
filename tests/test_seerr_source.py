@@ -961,6 +961,24 @@ class DecidedElsewhereTests(SourceCase):
         self.assertEqual(item.status, ItemStatus.REJECTED)
         self.assertEqual(run(pipeline.recheck_waiting_items()), 0)
 
+    def test_a_decline_in_seerr_is_not_called_a_person_s_rejection_here(self) -> None:
+        for decided, person in ("declined", True), ("removed", True), ("declined", False):
+            with self.subTest(decided=decided, person=person):
+                request_id, item = self.held()
+                if person:
+                    self.assertTrue(run(actions.approve(item.id)).ok)
+                if decided == "removed":
+                    self.seerr.remove_request(request_id)
+                else:
+                    self.seerr.set_request(request_id, fakes.REQUEST_DECLINED)
+                self.work() if person else self.poll()
+                card = cards.Card(item)
+                self.assertEqual((card.status[0], card.final), ("Declined in Seerr", "Declined in Seerr. Nothing more to do."))
+                self.assertEqual("a person had approved it here before that" in self.reasons(item), person)
+                past = [moment.text for moment in cards.history(item, [], None)]
+                self.assertIn("Declined in Seerr", past)
+                self.assertNotIn("Rejected by a person", past)
+
     def test_an_approval_that_arrives_after_a_decline_in_seerr_sends_nothing(self) -> None:
         """The policy approved, and before the worker got there somebody declined in Seerr."""
         request_id = self.ask()

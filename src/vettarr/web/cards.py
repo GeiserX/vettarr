@@ -439,7 +439,8 @@ class Card:
     def status(self) -> tuple[str, str]:
         label, tone = _STATUS.get(self.item.status, ("Being read", "muted"))
         if self.item.status is _S.REJECTED:
-            label = "Rejected by the policy" if self.rejected_by_policy else "Rejected by a person"
+            there = delivery.declined_there(self.item)
+            label = f"Declined in {there}" if there else "Rejected by the policy" if self.rejected_by_policy else "Rejected by a person"
         elif self.downloading:
             label = "Downloading" if self.progress is None else f"Downloading {self.progress}%"
         return label, tone
@@ -464,6 +465,13 @@ class Card:
             if not actions.approvable(self.item):
                 said.append(actions.NO_TITLE_UNREAD)
         return " ".join(said) or None
+
+    @property
+    def delayed(self) -> str | None:
+        """Why an approved item is not handed over yet, while the app tries again by itself."""
+        message = str(self.item.error_message or "")
+        waits = self.item.status is _S.APPROVED and self.item.retry_after is not None
+        return message if waits and message and not message.startswith("operation:") else None
 
     @property
     def outcome(self) -> str | None:
@@ -593,7 +601,7 @@ class Card:
         """For an item nothing more is done with, a line saying so; empty otherwise."""
         status = self.item.status
         if status is _S.REJECTED and not self.rejected_by_policy:
-            return "Rejected by a person. Nothing more to do."
+            return f"{self.status[0]}. Nothing more to do."
         if status is _S.COMPLETED:
             return f"{_finished(self.download) if self.download_done else 'Completed'}. Nothing more to do."
         if status is _S.IGNORED:
@@ -825,7 +833,9 @@ def history(item: MediaItem, rows: Iterable[Any], download: Download | None) -> 
     # An approval the policy made is stamped with the decision's own time.
     reviewed, decided = _utc(item.reviewed_at), _utc(item.auto_decided_at)
     if reviewed is not None and reviewed != decided:
-        moments.append((reviewed, "Rejected by a person" if item.status is _S.REJECTED else "Approved by a person"))
+        there = delivery.declined_there(item)
+        by = f"Declined in {there}" if there else "Rejected by a person" if item.status is _S.REJECTED else "Approved by a person"
+        moments.append((reviewed, by))
     if download is not None:
         moments.append((_utc(download.started_at), "Download started"))
         moments.append((_utc(download.completed_at), _finished(download)))

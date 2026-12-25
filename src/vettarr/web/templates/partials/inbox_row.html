@@ -52,6 +52,7 @@
         {% if not left %}
         {% set lines = card.row_reasons %}
         {% if card.failed %}<p class="tile-why tile-why-bad">{{ card.failed }}</p>
+        {% elif card.delayed %}<p class="tile-why">{{ card.delayed }}</p>
         {% elif card.lead %}<p class="tile-why" title="{{ lines|map(attribute='text')|join('; ') }}">{{ card.lead.text }}{% if lines|length > 1 %} <span class="text-muted">+{{ lines|length - 1 }} more</span>{% endif %}</p>
         {% endif %}
         {% endif %}
