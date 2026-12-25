@@ -733,10 +733,6 @@ class InitDbAgainstPostgresTests(unittest.TestCase):
         self._assert_the_old_row_survived()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MigrationLoggingTests(unittest.TestCase):
     """Running the migration at start-up must not silence the service's loggers.
 
@@ -768,3 +764,7 @@ class MigrationLoggingTests(unittest.TestCase):
 
         cli_config = Config(str(pathlib.Path(__file__).resolve().parents[1] / "alembic.ini"))
         self.assertTrue(cli_config.attributes.get("configure_logging", True))
+
+
+if __name__ == "__main__":
+    unittest.main()
