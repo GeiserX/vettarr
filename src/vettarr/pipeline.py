@@ -1298,6 +1298,8 @@ async def reprocess_failed() -> int:
                     .where(
                         MediaItem.id == item_id,
                         MediaItem.error_message == OP_REPARSE,
+                        # A rejection leaves the marker, and it stands.
+                        MediaItem.status.in_(ingest.UNFINISHED),
                     )
                     .values(
                         status=ItemStatus.ERROR,

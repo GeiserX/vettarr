@@ -467,6 +467,20 @@ class OneOwnerTests(DatabaseCase):
         self.assertEqual(await self.statuses(item_id), [S.REJECTED])
         self.assertEqual(drain(), [])
 
+    async def test_a_rejection_stands_when_the_second_reading_then_fails(self) -> None:
+        item_id = await self.put(S.PARSE_FAILED)
+        said: list[bool] = []
+
+        async def rejected_then_down():
+            said.append((await review.reject_item(item_id)).rejected)
+            raise ConnectionError("the lookup went away")
+
+        self.on_lookup[item_id] = rejected_then_down
+        with mock.patch.object(pipeline.log, "exception") as failed:
+            await pipeline.reprocess_failed()
+        self.assertEqual((said, failed.call_count), ([True], 1))
+        self.assertEqual(await self.statuses(item_id), [S.REJECTED])
+
 
 class HourlyPassTests(DatabaseCase):
     async def test_one_pass_looks_at_every_waiting_item_once(self) -> None:
