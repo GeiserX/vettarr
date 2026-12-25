@@ -703,11 +703,11 @@ class LongTitleTests(unittest.TestCase):
         self.assertEqual(_pick(title, title.upper()), 0)
         self.assertIsNone(_pick(title, title + "s"))
 
-    def test_a_title_of_ten_thousand_characters_is_quick(self) -> None:
+    def test_a_title_of_twenty_thousand_characters_is_quick(self) -> None:
         shapes = ["a / ", "a = ", "(", ")", ": ", "( ", "/ ", " ", "ab", "zyxwvutsrq", "mp3 ", "(mp3 ", "9", "é", "語",
                   "i ", "one ", "vol. ", "- ", "\u0301", "(revised ", "revised and ", "2nd ", "x\t"]
         for shape in shapes:
-            text = ("Crónica " + shape * 10_000)[:10_000]
+            text = ("Crónica " + shape * 20_000)[:20_000]
             for asked, title, subtitle in (
                 (text, text[:-1] + "z", ""), (text[::-1], text, ""), (f"Crónica: {text}", "Crónica", text[::-1]),
                 (f"Crónica ({text}", text, text),
@@ -717,7 +717,8 @@ class LongTitleTests(unittest.TestCase):
                     steps = (lambda: build_query(asked),
                              lambda: best_match([record] * 5, BookQuery(asked, asked, AUTHOR)))
                     for step in steps:
-                        self.assertLess(self._seconds(step), 0.05)
+                        # About 40 ms on a laptop and 110 on a slow runner. A quadratic step takes a second.
+                        self.assertLess(self._seconds(step), 0.35)
 
     @staticmethod
     def _seconds(step) -> float:
