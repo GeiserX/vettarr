@@ -12,6 +12,7 @@ from sqlalchemy import select, update
 
 from vettarr import delivery, dryrun, events, language
 from vettarr.checker.book_client import BookVerdict, check_book
+from vettarr.checker.folding import normalise, only_scripts_of
 from vettarr.checker.gather import context_signals, gather_signals, title_rule_hits
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
@@ -74,8 +75,6 @@ _QUALITY = re.compile(
 )
 # Read from the first space of a run: trying each one costs the square of its length.
 _AUTHOR_SEP = re.compile(r"(?<!\s)\s+[-–—]\s+")
-_NON_ALNUM = re.compile(r"[^a-z0-9\s]")
-_MULTI_SPACE = re.compile(r"\s{2,}")
 _FILE_EXT = re.compile(r"\.\w{2,4}$")
 
 _MIN_NORM_LEN = 6
@@ -155,11 +154,7 @@ def normalize_title(title: str, media_type: MediaType | None = None) -> str:
         parts = _AUTHOR_SEP.split(t, maxsplit=1)
         t = parts[0]
     t = _YEAR.sub("", t)
-    t = _QUALITY.sub("", t)
-    t = unicodedata.normalize("NFD", t)
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    t = _NON_ALNUM.sub(" ", t.lower())
-    return _MULTI_SPACE.sub(" ", t).strip()
+    return normalise(_QUALITY.sub("", t))
 
 
 def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
@@ -171,6 +166,10 @@ def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
         # issue number and month are out of the way.
         a, b = _without_edition(a), _without_edition(b)
     na, nb = normalize_title(a, media_type), normalize_title(b, media_type)
+    # "Lumo" and "Lumo 架空の灯台" are one film: the second name says nothing about the first.
+    na, nb = only_scripts_of(na, [nb]), only_scripts_of(nb, [na])
+    if na and na == nb and not na.isascii():
+        return True  # A few signs are a whole title in some scripts.
     if not na or not nb or len(na) < _MIN_NORM_LEN or len(nb) < _MIN_NORM_LEN:
         return False
     if na == nb:

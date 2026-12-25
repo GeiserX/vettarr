@@ -31,6 +31,7 @@ from vettarr.checker.book_client import BookVerdict
 from vettarr.checker.content_rules import identity_problem, identity_reason
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
+    META_CERTIFICATIONS,
     META_DUPLICATE,
     META_IDENTITY,
     META_NO_TITLE,
@@ -87,6 +88,7 @@ def title_signals(tmdb: TMDBResult | None, *, tmdb_on: bool = True, today: date 
         return {name: missing("no TMDB match") for name in TITLE_SIGNALS}
     return {
         "certification": dict(tmdb.certifications),
+        **({META_CERTIFICATIONS: dict(tmdb.all_certifications)} if tmdb.all_certifications else {}),
         "genre": [*tmdb.genre_ids, *tmdb.genres],
         # An empty keyword list is TMDB's silence, not a clean answer.
         "keyword": list(tmdb.keywords) if tmdb.keywords else missing("TMDB lists no keywords"),

@@ -10,11 +10,8 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 
-from vettarr.checker.tmdb_client import (
-    MATCH_YEAR_DROPPED,
-    TMDBResult,
-    normalise,
-)
+from vettarr.checker.folding import beyond_latin, by_script, normalise, only_scripts_of, written_names
+from vettarr.checker.tmdb_client import MATCH_YEAR_DROPPED, TMDBResult
 
 IDENTITY_UNCONFIRMED = "could not confirm this is the same title"
 
@@ -49,11 +46,17 @@ SAME_TITLE_NO_YEAR = "same title, post has no year, single exact match"
 
 
 def title_similarity(a: str | None, b: str | None) -> float:
-    """How alike two titles are, ignoring case, accents and punctuation."""
+    """How alike two titles are, ignoring case, accents and punctuation.
+
+    When both have a part in another script, that part has to be alike too: a
+    long Latin name in front does not make two titles one.
+    """
     na, nb = normalise(a), normalise(b)
     if not na or not nb:
         return 0.0
-    return SequenceMatcher(None, na, nb).ratio()
+    alike = SequenceMatcher(None, na, nb).ratio()
+    pa, pb = beyond_latin(na), beyond_latin(nb)
+    return min(alike, SequenceMatcher(None, pa, pb).ratio()) if pa and pb else alike
 
 
 def _yearless_problem(tmdb: TMDBResult, post_title: str) -> str | None:
@@ -70,7 +73,7 @@ def _yearless_problem(tmdb: TMDBResult, post_title: str) -> str | None:
     """
     shown = tmdb.title or tmdb.original_title or "?"
     wanted = normalise(post_title)
-    if wanted not in {normalise(tmdb.title), normalise(tmdb.original_title)}:
+    if wanted not in {normalise(name) for name in written_names(tmdb.title, tmdb.original_title)}:
         return (
             f"the post carries no year, and '{post_title}' is not exactly "
             f"'{shown}'"
@@ -100,10 +103,17 @@ def identity_problem(
     if not (post_title or "").strip():
         return "the post carries no title to compare"
 
-    best = max(
-        title_similarity(post_title, tmdb.title),
-        title_similarity(post_title, tmdb.original_title),
-    )
+    names = written_names(tmdb.title, tmdb.original_title)
+    # A translation TMDB does not list says nothing: only names in the same
+    # script can contradict each other.
+    asked = only_scripts_of(normalise(post_title), [normalise(name) for name in names], keep_latin=True)
+    best = max((title_similarity(asked, name) for name in names), default=0.0)
+    # A long title can match on its own while the name beside it is that of
+    # another film.
+    known = [by_script(normalise(name)) for name in names]
+    for script, part in by_script(asked).items():
+        alike = [SequenceMatcher(None, part, k[script]).ratio() for k in known if script in k]
+        best = min(best, max(alike, default=1.0))
     if best < TITLE_MATCH_THRESHOLD:
         return (
             f"'{post_title}' and '{tmdb.title or tmdb.original_title or '?'}' "
