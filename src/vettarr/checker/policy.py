@@ -265,7 +265,7 @@ def _loose(text: Any) -> str:
     A run of Latin letters and digits is a word of its own, also right beside
     another script: "SF映画" reads "sf 映画".
     """
-    return _loose_str(text) if isinstance(text, str) else _loose_str(str(text) if text is not None else "")
+    return _loose_str(str(text))
 
 
 @functools.lru_cache(maxsize=256)
@@ -1015,7 +1015,7 @@ def _describe_leaf(cond: Condition, lists: Mapping[str, list[str]], *, include_l
     if sig.kind == "bool":
         return f"when {label} is {'yes' if val else 'no'}"
     if sig.kind == "time":
-        return f"between {val[0]} and {val[1]}"
+        return f"when the time is between {val[0]} and {val[1]}"
     # terms
     if op == "any_of":
         return f"when {label} is any of {_describe_list(val, lists)}"
@@ -1072,7 +1072,7 @@ def _is_silent_clear(
     if not cond.is_group:
         return _leaf_list_is_empty(cond, lists) or _silence(cond, _signal(cond.check, signals), lists) is not None
     if cond.not_ is not None:
-        return False
+        return all(_leaf_list_is_empty(leaf, lists) for leaf in cond.leaves())
     if cond.all_ is not None:
         # `all` is genuinely clear only if at least one child genuinely evaluated False.
         for child in cond.all_:
@@ -1146,7 +1146,7 @@ def _describe_found_leaf(
             return f"Found {country}:{telling[-1]} (cannot be ordered against {rating})"
         wanted = [_split_cert(v) for v in _words(cond.value, lists)]
         if not wanted:
-            return "Rule list is empty"
+            return "The list in this rule is empty"
         named = sorted({c for c, _ in wanted})
         listed = {(c, r.upper()) for c, r in wanted}
         matched = [f"{c}:{have}" for c, r in wanted for have in certs.get(c, ()) if have.upper() == r.upper()]
@@ -1197,7 +1197,7 @@ def _describe_found_leaf(
     items = [str(i) for i in raw_items if folding.fold(i)]
     words = [w for w in _words(cond.value, lists) if folding.fold(w)]
     if not words:
-        return "Rule list is empty"
+        return "The list in this rule is empty"
     matched: list[str] = []
     if hit is not False or cond.operator == "none_of":
         if cond.operator == "matches_any":
@@ -1215,6 +1215,14 @@ def _describe_found_leaf(
     return f"Found {_short_list(items)}"
 
 
+def _leaves_that_hit_when(cond: Condition, hits: bool = True) -> list[tuple[Condition, bool]]:
+    """Every leaf, with the result of its own that makes ``cond`` hit: a ``not`` turns it round."""
+    if not cond.is_group:
+        return [(cond, hits)]
+    return [found for child in cond.children
+            for found in _leaves_that_hit_when(child, hits if cond.not_ is None else not hits)]
+
+
 def _describe_found(
     cond: Condition,
     signals: Mapping[str, Any],
@@ -1226,14 +1234,14 @@ def _describe_found(
 ) -> str:
     if not cond.is_group:
         return _describe_found_leaf(cond, signals, lists, min_votes_default, hit=hit)
-    if cond.not_ is not None:
-        return _describe_found(cond.not_, signals, lists, min_votes_default, stops=not stops)
-    leaves = cond.leaves()
-    # Put leaves that matched first so what hit is never hidden behind (+N more).
+    leaves = _leaves_that_hit_when(cond)
+    if len(leaves) == 1:
+        return _describe_found_leaf(leaves[0][0], signals, lists, min_votes_default, hit=None if cond.is_group else hit)
+    # What made the rule hit comes first, so it is never hidden behind (+N more).
     ranked: list[tuple[int, Condition, bool | None]] = []
-    for leaf in leaves:
-        leaf_hit, _, _ = _condition(leaf, signals, lists, min_votes_default, stops)
-        priority = 0 if leaf_hit is True else 1 if leaf_hit is None else 2
+    for leaf, wanted in leaves:
+        leaf_hit, _, _ = _condition(leaf, signals, lists, min_votes_default, stops if wanted else not stops)
+        priority = 1 if leaf_hit is None else 0 if leaf_hit is wanted else 2
         ranked.append((priority, leaf, leaf_hit))
     ranked.sort(key=lambda entry: entry[0])
     parts = [
@@ -1289,6 +1297,7 @@ def explain(
         found = _describe_found(
             rule, effective_signals, policy.lists, min_votes_default, hit=step.hit, stops=stops,
         ).rstrip(".")
+        found = found[:1].upper() + found[1:]
         if step.hit is True:
             outcome, verdict, tone = HIT, "Hit", _HIT_TONE.get(rule.on_hit, "warn")
         elif step.hit is None:

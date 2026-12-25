@@ -169,6 +169,7 @@ def certification_rank(country: str, rating: str) -> int | None:
 
 # A signal name that reads wrong when its underscores become spaces.
 _SIGNAL_LABELS: dict[str, str] = {
+    "_min_votes": "IMDb votes needed",
     "hdr": "HDR",
     "size_gb": "Size (GB)",
     "disk_free_gb": "Free disk (GB)",

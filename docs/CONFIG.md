@@ -700,6 +700,8 @@ The data a type waits for is exactly what its rules read, under the scope that d
 
 An `approve` rule ends the walk, so a rule after it is not checked when it hits. Put the rules that review or reject first; `config check` warns when one comes after an `approve` rule for the same type.
 
+The item page lists every rule that applied: its limit, what was found, and whether it hit, was clear, had nothing to read, or was not reached. It works that out again from the stored signals, and shows it only when the result is the stored decision. When the rules have changed since, or the item is from a version that did not keep all it needs, the page shows the stored reasons and says so.
+
 What `auto_approve` does with the decision:
 
 | Mode | Approve | Review | Reject | Wait |

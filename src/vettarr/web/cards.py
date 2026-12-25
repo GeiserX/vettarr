@@ -787,6 +787,7 @@ def post_link(item: MediaItem, source: Any | None) -> str | None:
     return None
 
 
+_NOT_AS_THEY_WERE = "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
 _NON_DECISION_KINDS = frozenset({policy.SETTING, policy.SHADOW, delivery.REASON_KIND})
 _RULE_LIST_SKIP = frozenset({policy.RULE, policy.MISSING, policy.UNAVAILABLE, policy.NOTIFY, policy.CLEAR, policy.SCOPE})
 
@@ -802,7 +803,6 @@ class Detail:
     #: Where the item went, or where approving sends it; None for the download client.
     delivery: str | None = None
     policy: Policy | None = None
-    default_min_votes: int = 20
 
     @functools.cached_property
     def _verdict_state(self) -> tuple[policy.Explanation | None, str | None]:
@@ -822,12 +822,12 @@ class Detail:
             return None, "The rules have changed since this decision. Showing the stored reasons only."
         signals = item.signals
         if not isinstance(signals, Mapping):
-            return None, "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+            return None, _NOT_AS_THEY_WERE
         stored_min = signals.get(policy.META_MIN_VOTES)
-        min_votes = (
-            stored_min if isinstance(stored_min, int) and not isinstance(stored_min, bool) and stored_min >= 0
-            else self.default_min_votes
-        )
+        # An older row has none, and a hit stores no word about the rules that
+        # lacked votes: no replay can vouch for what those said.
+        recorded = isinstance(stored_min, int) and not isinstance(stored_min, bool) and stored_min >= 0
+        min_votes = stored_min if recorded else 0
         try:
             replayed = policy.evaluate(
                 item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes,
@@ -837,15 +837,17 @@ class Detail:
                 if r.kind not in _NON_DECISION_KINDS
             )
             if replayed.outcome != self.card.outcome or replayed.reasons != stored_policy:
-                return None, "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+                return None, _NOT_AS_THEY_WERE
             explained = policy.explain(
                 item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes, version=ver,
             )
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
-            log.warning("Could not explain item %s from stored signals: %s", item.id, exc)
-            return None, "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+            log.warning("Could not explain item %s from stored signals: %s", item.id, exc, exc_info=True)
+            return None, _NOT_AS_THEY_WERE
         if explained.rules_not_reached:
-            return explained, "The rules were not reached for this item."
+            return explained, "No rule was checked, for this reason:"
+        if not recorded:
+            return None, _NOT_AS_THEY_WERE
         return explained, None
 
     @property
@@ -937,7 +939,6 @@ def detail_of(
     delivery: str | None = None,
     searchable: bool = True,
     policy: Policy | None = None,
-    default_min_votes: int = 20,
     policy_version: str | None = None,
 ) -> Detail:
     """The whole item from its rows. ``searches`` newest first."""
@@ -947,7 +948,7 @@ def detail_of(
     )
     return Detail(
         card, list(searches), guide_bars(item, check), history(item, rows, download), post_link(item, source),
-        delivery, policy, default_min_votes,
+        delivery, policy,
     )
 
 
@@ -1177,7 +1178,7 @@ async def load_detail(item_id: int) -> Detail | None:
         source=ingest.source_for(item.source_key, item.telegram_chat_id),
         direct_add=direct_add, to_client=to_client, delivery=delivery.where(item, download),
         searchable=search_service.has_search(),
-        policy=cfg.policy, default_min_votes=cfg.integrations.imdb_guide.min_votes,
+        policy=cfg.policy,
         policy_version=policy.policy_version(cfg.policy),
     )
 

@@ -391,6 +391,7 @@ class ItemPageAndInboxRenderingTests(WebCase):
              "any_of": ["US:NC-17", "GB:18"], "on_hit": "review"},
         )
         signals = {
+            pol.META_MIN_VOTES: 20,
             "certification": {"US": "R"},
             "imdb.violence": {
                 "severity": "mild", "votes": 212,
@@ -442,7 +443,7 @@ class ItemPageAndInboxRenderingTests(WebCase):
              "check": "keyword", "matches_any": "xss-list", "on_hit": "review"},
             lists={"xss-list": [f"<b>word-{i}</b>" for i in range(10)]},
         )
-        signals = {"keyword": [f"<img src=x onerror=alert({i})>" for i in range(10)]}
+        signals = {pol.META_MIN_VOTES: 20, "keyword": [f"<img src=x onerror=alert({i})>" for i in range(10)]}
         item = make_item(signals=signals)
         decision = pol.evaluate(item, signals, policy, now=NOW)
         item.policy_outcome = decision.outcome
@@ -507,7 +508,7 @@ class ReviewFindingsRegressionTests(WebCase):
         item.reasons = decision.reasons_json()
 
         # Without _min_votes in snapshot, viewing at min_votes=20 must NOT show "Missing data" beside "Policy: approve".
-        self.load_detail.return_value = cards.detail_of(item, policy=policy, default_min_votes=20)
+        self.load_detail.return_value = cards.detail_of(item, policy=policy)
         page = self.get(f"/item/{item.id}").text
         self.assertNotIn("Missing data", page)
         self.assertIn("cannot be shown as they were", page)
@@ -518,7 +519,7 @@ class ReviewFindingsRegressionTests(WebCase):
         item2.policy_outcome = decision.outcome
         item2.policy_version = decision.policy_version
         item2.reasons = decision.reasons_json()
-        self.load_detail.return_value = cards.detail_of(item2, policy=policy, default_min_votes=20)
+        self.load_detail.return_value = cards.detail_of(item2, policy=policy)
         page2 = self.get(f"/item/{item2.id}").text
         self.assertIn("Clear", page2)
         self.assertNotIn("Missing data", page2)
@@ -572,7 +573,7 @@ class ReviewFindingsRegressionTests(WebCase):
             {"id": "v", "name": "Violence is severe", "check": "imdb.violence",
              "at_least": "severe", "on_hit": "review"},
         )
-        signals = {"imdb.violence": {"severity": "mild", "votes": 100, "breakdown": {"mild": 100}}}
+        signals = {pol.META_MIN_VOTES: 20, "imdb.violence": {"severity": "mild", "votes": 100, "breakdown": {"mild": 100}}}
         item = make_item(status=_S.COMPLETED, signals=signals)
         decision = pol.evaluate(item, signals, policy, now=NOW)
         applied = pol.act(decision, "shadow")
@@ -598,6 +599,65 @@ class ReviewFindingsRegressionTests(WebCase):
         )
         expected = cfg.policy.min_votes if cfg.policy.min_votes is not None else cfg.integrations.imdb_guide.min_votes
         self.assertEqual(snapshot.get(pol.META_MIN_VOTES), expected)
+
+    def _page_of(self, policy, stored, *, decided_at, now_stored=None, **fields) -> str:
+        """The item page of an item decided on ``stored`` with ``decided_at`` votes needed."""
+        item = make_item(signals=stored if now_stored is None else now_stored, **fields)
+        decision = pol.evaluate(item, stored, policy, now=NOW, default_min_votes=decided_at)
+        item.policy_outcome, item.policy_version = decision.outcome, decision.policy_version
+        item.reasons = decision.reasons_json()
+        self.load_detail.return_value = cards.detail_of(item, policy=policy)
+        return self.get(f"/item/{item.id}").text
+
+    def test_1d_a_row_from_before_the_vote_limit_was_kept_shows_its_stored_reasons_only(self) -> None:
+        """A hit stores nothing about the rules that lacked votes, so the replay agrees whatever the limit was."""
+        policy = make_policy(
+            {"id": "c", "name": "Adults", "check": "certification", "at_least": "US:R", "on_hit": "reject"},
+            {"id": "v", "name": "Violence is severe", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"},
+        )
+        signals = {"certification": {"US": "R"}, "imdb.violence": {"severity": "mild", "votes": 15}}
+        for kept in ({}, {pol.META_MIN_VOTES: True}, {pol.META_MIN_VOTES: "10"}, {pol.META_MIN_VOTES: -1}):
+            with self.subTest(kept=kept):
+                page = self._page_of(policy, {**signals, **kept}, decided_at=10)
+                self.assertIn("cannot be shown as they were", page)
+                self.assertNotIn("Violence is severe", page)
+                self.assertIn("US:R", page)
+        self.assertIn("Violence is severe", self._page_of(policy, {**signals, pol.META_MIN_VOTES: 10}, decided_at=10))
+
+    def test_1e_the_same_outcome_for_another_reason_is_not_the_same_decision(self) -> None:
+        policy = make_policy(
+            {"id": "a", "check": "keyword", "any_of": ["fog"], "on_hit": "review"},
+            {"id": "b", "check": "keyword", "any_of": ["rain"], "on_hit": "review"},
+        )
+        page = self._page_of(policy, {pol.META_MIN_VOTES: 20, "keyword": ["fog"]}, decided_at=20,
+                             now_stored={pol.META_MIN_VOTES: 20, "keyword": ["rain"]})
+        self.assertIn("cannot be shown as they were", page)
+
+    def test_a_not_puts_what_made_the_rule_hit_first(self) -> None:
+        guide = [{"check": f"imdb.{name}", "at_least": "severe"}
+                 for name in ("violence", "nudity", "profanity", "frightening")]
+        french = {"check": "original_language", "any_of": ["en"]}
+        signals = {f"imdb.{name}": {"severity": "mild", "votes": 90}
+                   for name in ("violence", "nudity", "profanity", "frightening")} | {"original_language": ["fr"]}
+        for last in ({"not": french}, {"not": {"any": [french]}}, {"not": {"not": {"not": french}}}):
+            with self.subTest(last=last):
+                policy = make_policy({"id": "g", "any": [*guide, last], "on_hit": "review"})
+                (rule,) = pol.explain(make_item(), signals, policy, now=NOW).rules
+                self.assertEqual(rule.verdict, "Hit")
+                self.assertTrue(rule.found.startswith("Original language: Found fr"), rule.found)
+
+    def test_a_list_with_nothing_in_it_is_never_clear_under_a_not(self) -> None:
+        policy = make_policy(
+            {"id": "n", "not": {"not": {"check": "keyword", "any_of": "blank"}}, "on_hit": "review"},
+            {"id": "m", "not": {"check": "keyword", "none_of": ["fog"]}, "on_hit": "review"},
+            lists={"blank": []},
+        )
+        rules = pol.explain(make_item(), {"keyword": ["rain"]}, policy, now=NOW).rules
+        self.assertEqual([r.verdict for r in rules], ["Clear, but nothing to read", "Clear"])
+
+    def test_a_word_list_reads_any_value_as_text(self) -> None:
+        rule = make_policy({"id": "g", "check": "release_group", "matches_any": ["None"], "on_hit": "review"})
+        self.assertEqual(pol.evaluate(make_item(), {"release_group": [None]}, rule, now=NOW).outcome, pol.REVIEW)
 
     # --- Point 2: plain Clear when nothing was read (explain only) -----------
 
@@ -804,7 +864,7 @@ class ReviewFindingsRegressionTests(WebCase):
                 item.reasons = decision.reasons_json()
                 self.load_detail.return_value = cards.detail_of(item, policy=policy)
                 page = self.get(f"/item/{item.id}").text
-                self.assertIn("The rules were not reached", page)
+                self.assertIn("No rule was checked, for this reason:", page)
                 self.assertNotIn('class="rule-checks"', page)
 
     # --- Point 9: policy_version computed once per inbox request -------------
@@ -842,7 +902,7 @@ class ReviewFindingsRegressionTests(WebCase):
 class GuardCoverageTests(unittest.TestCase):
     """Cover every guard branch in explain, cards, and real routes + DB loaders."""
 
-    def test_load_detail_and_cards_pass_policy_and_min_votes_through_real_routes(self) -> None:
+    def test_load_detail_and_cards_pass_the_policy_through_real_routes(self) -> None:
         import pathlib
         import tempfile
         from unittest import mock
@@ -868,8 +928,7 @@ class GuardCoverageTests(unittest.TestCase):
                 }],
             },
         })
-        # Deliberately omit _min_votes so load_detail MUST pass integrations.imdb_guide.min_votes (15).
-        signals = {"imdb.violence": {"severity": "severe", "votes": 15, "breakdown": {"severe": 15}}}
+        signals = {pol.META_MIN_VOTES: 15, "imdb.violence": {"severity": "severe", "votes": 15, "breakdown": {"severe": 15}}}
         item = make_item(
             id=1, status=_S.PENDING_REVIEW, signals=signals,
             telegram_message_id=101, telegram_chat_id=-1001,
@@ -951,6 +1010,33 @@ class GuardCoverageTests(unittest.TestCase):
         self.assertEqual(by_id["w-miss"].found, "TMDB did not answer")
         self.assertEqual(by_id["w-unav"].found, "TMDB key not set")
 
+        # Every reason for a missing or thin value is said, and none of them reads as an answer.
+        thin = {r.rule_id: r.found for r in pol.explain(make_item(), {
+            "imdb.violence": {"severity": "severe", "votes": 1},
+            "certification": {},
+            "keyword": {"partial": ["fog", "rain"]},
+            "genre": [],
+        }, policy, now=NOW).rules}
+        self.assertEqual(thin["v-str"], "Only 1 vote, need 20")
+        self.assertEqual(thin["v-nosev"], "No data")
+        self.assertEqual(thin["c-bad"], "No US rating")
+        self.assertEqual(thin["w-bad"], "Only 2 known (fog, rain), too few to clear")
+        self.assertEqual(thin["w-none"], "Nothing listed")
+        more = make_policy(
+            {"id": "split", "check": "imdb.violence", "at_least": "severe", "split_vote": 0.4, "on_hit": "review"},
+            {"id": "unrated", "check": "certification", "any_of": ["US:NC-17"], "on_hit": "review"},
+            {"id": "blank", "check": "keyword", "any_of": ["!!!"], "on_hit": "review"},
+            {"id": "word", "check": "genre", "any_of": ["Horror"], "on_hit": "review"},
+        )
+        said = {r.rule_id: r.found for r in pol.explain(make_item(), {
+            "imdb.violence": {"severity": "mild", "votes": 90},
+            "certification": {"US": "Unrated"},
+            "keyword": ["fog"],
+            "genre": ["Drama"],
+        }, more, now=NOW).rules}
+        self.assertEqual(said, {"split": "Found mild, 90 votes", "unrated": "No US rating",
+                                "blank": "The list in this rule is empty", "word": "Found Drama"})
+
         # Unordered certification
         ex_unord = pol.explain(make_item(), {"certification": {"US": "Unrated"}}, policy, now=NOW)
         self.assertIn("cannot be ordered", {r.rule_id: r for r in ex_unord.rules}["c-unord"].found)
@@ -987,6 +1073,7 @@ class GuardCoverageTests(unittest.TestCase):
         # Decision time `now` used for pre-release vote masking
         p_vote = make_policy({"id": "v", "check": "imdb.violence", "at_least": "severe", "on_hit": "review"})
         pre_signals = {
+            pol.META_MIN_VOTES: 20,
             "_released_on": "2026-10-12",
             "imdb.violence": {"severity": "none", "votes": 100, "breakdown": {"none": 100}},
         }
