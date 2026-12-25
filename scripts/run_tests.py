@@ -8,6 +8,7 @@ for, so a skip there is a check that did not run.
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -25,6 +26,8 @@ def run(module: str) -> tuple[str, bool, int, int, float, str]:
         done = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", f"{module}.py"],
             cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=TIMEOUT,
+            # A coloured summary does not start with "OK". This one wins over FORCE_COLOR.
+            env={**os.environ, "PYTHON_COLORS": "0"},
         )
     except subprocess.TimeoutExpired:
         return module, False, 0, 0, time.monotonic() - start, f"no end after {TIMEOUT} seconds"

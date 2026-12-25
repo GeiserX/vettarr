@@ -744,22 +744,28 @@ class InitDbAgainstPostgresTests(unittest.TestCase):
             """).fetchall())
 
     def test_the_migrations_go_up_down_to_base_and_up_again(self) -> None:
-        """From the oldest schema: down leaves exactly what it started
-        with, and up again finds nothing in its way. The row is there throughout."""
+        """From the oldest schema: down leaves the columns, indexes, constraints and
+        types it started with, and up again finds nothing in its way. The row is
+        there throughout. The labels added to the old enum types are the exception:
+        PostgreSQL cannot drop one, so they stay."""
         from alembic import command
 
         self._load("schema-0.8.5-unstamped.sql")
         self._insert_an_old_row()
         before = self._shape()
+        old_labels = self._enum_labels()
         alembic = database._alembic_config()
 
         command.upgrade(alembic, "head")
         up = self._shape()
+        labels = self._enum_labels()
+        self.assertIn("AWAITING_DATA", labels["itemstatus"] - old_labels["itemstatus"])
         self.assertGreater(len(up), len(before), "the upgrade added nothing")
         self._assert_the_old_row_survived()
 
         command.downgrade(alembic, "base")
         self.assertEqual(self._shape(), before)
+        self.assertEqual(self._enum_labels(), {name: labels[name] for name in old_labels})
         with self._connect() as conn:
             self.assertEqual(conn.execute("SELECT version_num FROM alembic_version").fetchall(), [])
             self.assertEqual(
