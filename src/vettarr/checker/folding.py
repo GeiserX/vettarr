@@ -60,6 +60,16 @@ def beyond_latin(folded: str) -> str:
     return " ".join(re.sub(f"[a-z0-9{LATIN}]", " ", folded).split())
 
 
+def by_script(folded: str) -> dict[str, str]:
+    """``beyond_latin``, one entry per script. Japanese mixes three and Chinese is one of them, so those are one."""
+    parts: dict[str, str] = {}
+    for c in beyond_latin(folded).replace(" ", ""):
+        script = unicodedata.name(c, "?").split()[0].split("-")[0]
+        script = "CJK" if script in ("HIRAGANA", "KATAKANA") else script
+        parts[script] = parts.get(script, "") + c
+    return parts
+
+
 def written_names(title: str | None, original: str | None) -> list[str]:
     """The ways a post may write a record's name: either title, or both side by side.
 

@@ -138,6 +138,19 @@ class TitleTests(unittest.TestCase):
             with self.subTest(local=local):
                 self.assertIn("alike", identity_problem(record(local, "海岸"), f"{local} 灯台", 2001))
 
+    def test_a_wrong_name_is_seen_beside_a_long_title_of_a_third_script(self) -> None:
+        found = record("Выдуманный маяк", "架空の灯台")
+        self.assertIn("alike", identity_problem(found, "Выдуманный маяк (海岸)", 2001))
+        self.assertIsNone(identity_problem(found, "Выдуманный маяк (架空の灯台)", 2001))
+        self.assertIsNone(identity_problem(found, "Выдуманный маяк", 2001))
+        self.assertIn("alike", identity_problem(record("Lumo", "カクウノ灯台"), "Lumo 海岸ノ灯", 2001))
+
+    def test_a_translation_the_record_does_not_list_contradicts_nothing(self) -> None:
+        name = "The Invented Lighthouse Chronicles of the Harbour"
+        for original in (name, "架空の灯台"):
+            with self.subTest(original=original):
+                self.assertIsNone(identity_problem(record(name, original), f"{name} (Маяк)", 2001))
+
     def test_two_latin_names_in_a_row_name_nothing(self) -> None:
         found = record("Invented Light", "Luz Inventada")
         self.assertIn("alike", identity_problem(found, "Invented Light Luz Inventada", 2001))
