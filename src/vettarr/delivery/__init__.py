@@ -320,6 +320,29 @@ async def forget_marks(session: Any, item_ids: Iterable[int]) -> None:
     )
 
 
+async def _leave_target(item: Any, target: str) -> None:
+    """End the mark of an earlier try at another target, when ``deliver`` was changed between two tries.
+
+    That target may have the title all the same, so the item says it. What it
+    did confirm stays this item's to take back.
+    """
+    async with async_session() as session:
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item.id))
+        ).scalar_one_or_none()
+        if dl is None or dl.status != DownloadStatus.PENDING or dl.delivery_target not in {*REMOTE} - {target}:
+            return
+        label = LABELS[dl.delivery_target]
+        note = f"{label} was asked for it before and never answered, so it may have it. Look in {label}"
+        if not _in_doubt(dl):
+            note = f"{label} has it from an earlier try, and may still fetch it"
+        await forget_marks(session, [item.id])
+        dl.status = DownloadStatus.ERROR
+        row = await session.get(MediaItem, item.id)
+        await session.execute(_claimed(item.id).values(reasons=_with_reasons(row, [note])))
+        await session.commit()
+
+
 async def _unmark(item: Any, before: dict[str, Any] | None) -> None:
     """The target took nothing in, and the row says what it said before."""
     if before is None:
@@ -844,6 +867,7 @@ async def deliver(
     if book is not None:
         return await _answer_abreq(item, book[1], config)
     target = target_for(item.media_type, config)
+    await _leave_target(item, target)
     if target == QBITTORRENT:
         try:
             retry.not_while_down(LABELS[target])
@@ -1135,7 +1159,7 @@ async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
     The try is taken on the item before Seerr is asked, so of a poll and a
     webhook that both see the request failed only one asks. No lock is held
     while Seerr answers: a person's click never waits for it. An item
-    rejected in that time takes back what the call did.
+    rejected in that time takes back a request it made itself.
     """
     async with async_session() as session:
         item = await session.get(MediaItem, download.media_item_id)
@@ -1156,7 +1180,7 @@ async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
     except DeliveryError as exc:
         await _swap_try(item.id, taken, before)
         if exc.maybe:
-            await _rejected_meanwhile(item.id, state.failed_request)
+            await _rejected_meanwhile(item.id, state.failed_request, download.created_torrent)
         if exc.again:
             raise
         if exc.status == 409:
@@ -1164,11 +1188,12 @@ async def ask_seerr_again(download: Any, state: RemoteState) -> RemoteState:
             return RemoteState()
         return replace(state, problem=f"{state.problem}, and it could not be asked again: {exc}")
     async with async_session() as session:
-        item = await session.get(MediaItem, item.id, with_for_update=True)
-        if item.status == ItemStatus.DOWNLOADING:
-            item.reasons = _with_reasons(item, [_ASKED_AGAIN])
+        # None when it was deleted while Seerr answered.
+        row = await session.get(MediaItem, item.id, with_for_update=True)
+        if row is not None and row.status == ItemStatus.DOWNLOADING:
+            row.reasons = _with_reasons(row, [_ASKED_AGAIN])
         await session.commit()
-    await _rejected_meanwhile(item.id, state.failed_request)
+    await _rejected_meanwhile(item.id, state.failed_request, download.created_torrent)
     log.info("Item %d: %s (%d of %d)", item.id, _ASKED_AGAIN, tries + 1, len(_SEERR_WAITS))
     return RemoteState()
 
@@ -1191,15 +1216,22 @@ async def _swap_try(item_id: int, before: dict[str, Any], after: dict[str, Any])
     return done
 
 
-async def _rejected_meanwhile(item_id: int, request_id: Any) -> None:
-    """Remove a request Seerr was asked to hand on again when its item was rejected in that moment.
+async def _rejected_meanwhile(item_id: int, request_id: Any, created: bool) -> None:
+    """Settle a request Seerr was asked to hand on again when its item was rejected in that moment.
 
     The rejection found it failed and had nothing to take back. It is
-    approved again now, and only a delete undoes that.
+    approved again now, and only a delete undoes that. A request this item
+    did not make (``created``) is never deleted: the item says what happened.
     """
     async with async_session() as session:
         row = await session.get(MediaItem, item_id)
     if row is None or row.status != ItemStatus.REJECTED:
+        return
+    if not created:
+        await _note_taken_back(item_id, TakenBack(
+            "Seerr had just been asked for it again, so a download may have started. The request is not this "
+            "item's, so it is left in Seerr: look there."
+        ), SEERR, str(request_id))
         return
     try:
         await client_for(SEERR).remove(request_id)
@@ -1210,8 +1242,8 @@ async def _rejected_meanwhile(item_id: int, request_id: Any) -> None:
         )
     else:
         taken = TakenBack(
-            "Its Seerr request was removed. Seerr had just been asked for it again, so a download may have "
-            "started: look in Seerr's own Radarr or Sonarr."
+            "Its Seerr request was removed after all. Seerr had just been asked for it again, so a download may "
+            "have started: look in Seerr's own Radarr or Sonarr."
         )
     await _note_taken_back(item_id, taken, SEERR, str(request_id))
 
@@ -1921,7 +1953,7 @@ async def withdraw(
         if request is None:
             return None
         if request.get("status") != seerr_api.REQUEST_PENDING:
-            return TakenBack("Its Seerr request is no longer pending, so it stays there.")
+            return TakenBack("Its Seerr request was no longer pending, so the rejection left it there.")
         await client.withdraw(remote_id)
         return TakenBack(_said("Its Seerr request was withdrawn.", label))
     except DeliveryError as exc:
@@ -2069,6 +2101,11 @@ def where(item: Any, download: Any = None, config: Config | None = None) -> str 
     sent = getattr(download, "delivery_target", None)
     if sent in REMOTE:
         state = _STATES.get(download.status, "sent")
+        waits = getattr(getattr(item, "status", None), "value", None) in ("approved", "searching")
+        if download.status == DownloadStatus.PENDING and not waits:
+            state = "its last answer did not come, and it is not asked again by itself"
+        elif download.status == DownloadStatus.ERROR and download.started_at is None:
+            state = "it never answered"
         if sent == ABREQ and download.status in (DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED):
             state = "it handed the book to its download client. Its arrival is not tracked here"
         line = f"{LABELS[sent]}: {state}"

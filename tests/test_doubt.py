@@ -15,6 +15,7 @@ from unittest import mock
 
 import httpx
 import test_keep_trying as kt
+from sqlalchemy import select
 from test_delivery import SERIES_TMDB_ID, TMDB_ID, config, drain, run
 from test_wiring import _throwaway_postgres
 
@@ -22,6 +23,7 @@ import delivery_fakes as fakes
 
 from vettarr import actions, delivery, events, ingest, pipeline, retry, review, scheduler, search_jobs
 from vettarr.checker import jellyfin_client
+from vettarr.config import settings
 from vettarr.models import (
     OP_APPROVAL,
     OP_MANUAL_DOWNLOAD,
@@ -149,10 +151,51 @@ class SomebodyElsesTests(kt.KeepTryingCase):
         self.approve_and_reject(item)
         self.assertIs(movie["monitored"], True)
 
+    def test_monitoring_that_was_refused_is_not_this_item_s_when_somebody_turns_it_on(self) -> None:
+        movie = self.radarr.hold(has_file=False, monitored=False)
+        item = self.approved()
+        self.radarr.instead[("PUT", f"{self.MOVIES}/11")] = [httpx.ConnectError]
+        self.turn()
+        movie["monitored"] = True
+        kt.due(item)
+        self.turn()
+        self.assertEqual((item.status, self.download().created_torrent), (ItemStatus.DOWNLOADING, False))
+        run(actions.reject(item.id, self.posts))
+        self.assertIs(movie["monitored"], True)
+
+    def test_a_later_try_claims_only_the_flags_it_turns_on_itself(self) -> None:
+        series = self.sonarr.hold(monitored=False, monitored_seasons=())
+        item = self.approved(media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02")
+        self.sonarr.instead[("PUT", f"{self.SERIES}/{series['id']}")] = [httpx.ReadTimeout]
+        self.turn()
+        # Somebody turns the series on for another season.
+        series["monitored"] = series["seasons"][1]["monitored"] = True
+        kt.due(item)
+        self.turn()
+        self.assertEqual(self.download().remote_changes, {"series": False, "seasons": [2]})
+        run(actions.reject(item.id, self.posts))
+        self.assertIs(series["monitored"], True)
+
+    def test_an_approval_ends_a_mark_that_was_left_in_doubt(self) -> None:
+        for approve in (lambda i: actions.approve(i), lambda i: actions.approve_many([i])):
+            with self.subTest(approve=approve):
+                self.setUp()
+                item = self.approved(status=ItemStatus.ERROR)
+                self.store.put(Download(
+                    media_item_id=item.id, status=DownloadStatus.PENDING, delivery_target="radarr", created_torrent=True,
+                ))
+                movie = self.radarr.hold(has_file=False)
+                self.assertTrue(run(approve(item.id)))
+                self.turn()
+                self.assertIs(self.download().created_torrent, False)
+                run(actions.reject(item.id, self.posts))
+                self.assertIs(movie["monitored"], True)
+
     def test_monitoring_this_item_did_turn_on_is_still_its_own_after_the_tries(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item = self.approved()
         self.give_up(item, self.radarr, ("POST", "/api/v3/command"), httpx.ReadTimeout)
+        self.assertNotIn("tried again", delivery.where(item, self.download()))
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
         self.assertIs(movie["monitored"], False)
 
@@ -162,6 +205,54 @@ class SomebodyElsesTests(kt.KeepTryingCase):
         self.turn()
         self.assertEqual(item.status, ItemStatus.DOWNLOADING, item.error_message)
         self.assertIs(self.download().created_torrent, True)
+
+
+class TargetChangedBetweenTriesTests(kt.KeepTryingCase):
+    """``deliver`` was edited while an item waited for its next try."""
+
+    def after_the_change(self, item: MediaItem, deliver: dict[str, str]) -> str:
+        """The next try under the new map, and what the item page then says."""
+        with mock.patch.dict(self.cfg.deliver, deliver, clear=True):
+            kt.due(item)
+            self.turn()
+            said = delivery.where(item, self.download())
+        self.assertNotIn("tried again", said)
+        return said
+
+    def test_a_lost_answer_is_said_and_its_mark_ends(self) -> None:
+        for deliver, status in (
+            ({"movie": "none"}, ItemStatus.COMPLETED), ({}, ItemStatus.ERROR), ({"movie": "seerr"}, ItemStatus.DOWNLOADING),
+        ):
+            with self.subTest(deliver=deliver):
+                self.setUp()
+                item = self.approved()
+                self.radarr.instead[("POST", "/api/v3/movie")] = [httpx.ReadTimeout]
+                self.turn()
+                self.assertEqual((item.status, self.download().status), (ItemStatus.APPROVED, DownloadStatus.PENDING))
+                said = self.after_the_change(item, deliver)
+                self.assertEqual(item.status, status, item.error_message)
+                self.assertNotEqual(self.download().status, DownloadStatus.PENDING)
+                if status is not ItemStatus.DOWNLOADING:
+                    self.assertIs(self.download().created_torrent, False)
+                self.assertIn("Radarr was asked for it before and never answered, so it may have it", said)
+
+    def test_what_a_try_did_turn_on_stays_this_item_s_to_take_back(self) -> None:
+        movie = self.radarr.hold(has_file=False, monitored=False)
+        item = self.approved()
+        self.radarr.instead[("POST", "/api/v3/command")] = [httpx.ReadTimeout]
+        self.turn()
+        self.assertIn("Radarr has it from an earlier try", self.after_the_change(item, {}))
+        self.assertEqual((item.status, self.download().status), (ItemStatus.ERROR, DownloadStatus.ERROR))
+        self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
+        self.assertIs(movie["monitored"], False)
+
+    def test_a_target_that_did_not_change_is_no_reason(self) -> None:
+        item = self.approved()
+        self.radarr.instead[("POST", "/api/v3/movie")] = [httpx.ReadTimeout]
+        self.turn()
+        kt.due(item)
+        self.turn()
+        self.assertEqual((item.status, self.reasons(item)), (ItemStatus.DOWNLOADING, []))
 
 
 class SeerrLostAnswerTests(kt.KeepTryingCase):
@@ -250,6 +341,74 @@ class SeerrLostAnswerTests(kt.KeepTryingCase):
 # ---------------------------------------------------------------------------
 
 
+class RejectedWhileADeliveryIsAskedForAgainTests(kt.KeepTryingCase):
+    DELIVER = {"movie": "seerr"}
+
+    def rejected_in_between(self, *, ours: bool, answer: Exception | None = None) -> MediaItem:
+        """Seerr is asked again for a request that failed, and the item is rejected before it answers."""
+        if not ours:
+            self.seerr.add_request("movie", TMDB_ID, user=7, status=fakes.REQUEST_APPROVED)
+        item = self.approved()
+        self.turn()
+        self.assertEqual((item.status, self.download().created_torrent), (ItemStatus.DOWNLOADING, ours))
+        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        real = self.clients["seerr"].retry
+
+        async def slow(asked):
+            self.assertTrue((await actions.reject(item.id, None)).ok)
+            await real(asked)
+            if answer is not None:
+                raise answer
+
+        with mock.patch.object(self.clients["seerr"], "retry", slow):
+            self.poll()
+        self.assertEqual(item.status, ItemStatus.REJECTED)
+        return item
+
+    LOST = delivery.DeliveryError("Seerr did not answer in time", unanswered=True, maybe=True)
+
+    def test_a_request_this_item_made_is_removed(self) -> None:
+        for answer in (None, self.LOST):
+            with self.subTest(answer=answer):
+                self.setUp()
+                item = self.rejected_in_between(ours=True, answer=answer)
+                self.assertEqual(self.seerr.requests, {})
+                self.assertIn("was removed", self.reasons(item)[-1])
+                self.assertFalse([r for r in self.reasons(item) if "stays" in r], self.reasons(item))
+
+    def test_one_that_cannot_be_removed_is_said(self) -> None:
+        with mock.patch.object(
+            self.clients["seerr"], "remove", mock.AsyncMock(side_effect=delivery.DeliveryError("no", 500)),
+        ):
+            item = self.rejected_in_between(ours=True)
+        self.assertIn(events.DELIVERY_FAILED, kt.kinds())
+        self.assertIn("Delete it in Seerr", self.reasons(item)[-1])
+
+    def test_somebody_else_s_request_stays_and_the_item_says_it_was_asked_again(self) -> None:
+        for answer in (None, self.LOST):
+            with self.subTest(answer=answer):
+                self.setUp()
+                item = self.rejected_in_between(ours=False, answer=answer)
+                self.assertEqual(list(self.seerr.requests), [31])
+                self.assertFalse([c for c in self.seerr.writes() if c.method == "DELETE"])
+                left, again = [r for r in self.reasons(item) if r.startswith("rejected: ")]
+                self.assertIn("left as it is", left)
+                self.assertIn("a download may have started", again)
+                self.assertNotIn("removed", again)
+
+    def test_an_item_that_is_gone_when_seerr_answers_ends_quietly(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+
+        async def slow(_asked):
+            self.store.rows[MediaItem].pop(item.id)
+
+        with mock.patch.object(self.clients["seerr"], "retry", slow):
+            state = run(delivery.ask_seerr_again(self.download(), delivery.RemoteState(problem="no", failed_request=31)))
+        self.assertEqual(state, delivery.RemoteState())
+
+
 class RejectedWhileSeerrIsAskedTests(kt.FailedRequestCase):
     def rejected_in_between(self) -> tuple[int, MediaItem]:
         """The item is rejected after the poll read it and before Seerr is asked again."""
@@ -265,16 +424,10 @@ class RejectedWhileSeerrIsAskedTests(kt.FailedRequestCase):
         self.assertEqual(item.status, ItemStatus.REJECTED)
         return request_id, item
 
-    def test_the_request_is_removed_again(self) -> None:
+    def test_the_request_the_item_is_was_made_by_a_person_and_stays(self) -> None:
         request_id, item = self.rejected_in_between()
-        self.assertIsNone(self.status(request_id))
-        self.assertTrue(any("was removed" in r for r in self.reasons(item)), self.reasons(item))
-
-    def test_one_that_cannot_be_removed_is_said(self) -> None:
-        with mock.patch.object(self.client, "remove", mock.AsyncMock(side_effect=delivery.DeliveryError("no", 500))):
-            _request_id, item = self.rejected_in_between()
-        self.assertIn(events.DELIVERY_FAILED, kt.kinds())
-        self.assertTrue(any("Delete it in Seerr" in r for r in self.reasons(item)), self.reasons(item))
+        self.assertEqual(self.status(request_id), fakes.REQUEST_APPROVED)
+        self.assertIn("a download may have started", self.reasons(item)[-1])
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +743,7 @@ class DoubtAgainstPostgresTests(unittest.TestCase):
         async with self.session() as session:
             dl = Download(
                 media_item_id=item_id, status=DownloadStatus.DOWNLOADING, delivery_target="seerr", remote_id="31",
+                created_torrent=True,
             )
             session.add(dl)
             await session.commit()
@@ -648,6 +802,44 @@ class DoubtAgainstPostgresTests(unittest.TestCase):
                 await asking
             client.remove.assert_awaited_once_with(31)
             self.assertEqual((await self.get(item_id)).status, ItemStatus.REJECTED)
+
+        run(go())
+
+    def test_a_mark_at_a_target_the_type_left_ends(self) -> None:
+        async def go():
+            for started, kept in ((None, False), (kt.now(), True)):
+                item_id = await self.put(title=f"Film {kept}")
+                [ref] = await search_jobs._claim_approved_items(1)
+                async with self.session() as session:
+                    session.add(Download(
+                        media_item_id=item_id, status=DownloadStatus.PENDING, delivery_target="radarr", remote_id="11",
+                        created_torrent=True, started_at=started,
+                    ))
+                    await session.commit()
+                with mock.patch.object(settings, "_config", config({"movie": "none"})):
+                    self.assertEqual(await delivery.deliver(ref, download_client=None), delivery.NOT_DELIVERED)
+                async with self.session() as session:
+                    dl = (await session.execute(select(Download).where(Download.media_item_id == item_id))).scalar_one()
+                self.assertEqual((dl.status, dl.created_torrent), (DownloadStatus.ERROR, kept))
+                item = await self.get(item_id)
+                self.assertEqual(item.status, ItemStatus.COMPLETED)
+                self.assertEqual([r["text"].startswith("Radarr ") for r in item.reasons], [True, False])
+
+        run(go())
+
+    def test_an_item_deleted_while_seerr_is_slow_ends_quietly(self) -> None:
+        async def go():
+            item_id, dl = await self.failed()
+
+            async def slow(_request_id):
+                async with self.session() as session:
+                    await session.delete(await session.get(MediaItem, item_id))
+                    await session.commit()
+
+            client = SimpleNamespace(retry=slow, remove=mock.AsyncMock())
+            with mock.patch.object(delivery, "client_for", lambda *_a: client):
+                self.assertEqual(await delivery.ask_seerr_again(dl, self.STATE), delivery.RemoteState())
+            client.remove.assert_not_awaited()
 
         run(go())
 

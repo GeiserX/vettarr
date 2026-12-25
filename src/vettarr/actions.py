@@ -423,7 +423,8 @@ async def search(
             )
             .values(
                 status=before if put_back else final_status,
-                error_message=error_before if put_back else failure,
+                # Still no release: what the daily asking wrote is still true.
+                error_message=error_before if put_back or final_status is ItemStatus.NO_MATCH else failure,
                 # Still no release: an approved item goes on being asked for every day.
                 **({} if put_back or final_status is ItemStatus.NO_MATCH else retry.CLEARED),
             )

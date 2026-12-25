@@ -7,7 +7,7 @@ nothing here lives in the process.
 """
 
 import asyncio
-import hashlib
+import itertools
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -49,6 +49,8 @@ from vettarr.searcher.qbittorrent_client import QBittorrentClient
 from vettarr.web import cards
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
+#: A post number of its own for each stored item.
+_POSTS = itertools.count(1000)
 OTHER_HASH = "89abcdef0123456789abcdef0123456789abcdef"
 
 
@@ -619,9 +621,25 @@ class NoReleaseTests(DownloadClientCase):
         self.prowlarr.releases = []
         item = self.approved()
         self.turn()
-        count, after = item.retry_count, item.retry_after
+        count, after, said = item.retry_count, item.retry_after, item.error_message
+        self.assertIn("asked for again in a day", said)
         run(actions.search(item.id))
         self.assertEqual((item.status, item.retry_count, item.retry_after), (ItemStatus.NO_MATCH, count, after))
+        self.assertEqual(item.error_message, said)
+
+    def test_a_day_that_is_being_waited_out_is_not_counted_again(self) -> None:
+        self.prowlarr.releases = []
+        item = self.approved()
+        self.turn()
+        count, after = item.retry_count, item.retry_after
+        run(delivery.no_release(item.id))
+        self.assertEqual((item.retry_count, item.retry_after), (count, after))
+
+    def test_no_service_can_ask_for_more_than_a_day(self) -> None:
+        item = self.approved()
+        self.prowlarr.instead[("GET", self.SEARCH)] = [httpx.Response(429, headers={"Retry-After": "99999999"})]
+        self.turn()
+        self.assert_waits(item, 86_400)
 
     def test_a_retry_in_progress_is_told_to_nobody(self) -> None:
         self.prowlarr.instead[("GET", self.SEARCH)] = [httpx.ReadTimeout] * 3
@@ -1039,9 +1057,8 @@ class RetryAgainstPostgresTests(unittest.TestCase):
         async with self.engine.begin() as conn:
             await conn.run_sync(MediaItem.metadata.create_all)
         async with self.session() as session:
-            number = hashlib.sha1(repr(sorted(fields.items(), key=str)).encode()).digest()[0]
             item = MediaItem(**{
-                "telegram_message_id": number, "telegram_chat_id": -1, "raw_text": "Some Film", "title": "Some Film",
+                "telegram_message_id": next(_POSTS), "telegram_chat_id": -1, "raw_text": "Some Film", "title": "Some Film",
                 "media_type": MediaType.MOVIE, "status": ItemStatus.APPROVED, "reviewed_at": now(), **fields,
             })
             item.content_check = ContentCheck(tmdb_id=TMDB_ID)
