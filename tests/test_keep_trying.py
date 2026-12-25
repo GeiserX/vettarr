@@ -230,6 +230,27 @@ class RadarrOutageTests(KeepTryingCase):
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
         self.assertIs(self.radarr.movies[11]["monitored"], True)
 
+    def test_one_somebody_adds_during_the_next_try_is_not_this_item_s(self) -> None:
+        """Nothing was there when the next try looked, so the lost add made nothing: what the arr then refuses is theirs."""
+        cases = (
+            (self.radarr, self.MOVIES, self.approved, lambda: self.radarr.hold(has_file=False)),
+            (self.sonarr, SonarrOutageTests.SERIES, lambda: SonarrOutageTests.approved_series(self),
+             lambda: self.sonarr.hold(monitored_seasons=(2,))),
+        )
+        for server, adds, approve, hold in cases:
+            with self.subTest(adds=adds):
+                self.store.rows[Download].clear()
+                item = approve()
+                server.instead[("POST", adds)] = [httpx.ReadTimeout]
+                self.turn()
+                self.assert_waits(item, 30)
+                hold()["added"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                server.hide_first_find = True
+                due(item)
+                self.turn()
+                self.assert_settled(item, ItemStatus.DOWNLOADING)
+                self.assertIs(self.download().created_torrent, False)
+
     def test_rejecting_while_it_waits_leaves_somebody_else_s_movie_and_says_so(self) -> None:
         item = self.somebody_adds_it_after_the_lost_try()
         self.assertIn("may be somebody else's", run(actions.reject(item.id, self.posts)).message)

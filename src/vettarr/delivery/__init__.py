@@ -442,6 +442,7 @@ async def _to_radarr(item: Any, config: Config) -> Handed:
     marked = await _marked(item, RADARR)
     movie = await client.find(item.tmdb_id)
     if movie is None:
+        marked = None  # Nothing is there, so the earlier try made nothing.
         root = _need(block, RADARR, "root_folder")
         profile = await client.profile_id(block.quality_profile)
         found = await client.lookup(item.tmdb_id)
@@ -499,6 +500,7 @@ async def _to_sonarr(item: Any, config: Config) -> Handed:
     wanted = seasons_of(item.season)
     series = await client.find(tvdb_id)
     if series is None:
+        marked = None  # Nothing is there, so the earlier try made nothing.
         root = _need(block, SONARR, "root_folder")
         profile = await client.profile_id(block.quality_profile)
         found = await client.lookup(tvdb_id)
