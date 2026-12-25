@@ -965,7 +965,7 @@ def _empty_list(loc: Loc, never: str) -> str:
     if around == "all":
         return "that check is never true, so the `all` around it never holds"
     if around == "any":
-        return "that check is never true, so the `any` around it reads only its other conditions"
+        return "that check is never true, so once its data is in, the `any` around it reads only its other conditions"
     return never
 
 

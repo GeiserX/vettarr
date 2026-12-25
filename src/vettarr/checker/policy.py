@@ -244,7 +244,7 @@ def _loose(text: Any) -> str:
     A run of Latin letters and digits is a word of its own, also right beside
     another script: "SF映画" reads "sf 映画".
     """
-    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+)", r" \1 ", folding.fold(text)).split())
+    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+|\\d+)", r" \1 ", folding.fold(text)).split())
 
 
 def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 
-from vettarr.checker.folding import beyond_latin, by_script, normalise, written_names
+from vettarr.checker.folding import beyond_latin, by_script, normalise, only_scripts_of, written_names
 from vettarr.checker.tmdb_client import MATCH_YEAR_DROPPED, TMDBResult
 
 IDENTITY_UNCONFIRMED = "could not confirm this is the same title"
@@ -104,12 +104,14 @@ def identity_problem(
         return "the post carries no title to compare"
 
     names = written_names(tmdb.title, tmdb.original_title)
-    best = max((title_similarity(post_title, name) for name in names), default=0.0)
+    # A translation TMDB does not list says nothing: only names in the same
+    # script can contradict each other.
+    asked = only_scripts_of(normalise(post_title), [normalise(name) for name in names], keep_latin=True)
+    best = max((title_similarity(asked, name) for name in names), default=0.0)
     # A long title can match on its own while the name beside it is that of
-    # another film. Only names in the same script can contradict each other: a
-    # translation TMDB does not list says nothing.
+    # another film.
     known = [by_script(normalise(name)) for name in names]
-    for script, part in by_script(normalise(post_title)).items():
+    for script, part in by_script(asked).items():
         alike = [SequenceMatcher(None, part, k[script]).ratio() for k in known if script in k]
         best = min(best, max(alike, default=1.0))
     if best < TITLE_MATCH_THRESHOLD:
