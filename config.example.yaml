@@ -3,8 +3,8 @@
 #
 # - A part of the app starts only when its block exists. An integration with
 #   `enabled: false` stays off. This file, as shipped, starts the web UI, the
-#   policy in shadow mode, and the IMDb guide (idle until an item arrives),
-#   and nothing else.
+#   policy in shadow mode, and the IMDb guide, and nothing else. The guide
+#   needs a title's IMDb id, so it is asked only once `tmdb` is on.
 # - Any string may hold ${VAR}; it is read from the environment at start.
 #   Keep every secret that way. A ${VAR} that is not set stops the start and
 #   names the variable. A block with `enabled: false` is not expanded.

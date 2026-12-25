@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from functools import wraps
@@ -85,8 +86,8 @@ class _ProviderSession(requests.Session):
         self._allowed = allowed
         #: The provider's key, which a ``would_have`` names it by.
         self._name = name
-        #: The seconds the last request says to wait before the next one,
-        #: when it got no answer, a rate limit or a server error. Else None.
+        #: Until when (``time.monotonic``) the last request says to wait before the
+        #: next one, when it got no answer, a rate limit or a server error. Else None.
         self.outage: float | None = None
         #: Why the tracker's certificate was not accepted, when that is what
         #: the last request met: no outage, for it does not pass by itself.
@@ -110,13 +111,17 @@ class _ProviderSession(requests.Session):
                 request.headers.pop(header, None)
         try:
             resp = super().send(request, **kwargs)
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except (
+            requests.ConnectionError, requests.Timeout,
+            requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError,
+        ) as exc:
             self.certificate = certificate_problem(exc)
-            self.outage = None if self.certificate else 0.0
+            self.outage = None if self.certificate else time.monotonic()
             raise
         self.certificate = None
         self.outage = (
-            parse_retry_after(resp.headers.get("Retry-After")) or 0.0 if temporary(resp.status_code) else None
+            time.monotonic() + (parse_retry_after(resp.headers.get("Retry-After")) or 0.0)
+            if temporary(resp.status_code) else None
         )
         return resp
 
@@ -618,9 +623,10 @@ class Unit3dClient:
         guard sends nothing while it holds a tracker back, so what the last
         request met still stands, and the wait is at least the guard's.
         """
-        waits = self.session.outage
+        if self.session.outage is None:
+            return None
         guard = getattr(self, "_guard", None)
-        return waits if waits is None or guard is None else max(waits, guard.blocked_seconds())
+        return max(self.session.outage - time.monotonic(), 0.0, guard.blocked_seconds() if guard else 0.0)
 
     @_synchronized
     def fetch_torrent(self, url: str) -> bytes | None:
