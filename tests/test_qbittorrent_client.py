@@ -24,6 +24,7 @@ for name, value in {
 }.items():
     os.environ.setdefault(name, value)
 
+from vettarr import bencode
 from vettarr.config import runtime
 from vettarr.config.schema import Config
 from vettarr.searcher.qbittorrent_client import (
@@ -642,6 +643,14 @@ class AddTorrentFileTests(unittest.TestCase):
 
         self.assertEqual(result.hash, _TORRENT_HASH)
         self.assertFalse(result.created)
+
+    def test_a_torrent_too_large_to_check_is_followed_by_its_own_hash(self) -> None:
+        """With none, two hours would complete it whatever the client did."""
+        for held, created in (([], True), (_seeding_duplicate(), False)):
+            with self.subTest(created=created), patch.object(bencode, "MAX_NODES", 2):
+                client = _url_add_client(httpx.Response(200, text="Ok."), held)
+                result = asyncio.run(client.add_torrent_file(_TORRENT, MediaType.MAGAZINE))
+                self.assertEqual((result.hash, result.created), (_TORRENT_HASH, created))
 
     def test_file_add_fails_when_the_torrent_is_absent(self) -> None:
         client = _url_add_client(httpx.Response(202, json=_PENDING_BODY), [])

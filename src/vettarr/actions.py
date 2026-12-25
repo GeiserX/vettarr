@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Iterable
 from sqlalchemy import and_, or_, select, update
 
 from vettarr import delivery, dryrun, ingest
+from vettarr.checker.policy import unread_torrent
 from vettarr.database import async_session
 from vettarr.models import (
     OP_MANUAL_DOWNLOAD,
@@ -519,6 +520,10 @@ RERUN_STILL_WAITING = (
     "The item waits for data and is tried again within the hour."
 )
 RERUN_NO_MATCH = " TMDB has no match for the title, so it was decided without that data."
+RERUN_UNREAD = (
+    "Its .torrent was not read, so the policy has nothing to decide it on. "
+    "Nothing was changed: approve or reject it yourself."
+)
 RERUN_SEERR_DECLINED = (
     "The policy's rejection declined its Seerr request, and Seerr approves no declined request. "
     "Nothing was changed: the title has to be asked for again in Seerr."
@@ -555,6 +560,9 @@ async def rerun(item_id: int) -> ActionResult:
     approved. Deciding the item again would only set it against Seerr. The
     same for an AudioBookRequest request, which the rejection deleted.
 
+    Nor one whose .torrent was not read: a search moves it to the review
+    queue, and the policy would decide it on the file's name alone.
+
     A re-run that decides nothing changes nothing. TMDB answers an outage, a
     refused key and a rate limit the way it answers "no such title", so an
     item that had a match and gets none now keeps its stored data, its
@@ -572,6 +580,8 @@ async def rerun(item_id: int) -> ActionResult:
         item = await session.get(MediaItem, item_id)
         if item is None:
             return _not_found(item_id)
+        if unread_torrent(item.reasons) is not None:
+            return ActionResult(item_id=item_id, status=Status.FAILED, title=item.title, message=RERUN_UNREAD)
         kind = delivery.request_kind(item.origin_key)
         if (
             kind is not None and item.status is ItemStatus.REJECTED

@@ -33,6 +33,14 @@ _WORD_CHAR = re.compile(r"\w")
 # symbols, emoji, markup. Never a letter or a digit.
 _SYMBOLS = r"(?:[^\w\n]|_)*"
 _SIZE = r"\d+(?:[.,]\d+)?\s*(?:GiB|GB|MiB|MB|TiB|TB)"
+# "<source> - <size>", after the dash that follows the quality. The source is
+# the shortest that fits: one character, or more that end in no space. The
+# spaces before it are taken whole, so that no run of them is tried place by
+# place; only a source left empty gives one back, to stand for it.
+_SOURCE_AND_SIZE = (
+    rf"(?:\s*+|(?=\s++-\s*{_SIZE})\s*(?=[^\S\n]\s*-))"
+    rf"(?P<source>.(?:.*?\S)??)\s*-\s*(?P<size>{_SIZE})"
+)
 # Group names the app's own patterns use; a word may not take one.
 RESERVED_GROUPS = frozenset({"cat", "rest", "quality", "source", "size", "value"})
 
@@ -208,8 +216,14 @@ def compile_format(profile: FormatProfile) -> Format:
     # A category hints its type where a category is written: opening a line,
     # after nothing but symbols, a header marker or a type label. Anywhere
     # else it is a word of a title ("Some Show - 1998"), which says nothing.
-    openers = [p for p in (markers, type_) if p]
-    opener = rf"(?:(?:{'|'.join(openers)})\s*:?{_SYMBOLS})?" if openers else ""
+    # A marker with no letter or digit is one of those symbols already; tried
+    # as an opener too, it would be tried at each of them.
+    worded = [w for w in profile.header_markers if w.startswith("/") or re.search(r"[^\W_]", w)]
+    openers = [p for p in (_alternation(worded, ("header_markers",)) if card else None, type_) if p]
+    # What follows an opener is any space, line ends too, then symbols. A space
+    # is a symbol as well: only up to the last line end is it read as space, or
+    # a run of them would be divided between the two in every way there is.
+    opener = rf"(?:(?:{'|'.join(openers)})(?:\s*\n)?{_SYMBOLS})?" if openers else ""
     hints = []
     for media_type in HINT_ORDER:
         parts = []
@@ -227,8 +241,8 @@ def compile_format(profile: FormatProfile) -> Format:
     type_line = None
     if type_ and any_category:
         type_line = (
-            rf"{type_}:?\s*(?P<cat>{any_category})\s*-\s*(?P<quality>\d+p)\s*-\s*"
-            rf"(?P<source>.+?)\s*-\s*(?P<size>{_SIZE})"
+            rf"{type_}:?\s*(?P<cat>{any_category})\s*-\s*(?P<quality>\d+p)\s*-"
+            rf"{_SOURCE_AND_SIZE}"
         )
 
     # A header line is metadata like any other marked line, so its marker
