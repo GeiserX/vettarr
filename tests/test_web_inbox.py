@@ -1561,7 +1561,7 @@ class AuditCardTests(unittest.TestCase):
     def test_a_final_item_says_so(self) -> None:
         rejected = self.item(_S.REJECTED, reviewed_at=NOW)
         self.assertEqual(cards.Card(rejected).final, "Rejected by a person. Nothing more to do.")
-        self.assertEqual(cards.Card(self.item(_S.COMPLETED)).final, "Downloaded. Nothing more to do.")
+        self.assertEqual(cards.Card(self.item(_S.COMPLETED)).final, "Completed. Nothing more to do.")
         by_policy = self.item(_S.REJECTED, policy_outcome="reject")
         self.assertEqual(cards.Card(by_policy).final, "")
         self.assertEqual(cards.Card(self.item(_S.PENDING_REVIEW)).final, "")

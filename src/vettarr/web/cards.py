@@ -468,7 +468,7 @@ class Card:
         if status is _S.REJECTED and not self.rejected_by_policy:
             return "Rejected by a person. Nothing more to do."
         if status is _S.COMPLETED:
-            return "Downloaded. Nothing more to do."
+            return f"{_finished(self.download) if self.download else 'Completed'}. Nothing more to do."
         if status is _S.IGNORED:
             return "Not media, so it was never reviewed. Nothing more to do."
         return ""

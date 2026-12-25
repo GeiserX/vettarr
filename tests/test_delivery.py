@@ -2437,7 +2437,7 @@ class ConfigCheckTests(unittest.TestCase):
 
 class WhereTests(DeliveryCase):
     def test_history_claims_no_more_than_is_known_about_the_end(self) -> None:
-        from vettarr.web.cards import history
+        from vettarr.web.cards import Card, history
 
         item, _ref = self.claimed()
         at = datetime.now(timezone.utc)
@@ -2450,6 +2450,8 @@ class WhereTests(DeliveryCase):
             with self.subTest(text=text, **fields):
                 dl = Download(media_item_id=item.id, status=DownloadStatus.COMPLETED, completed_at=at, **fields)
                 self.assertEqual([m.text for m in history(item, [], dl) if m.at == at], [text])
+                item.status = ItemStatus.COMPLETED
+                self.assertEqual(Card(item, download=dl).final, f"{text}. Nothing more to do.")
 
     def test_an_audiobook_handoff_does_not_confirm_arrival(self) -> None:
         item, _ref = self.claimed()
