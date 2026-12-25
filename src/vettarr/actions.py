@@ -38,6 +38,7 @@ from vettarr.models import (
 )
 from vettarr.review import finish_rejection, reject_item
 from vettarr.searcher import search_service
+from vettarr.searcher.fits import episode_asked
 
 if TYPE_CHECKING:
     from vettarr.ingester.telegram_reader import TelegramIngester
@@ -309,6 +310,8 @@ async def search(
                 MediaItem.year,
                 MediaItem.season,
                 MediaItem.media_type,
+                MediaItem.raw_text,
+                MediaItem.signals,
             )
         )
         claimed = claim.one_or_none()
@@ -318,16 +321,22 @@ async def search(
         # trackers the same question: a direct search filters by these ids.
         check = (
             await session.execute(
-                select(ContentCheck.tmdb_title, ContentCheck.tmdb_id, ContentCheck.imdb_id)
+                select(
+                    ContentCheck.tmdb_title, ContentCheck.tmdb_id, ContentCheck.imdb_id,
+                    ContentCheck.tmdb_original_title,
+                )
                 .where(ContentCheck.media_item_id == item_id)
             )
         ).one_or_none()
-        tmdb_title, tmdb_id, imdb_id = check or (None, None, None)
+        if check is None or delivery._doubted_match(claimed) is not None:
+            check = (None,) * 4
+        tmdb_title, tmdb_id, imdb_id, tmdb_original_title = check
         await session.commit()
 
     result = await search_service.search_for(search_service.SearchItem(
         claimed.title, claimed.year, claimed.season, claimed.media_type,
-        tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id,
+        tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id, tmdb_original_title=tmdb_original_title,
+        episode=episode_asked(claimed.season, claimed.raw_text),
     ))
     failure = search_service.search_failure(result)
 

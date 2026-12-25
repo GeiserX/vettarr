@@ -776,6 +776,7 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
     else:
         from vettarr import ingest
         from vettarr.searcher import providers
+        from vettarr.searcher.fits import episode_asked
         from vettarr.searcher.search_service import NO_SEARCH, SearchItem, search_for
 
         links = list(getattr(item, "external_links", None) or [])
@@ -790,6 +791,8 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
                     title=item.title, year=item.year, season=item.season, media_type=item.media_type,
                     tmdb_title=tmdb.title if tmdb else None,
                     tmdb_id=tmdb.tmdb_id if tmdb else None, imdb_id=tmdb.imdb_id if tmdb else None,
+                    tmdb_original_title=tmdb.original_title if tmdb else None,
+                    episode=episode_asked(item.season, getattr(item, "raw_text", None)),
                 ),
                 cfg,
             )

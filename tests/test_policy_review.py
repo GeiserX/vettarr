@@ -645,7 +645,7 @@ class KeptAnswersTests(GatherCase):
         from vettarr.searcher import search_service
 
         clock = [100.0]
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=3, size=0)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.1080p", seeders=3, size=0)])
         search = mock.AsyncMock(return_value=found)
         with (
             mock.patch.object(search_service, "find_releases", search),

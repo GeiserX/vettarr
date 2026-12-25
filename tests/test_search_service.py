@@ -151,7 +151,7 @@ class DownloadRowTests(unittest.TestCase):
 
 # A bencoded torrent with an info dictionary, which is all the hash parser
 # asks of a body before it counts as a torrent.
-TORRENT = b"d8:announce10:http://x/a4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces0:ee"
+TORRENT = b"d8:announce10:http://x/a4:infod6:lengthi1e4:name26:Una Revista - Octubre 202612:piece lengthi1e6:pieces0:ee"
 LINK = "https://tracker.invalid/index.php?page=torrent-details-cultura&id=" + "ab" * 20 + ")"
 NUMERIC_LINK = "https://www.tracker.invalid/details.php?id=52117"
 
@@ -193,9 +193,10 @@ def run_linked(outcome, *, cookie="uid=1", body=TORRENT, links=(LINK,)):
         season=None, media_type=MediaType.EBOOK, telegram_message_id=1,
         external_links=list(links),
     )
+    found = _Release(title="Una Revista - Octubre 2026 PDF")
     prowlarr = SimpleNamespace(
         build_query=lambda *a, **k: "query",
-        search=mock.AsyncMock(return_value=_SearchResult(results=[_Release()])),
+        search=mock.AsyncMock(return_value=_SearchResult(results=[found])),
         cookie_for=mock.AsyncMock(return_value=cookie),
     )
     client = SimpleNamespace(
@@ -329,7 +330,7 @@ def run_query(media_type):
     )
     prowlarr = SimpleNamespace(
         build_query=mock.Mock(return_value="query"),
-        search=mock.AsyncMock(return_value=_SearchResult(results=[_Release()])),
+        search=mock.AsyncMock(return_value=_SearchResult(results=[_Release(title="Un Titulo - Nombre Ejemplo 2026")])),
     )
     with (
         mock.patch.object(search_service, "async_session", lambda: session),
