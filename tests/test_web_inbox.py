@@ -1035,7 +1035,7 @@ class ReviewTests(PageCase):
         self.assertNotIn("/grab", card)
         self.assertEqual(re.findall(r'hx-post="/review/\d+/(\w+)"', card), ["approve", "reject", "search"])
         # The route still answers a Grab sent from a card drawn earlier.
-        with acting("latest_search", None):
+        with acting("grab_best", None):
             self.assertEqual(self.post(f"/review/{self.next.id}/grab", headers=HTMX).status_code, 422)
 
     def test_an_address_no_item_can_have_is_a_missing_item(self) -> None:
@@ -1104,28 +1104,20 @@ class ReviewTests(PageCase):
         self.assertEqual(toast(resp), {"text": "Found 3 releases.", "kind": "ok"})
 
     def test_grab_takes_the_best_release_of_the_latest_search_and_moves_on(self) -> None:
-        stored = SimpleNamespace(id=55, best_match_title="best", prowlarr_results=[{"title": "best"}, {"title": "second"}])
-        with acting("latest_search", stored), acting("grab", ok("Downloading best.")) as grab:
+        with acting("grab_best", ok("Downloading best.")) as grab:
             resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
-        grab.assert_awaited_once_with(self.item.id, 55, 0)
+        grab.assert_awaited_once_with(self.item.id)
         self.load_review.assert_awaited_with(after=self.item.id)
         self.assertEqual(toast(resp), {"text": "Downloading best.", "kind": "ok"})
 
     def test_grab_with_nothing_stored_is_a_422_that_says_to_search(self) -> None:
-        # The last found releases, and none of them is the title: a person picks one, or nothing is added.
-        for stored in (
-            None, SimpleNamespace(id=55, best_match_title=None, prowlarr_results=[]),
-            SimpleNamespace(id=55, best_match_title=None, prowlarr_results=[{"title": "another"}]),
-        ):
-            with acting("latest_search", stored), acting("grab", ok()) as grab:
-                resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
-            self.assertEqual((resp.status_code, resp.text), (422, review_routes.NOTHING_STORED))
-            grab.assert_not_awaited()
+        with acting("grab_best", None):
+            resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
+        self.assertEqual((resp.status_code, resp.text), (422, review_routes.NOTHING_STORED))
 
     def test_a_grab_the_client_refused_keeps_the_item_and_says_so(self) -> None:
         refused = actions.ActionResult(self.item.id, actions.Status.FAILED, "qBittorrent did not take the torrent.")
-        stored = SimpleNamespace(id=55, best_match_title="best", prowlarr_results=[{"title": "best"}])
-        with acting("latest_search", stored), acting("grab", refused):
+        with acting("grab_best", refused):
             resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
         self.load_review.assert_awaited_with(item=self.item.id)
         self.assertEqual(toast(resp), {"text": "qBittorrent did not take the torrent.", "kind": "error"})

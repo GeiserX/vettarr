@@ -164,8 +164,9 @@ def _text(value: bytes) -> str:
 def _same_file(utf8: bytes, plain: bytes) -> bool:
     """Whether a UTF-8 name and the plain one beside it say the same.
 
-    A plain name in an old encoding is not a second name. One with another
-    extension, or with one where the other has none, is, whatever its encoding:
+    A plain name in an old encoding is not a second name when all of it that
+    can be read, its ASCII words, is in the other as well. One with another
+    extension, or with one where the other has none, is a second name:
     ".exe" has none, being all name.
     """
     if utf8 == plain:
@@ -173,6 +174,8 @@ def _same_file(utf8: bytes, plain: bytes) -> bool:
     try:
         plain.decode("utf-8")
     except UnicodeDecodeError:
+        if re.findall(rb"[a-z0-9]+", utf8.lower()) != re.findall(rb"[a-z0-9]+", plain.lower()):
+            return False
         (utf8, *kind), (plain, *other) = utf8.lower().rpartition(b"."), plain.lower().rpartition(b".")
         return kind == other and bool(utf8) == bool(plain)
     return False

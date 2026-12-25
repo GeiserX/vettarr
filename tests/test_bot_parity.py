@@ -51,11 +51,12 @@ class BotCase(unittest.TestCase):
         )
 
     def held(self, item_id: int = 7, **fields) -> MediaItem:
-        return make_item(
-            self.store, item_id, title="The Lantern Keeper", media_type=MediaType.MOVIE,
+        values = dict(
+            title="The Lantern Keeper", media_type=MediaType.MOVIE,
             auto_recommendation=Recommendation.NEUTRAL, auto_decision=AutoDecision.NEEDS_REVIEW,
-            auto_reasons=["imdb.violence: severe"], external_links=[], **fields,
+            auto_reasons=["imdb.violence: severe"], external_links=[],
         )
+        return make_item(self.store, item_id, **{**values, **fields})
 
     def card(self, item: MediaItem):
         """Send the item's review card; return its text and its buttons."""
@@ -67,6 +68,39 @@ class BotCase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # The reason a card is held
 # ---------------------------------------------------------------------------
+
+
+class HeldAtTheDownloadTests(BotCase):
+    """The policy approved it, and then what would be downloaded was not the title."""
+
+    HELD = "held: the linked torrent is Some.Other.Film.2019.1080p <x>, and it is another title."
+
+    def test_the_card_says_why_and_not_that_it_was_approved(self) -> None:
+        for decision, reasons in ((AutoDecision.AUTO_APPROVE, ["all rules passed"]), (None, None)):
+            with self.subTest(decision=decision):
+                text, _ = self.card(self.held(
+                    7, auto_decision=decision, auto_reasons=reasons,
+                    reasons=[{"kind": "delivery", "rule": None, "text": self.HELD}],
+                ))
+                self.assertNotIn("Auto-approved", text)
+                self.assertNotIn("all rules passed", text)
+                self.assertIn("Needs your decision", text)
+                self.assertEqual(text.count("Some.Other.Film.2019.1080p &lt;x&gt;, and it is another title."), 1)
+
+    def test_what_the_policy_asked_stays_beside_it(self) -> None:
+        text, _ = self.card(self.held(
+            7, auto_decision=AutoDecision.NEEDS_REVIEW, auto_reasons=["the rating is unknown"],
+            reasons=[{"kind": "delivery", "rule": None, "text": self.HELD}],
+        ))
+        self.assertIn("the rating is unknown", text)
+        self.assertIn("it is another title", text)
+
+    def test_an_item_that_is_not_waiting_keeps_its_decision(self) -> None:
+        text, _ = self.card(self.held(
+            7, status=ItemStatus.REJECTED, auto_decision=AutoDecision.AUTO_APPROVE, auto_reasons=["all rules passed"],
+            reasons=[{"kind": "delivery", "rule": None, "text": "rejected: somebody declined it"}],
+        ))
+        self.assertIn("Auto-approved", text)
 
 
 class DuplicateReasonTests(BotCase):

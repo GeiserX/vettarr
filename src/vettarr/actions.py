@@ -39,7 +39,6 @@ from vettarr.models import (
 )
 from vettarr.review import finish_rejection, reject_item
 from vettarr.searcher import search_service
-from vettarr.searcher.fits import episode_asked
 
 if TYPE_CHECKING:
     from vettarr.ingester.telegram_reader import TelegramIngester
@@ -53,6 +52,12 @@ NOT_FOUND_MESSAGE = "This item no longer exists."
 NO_TITLE_MESSAGE = (
     "This post has no title, so there is nothing to approve. "
     "Teach a format in Setup, or dismiss the post."
+)
+# The torrent a link names was over a limit, its name included. A link sent
+# again with a title above it reads the same torrent; a title alone is searched for.
+NO_TITLE_UNREAD = (
+    "It has no title, so there is nothing to approve. Send the title and its year "
+    "on their own, without the link, to have it searched for, or reject this item."
 )
 
 # Statuses no action takes an item out of. Rejecting one is refused with what
@@ -222,16 +227,20 @@ def approvable(item: MediaItem) -> bool:
     return bool(item.title) or ingest.direct_add_of(item) is not None
 
 
-async def _without_title(item_ids: list[int]) -> set[int]:
+async def _without_title(item_ids: list[int]) -> dict[int, str]:
+    """The items with nothing to approve, and what to tell a person who tries."""
     async with async_session() as session:
         items = (await session.execute(select(MediaItem).where(MediaItem.id.in_(item_ids)))).scalars().all()
-    return {item.id for item in items if not approvable(item)}
+    return {
+        item.id: NO_TITLE_UNREAD if unread_torrent(item.reasons) else NO_TITLE_MESSAGE
+        for item in items if not approvable(item)
+    }
 
 
 async def approve(item_id: int) -> ActionResult:
     """Queue the item for the worker, which hands it to its `deliver` target."""
-    if await _without_title([item_id]):
-        return ActionResult(item_id=item_id, status=Status.BUSY, message=NO_TITLE_MESSAGE)
+    if message := (await _without_title([item_id])).get(item_id):
+        return ActionResult(item_id=item_id, status=Status.BUSY, message=message)
     async with async_session() as session:
         row = (await session.execute(_approve_statement([item_id]))).one_or_none()
         if row is None:
@@ -361,25 +370,9 @@ async def search(
             return _busy(item_id, SearchOutcome)
         # What the worker's ItemRef carries, so a person's search asks the
         # trackers the same question: a direct search filters by these ids.
-        check = (
-            await session.execute(
-                select(
-                    ContentCheck.tmdb_title, ContentCheck.tmdb_id, ContentCheck.imdb_id,
-                    ContentCheck.tmdb_original_title,
-                )
-                .where(ContentCheck.media_item_id == item_id)
-            )
-        ).one_or_none()
-        if check is None or delivery._doubted_match(claimed) is not None:
-            check = (None,) * 4
-        tmdb_title, tmdb_id, imdb_id, tmdb_original_title = check
+        asked = search_service.asked_of(claimed, await _check_of(session, item_id))
         await session.commit()
 
-    asked = search_service.SearchItem(
-        claimed.title, claimed.year, claimed.season, claimed.media_type,
-        tmdb_title=tmdb_title, tmdb_id=tmdb_id, imdb_id=imdb_id, tmdb_original_title=tmdb_original_title,
-        episode=episode_asked(claimed.season, claimed.raw_text),
-    )
     try:
         result = await search_service.search_for(asked)
     except Exception as exc:
@@ -449,6 +442,24 @@ async def latest_search(item_id: int) -> TorrentSearch | None:
                 .limit(1)
             )
         ).scalar_one_or_none()
+
+
+async def _check_of(session, item_id: int) -> ContentCheck | None:
+    return (
+        await session.execute(select(ContentCheck).where(ContentCheck.media_item_id == item_id))
+    ).scalar_one_or_none()
+
+
+async def grab_best(item_id: int) -> ActionResult | None:
+    """Grab the best release of the latest search, which is its first. None when that is not the item's title."""
+    stored = await latest_search(item_id)
+    async with async_session() as session:
+        item, check = await session.get(MediaItem, item_id), await _check_of(session, item_id)
+    if stored is None or item is None:
+        return None
+    if not search_service.still_best(stored.best_match_title, stored.best_match_size, item, check):
+        return None
+    return await grab(item_id, stored.id, 0)
 
 
 @dryrun.about_item("item_id")

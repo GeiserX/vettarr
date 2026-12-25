@@ -16,7 +16,7 @@ from vettarr.config import settings
 from vettarr.config.schema import Config
 from vettarr.models import MediaType
 from vettarr.parser.regex_parser import parse_message
-from vettarr.searcher.fits import UNREADABLE, fits, too_small
+from vettarr.searcher.fits import UNREADABLE, episode_asked, fits, too_small
 
 M, S, E, A, Z, C, U, X = (
     MediaType.MOVIE, MediaType.SERIES, MediaType.EBOOK, MediaType.AUDIOBOOK,
@@ -290,6 +290,96 @@ OTHER = [
 ]
 
 
+def asked(post, title="Some Show", year=2024, season=None):
+    """The show a post asks for, with the day or the episode its text names."""
+    return item(S, title, year, season, episode=episode_asked(season, post))
+
+
+FILM, SHOW = item(M, "Some Film", 2024), item(S, "Some Show", 2024)
+S01, S02 = item(S, "Some Show", 2024, "S01"), item(S, "Some Show", 2024, "S02")
+DAY = asked("Some Show 2024.03.15 1080p\n\nPosted 2024-03-20")
+DAY_IN_TITLE = asked("Some Show 2024-05-12 1080p", "Some Show 2024-05-12", None)
+LONG_RUNNING = asked("Some Show S01E1071", season="S01")
+PIER, HEARD = item(E, "The Quiet Pier - Jane Example"), item(A, "The Quiet Pier - Jane Example")
+NUMBERED = item(Z, "Workshop Monthly Nº 256")
+MONTHLY = item(Z, "Workshop Monthly - March 2025", 2025)
+VOLUME, ISSUE = item(C, "Lanternjaw Vol. 2"), item(C, "Lanternjaw #4")
+
+FITS += [(wanted, name) for wanted, names in (
+    # --- who made it, straight after the year
+    (item(M, "Her", 2013), ["Her.2013-NOGRP"]),
+    (item(M, "Whiplash", 2014), ["Whiplash.2014-KITE.1080p.BluRay"]),
+    (FILM, [
+        "Some.Film.2024-KiTE", "Some.Film.(2024)-KITE.mkv", "Some.Film.2024.REAL.PROPER.1080p.WEB",
+        "Some.Film.2024.PROPER.REAL.1080p", "Some Film (2024) (ES) 1080p", "Some Film [ES] (2024) 1080p",
+        "Some Film (2024) Spanish Edition 1080p", "Some.Film.2024.HQ.1080p", "Some.Film.2024.HC.1080p",
+        "Some.Film.2024.1080p.mp3",
+    ]),
+    # --- a daily show, by its day
+    (DAY, [
+        "Some.Show.2024.03.15.1080p.WEB.h264-KITE", "Some Show 2024-03-15 720p",
+        "Some.Show.2024.03.15.Guest.Name.1080p.WEB",
+    ]),
+    (DAY_IN_TITLE, ["Some.Show.2024.05.12.1080p.WEB", "Some Show 2024-05-12 720p"]),
+    (LONG_RUNNING, ["[KITE] Some Show - 1071 [1080p].mkv"]),
+    (SHOW, [
+        "[KITE] Some Show (01-26) [1080p]", "[KITE] Some Show [Batch] [1080p]", "[KITE] Some Show [1080p][Batch]",
+        "Some.Show.2024.Mini-Series.1080p",
+    ]),
+    (S01, ["[KITE] Some Show (01-26) [1080p]", "[KITE] Some Show - 01-12 [1080p]"]),
+    # --- what a book, a magazine or a comic adds
+    (PIER, [
+        "The Quiet Pier - Jane Example (True PDF)", "The.Quiet.Pier.Jane.Example.2020.True.PDF",
+        "The Quiet Pier (ES) - Jane Example.epub", "The Quiet Pier - Jane Example (Spanish Edition).epub",
+        "The Quiet Pier - Jane Example [HQ PDF]", "The Quiet Pier - Jane Example (HC) (2020).epub",
+    ]),
+    (HEARD, ["Jane Example - The Quiet Pier (Hörbuch).mp3", "Jane Example - The Quiet Pier Hoerbuch MP3"]),
+    (NUMBERED, ["Workshop Monthly Nr. 256 PDF", "Workshop Monthly Nr 256 True PDF"]),
+    (MONTHLY, [
+        "Workshop Monthly - March 2025 HQ PDF", "Workshop Monthly - March 2025 (ES) [PDF]",
+        "Workshop Monthly March 2025 Spanish Edition PDF",
+    ]),
+    (VOLUME, ["Lanternjaw v02 (2024) TPB.cbz", "Lanternjaw Vol 2 HC.cbr"]),
+    (ISSUE, ["Lanternjaw 004 (2024) (HQ).cbz"]),
+    (item(C, "Marco #4"), ["Marco #4.cbz"]),
+) for name in names]
+
+OTHER += [(FILM, f"Some.Film.2024.1080p.{end}") for end in "exe msi bat cmd scr com lnk apk dmg js vbs".split()]
+OTHER += [(wanted, name) for wanted, names in (
+    (PIER, [
+        "The Quiet Pier - Jane Example.exe", "The Quiet Pier 2 - Jane Example (True PDF)",
+        "The Quiet Pier - Otto Sample (Spanish Edition).epub",
+    ]),
+    (HEARD, ["The Quiet Pier - Jane Example.scr", "Jane Example - The Loud Pier (Hörbuch).mp3"]),
+    (item(U, "The Paper Boats - Low Tide Sessions"), ["The Paper Boats - Low Tide Sessions.exe"]),
+    (item(M, "The Matrix", 1999), ["The.Matrix.1999-Reloaded.1080p", "The Matrix 1999 - RELOADED 1080p"]),
+    (item(M, "Dune", 2021), ["Dune.2021-II.1080p"]),
+    (item(M, "Some Film"), ["Some.Film.Greek.2024.1080p"]),
+    (FILM, [
+        "Some.Film.2024-PARODY.1080p", "Some.Film.2024-SAMPLE.mkv", "Some.Film.2024-S01.1080p",
+        "Some.Film.2024.The.Real.Story.1080p", "Some.Film.2024.03.15.1080p", "Some Film Batch 2024 1080p",
+    ]),
+    (DAY, [
+        "Some.Show.2024.03.16.1080p", "Some.Show.2023.03.15.1080p", "Some.Show.2024.1080p", "Some.Show.S01.1080p",
+        "Some.Show.2024.Complete.1080p", "Some.Other.Show.2024.03.15.1080p", "Some.Show.2024.03.20.1080p",
+    ]),
+    (DAY_IN_TITLE, ["Some.Show.2024.05.13.1080p"]),
+    (SHOW, ["Some.Show.2024.03.15.1080p", "[KITE] Some Show [1080p]"]),
+    (LONG_RUNNING, ["[KITE] Some Show - 1072 [1080p]", "[KITE] Some Show - 2024 [1080p]"]),
+    (S01, [
+        "[KITE] Some Show - 1071 [1080p]", "[KITE] Some Show (02-26) [1080p]", "[KITE] Some Show (01-03) [1080p]",
+    ]),
+    (S02, [
+        "Some.Show.S02.1080p.msi", "Some.Show.2024.03.15.1080p", "Some.Show.S02.2024.03.15.1080p",
+        "[KITE] Some Show (01-26) [1080p]", "[KITE] Some Show [Batch]",
+    ]),
+    (NUMBERED, ["Workshop Monthly Nr. 257 PDF"]),
+    (MONTHLY, ["Workshop Monthly - April 2025 (ES) [PDF]"]),
+    (VOLUME, ["Lanternjaw v03 (2024) TPB.cbz", "Lanternjaw Vol 2 - The Return TPB.cbz"]),
+    (ISSUE, ["Lanternjaw 004.exe", "Lanternjaw 001-012 (2024) TPB.cbz"]),
+) for name in names]
+
+
 class FitsTable(unittest.TestCase):
     def setUp(self) -> None:
         patcher = mock.patch.object(settings, "_config", Config.model_validate({}))
@@ -322,9 +412,23 @@ class FitsTable(unittest.TestCase):
             (item(S, "Some Show", None, "S02"), "Some.Show.S02E05.1080p", "it is one episode (S02E05), not the season"),
             (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - Otto Sample", "it is by Otto Sample, not Jane Example"),
             (item(C, "Lanternjaw #4"), "Lanternjaw #5 [CBZ]", "it is another issue"),
+            (FILM, "Some.Film.2024.1080p.exe", "it is a program"),
+            (DAY, "Some.Show.2024.03.16.1080p", "it does not name 2024-03-15"),
         ):
             with self.subTest(name=name):
                 self.assertEqual(fits(name, wanted), (False, why))
+
+    def test_what_a_post_asks_for_beside_its_season(self) -> None:
+        for season, post, expected in (
+            ("S02", "Some Show S02E05", "S02E05"),
+            ("S02", "Some Show S02 complete, S02E05 extra", None),
+            (None, "Some.Show.2024.03.15.1080p", "2024-03-15"),
+            (None, "Some Show 2024\n\nPosted 2024-03-15", None),
+            (None, "Some Show 15/03/2024", None),
+            ("S02", "Some Show S02 2024.03.15", None),
+        ):
+            with self.subTest(post=post):
+                self.assertEqual(episode_asked(season, post), expected)
 
     def test_a_name_with_nothing_to_read_is_said_as_such(self) -> None:
         for name in (None, "", " .-. ", "???", "Some.Film.2024." + "x" * 300):
@@ -350,8 +454,7 @@ class FitsTable(unittest.TestCase):
                 continue
             if name.startswith(("www.", "1917", "2012", "Wonder", "Blade", "1883")):
                 continue  # Two years, or a site: `split_release_name` reads another title there.
-            episode = "S02E05" if "E05" in name else None
-            read = item(S if season else _wanted.media_type, title, year, season, episode=episode)
+            read = item(S if season else _wanted.media_type, title, year, season, episode=episode_asked(season, name))
             with self.subTest(name=name, read=(title, year, season)):
                 self.assertEqual(fits(name, read), (True, ""))
         parsed = parse_message("Some.Show.S02.1080p.WEB-DL.x264-KITE", ())

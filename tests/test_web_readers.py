@@ -118,8 +118,8 @@ class ReaderCase(unittest.TestCase):
     def search(self, search_id: int, item_id: int, title: str | None, *, minutes: int, found: int = 1) -> None:
         self.put(TorrentSearch(
             id=search_id, media_item_id=item_id, result_count=found if title else 0,
-            best_match_title=title, best_match_size=1000, best_match_seeders=5,
-            prowlarr_results=[{"title": title, "size": 1000, "seeders": 5}] if title else [],
+            best_match_title=title, best_match_size=4 * 1024 ** 3, best_match_seeders=5,
+            prowlarr_results=[{"title": title, "size": 4 * 1024 ** 3, "seeders": 5}] if title else [],
             searched_at=T0 + timedelta(minutes=minutes),
         ))
 
@@ -204,13 +204,13 @@ class InboxReaderTests(ReaderCase):
         self.item(3, _S.DOWNLOADING)
         self.put(ContentCheck(id=1, media_item_id=2, tmdb_id=603, poster_url="https://image/two.jpg"))
         # Stored out of order: the newest is neither the first row nor the last.
-        self.search(11, 1, "Old.Release", minutes=10)
-        self.search(12, 1, "New.Release", minutes=30, found=4)
-        self.search(13, 1, "Middle.Release", minutes=20)
+        self.search(11, 1, "Title.1.480p", minutes=10)
+        self.search(12, 1, "Title.1.1080p", minutes=30, found=4)
+        self.search(13, 1, "Title.1.720p", minutes=20)
         self.search(14, 2, None, minutes=40)
         self.put(Download(id=1, media_item_id=3, status=DownloadStatus.DOWNLOADING, progress=0.6, qbittorrent_hash="abc"))
         one, two, three = run(cards.load_inbox(cards.tab_of("all"), cards.Filters())).cards[::-1]
-        self.assertEqual((one.best["title"], one.best["search_id"], one.best["found"]), ("New.Release", 12, 4))
+        self.assertEqual((one.best["title"], one.best["search_id"], one.best["found"]), ("Title.1.1080p", 12, 4))
         self.assertIsNone(one.check)
         self.assertEqual((two.poster, two.best, two.search["found"]), ("https://image/two.jpg", None, 0))
         self.assertEqual((three.progress, three.downloading, three.search), (60, True, None))
@@ -265,10 +265,10 @@ class ReviewReaderTests(ReaderCase):
         self.assertEqual(self.place(item=999), (None, None, 3))
 
     def test_the_card_carries_the_item_s_newest_search(self) -> None:
-        self.search(21, 2, "Old.Release", minutes=10)
-        self.search(22, 2, "New.Release", minutes=20)
+        self.search(21, 2, "Title.2.480p", minutes=10)
+        self.search(22, 2, "Title.2.1080p", minutes=20)
         review = run(cards.load_review(item=2))
-        self.assertEqual(review.card.best["title"], "New.Release")
+        self.assertEqual(review.card.best["title"], "Title.2.1080p")
         self.assertTrue(review.card.can_grab_best)
         self.assertFalse(run(cards.load_review(item=1)).card.can_grab_best)
 
@@ -315,8 +315,8 @@ class DetailReaderTests(ReaderCase):
         self.item(2, _S.DOWNLOADING)
         self.put(ContentCheck(id=1, media_item_id=1, tmdb_id=603, plot="One."),
                  ContentCheck(id=2, media_item_id=2, tmdb_id=604, plot="Two."))
-        self.search(31, 2, "Old.Release", minutes=10)
-        self.search(32, 2, "New.Release", minutes=20)
+        self.search(31, 2, "Title.2.480p", minutes=10)
+        self.search(32, 2, "Title.2.1080p", minutes=20)
         self.search(33, 1, "Another.Item", minutes=30)
         self.put(Download(id=1, media_item_id=2, status=DownloadStatus.DOWNLOADING, progress=0.25, created_torrent=True,
                           qbittorrent_hash="abc"))
@@ -328,8 +328,8 @@ class DetailReaderTests(ReaderCase):
         )
         detail = run(cards.load_detail(2))
         self.assertEqual(detail.card.check.plot, "Two.")
-        self.assertEqual([s.best_match_title for s in detail.searches], ["New.Release", "Old.Release"])
-        self.assertEqual(detail.card.best["title"], "New.Release")
+        self.assertEqual([s.best_match_title for s in detail.searches], ["Title.2.1080p", "Title.2.480p"])
+        self.assertEqual(detail.card.best["title"], "Title.2.1080p")
         self.assertEqual(detail.card.progress, 25)
         told = [m.text for m in detail.history]
         self.assertLess(told.index("The policy decided to hold it for a person: Violence (IMDb): severe"),
@@ -357,7 +357,7 @@ class DeliveredElsewhereTests(ReaderCase):
 
     def test_the_item_page_says_where_approving_sends_it(self) -> None:
         self.item(1, raw_text="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
-        self.search(41, 1, "Some.Release", minutes=10)
+        self.search(41, 1, "Title.1.1080p", minutes=10)
         with mock.patch.object(cards.ingest, "direct_add_of", return_value="magnet"):
             detail = run(cards.load_detail(1))
             [row] = run(cards.load_inbox(cards.tab_of("needs"), cards.Filters())).cards
@@ -374,7 +374,7 @@ class DeliveredElsewhereTests(ReaderCase):
 
     def test_a_type_for_the_download_client_is_as_ever(self) -> None:
         self.item(1, media_type=MediaType.SERIES)
-        self.search(41, 1, "Some.Release", minutes=10)
+        self.search(41, 1, "Title.1.S01.1080p", minutes=10)
         with mock.patch.object(cards.ingest, "direct_add_of", return_value="magnet"):
             detail = run(cards.load_detail(1))
         self.assertEqual((detail.delivery, detail.card.direct_add, detail.card.can_grab_best), (None, "magnet", True))

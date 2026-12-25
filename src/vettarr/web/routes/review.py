@@ -52,10 +52,9 @@ async def review_page(
 @router.post("/review/{item_id}/{action}", response_class=HTMLResponse)
 async def act(request: Request, item_id: ItemId, action: str):
     if action == "grab":
-        stored = await actions.latest_search(item_id)
-        if stored is None or not stored.prowlarr_results or not stored.best_match_title:
+        result = await actions.grab_best(item_id)
+        if result is None:
             return HTMLResponse(NOTHING_STORED, status_code=422)
-        result = await actions.grab(item_id, stored.id, 0)
     else:
         result = await cards.act(action, item_id, request.app.state.posts)
     if result is None:
