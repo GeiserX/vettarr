@@ -8,11 +8,11 @@
     {% if card and card.download %}
     {% if card.download.status.value == 'error' %}
     <p class="notice notice-error"><span aria-hidden="true">&#10007;</span>
-        <span><strong>Not downloading.</strong> {{ card.failed or 'The download client did not take it.' }}
-        {% if card.can_grab %}Grab another release, or check{% else %}Check{% endif %} the download client under <a class="underline font-semibold" href="/setup#integrations">Integrations in Setup</a>.</span></p>
+        <span><strong>Not downloading.</strong> {{ card.failed or 'It was not taken.' }}
+        {% if card.can_grab %}Grab another release, or check{% else %}Check{% endif %} {{ card.download_goes_to }} under <a class="underline font-semibold" href="/setup#integrations">Integrations in Setup</a>.</span></p>
     {% else %}
-    <p class="text-sm"><strong>{{ card.download.status.value|capitalize }}</strong> · {{ card.progress }}%{% if card.download.category %} · category {{ card.download.category }}{% endif %}</p>
-    <progress class="progress" value="{{ card.progress }}" max="100" aria-label="Download progress">{{ card.progress }}%</progress>
+    <p class="text-sm"><strong>{{ card.download_line }}</strong>{% if card.progress is not none %} · {{ card.progress }}%{% endif %}{% if card.download.category %} · category {{ card.download.category }}{% endif %}</p>
+    {% if card.progress is not none %}<progress class="progress" value="{{ card.progress }}" max="100" aria-label="Download progress">{{ card.progress }}%</progress>{% endif %}
     {% endif %}
     {% endif %}
 </div>

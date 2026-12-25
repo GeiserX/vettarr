@@ -16,6 +16,7 @@ The value shapes are documented in ``vettarr.checker.policy``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -25,14 +26,16 @@ from typing import Any
 
 import httpx
 
-from vettarr import dryrun
+from vettarr import bencode, dryrun
 from vettarr.checker.book_client import BookVerdict
 from vettarr.checker.content_rules import identity_problem, identity_reason
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
+    META_CERTIFICATIONS,
     META_DUPLICATE,
     META_IDENTITY,
     META_NO_TITLE,
+    META_UNREAD,
     META_RELEASED_ON,
     applicable_rules,
     check_rule,
@@ -85,6 +88,7 @@ def title_signals(tmdb: TMDBResult | None, *, tmdb_on: bool = True, today: date 
         return {name: missing("no TMDB match") for name in TITLE_SIGNALS}
     return {
         "certification": dict(tmdb.certifications),
+        **({META_CERTIFICATIONS: dict(tmdb.all_certifications)} if tmdb.all_certifications else {}),
         "genre": [*tmdb.genre_ids, *tmdb.genres],
         # An empty keyword list is TMDB's silence, not a clean answer.
         "keyword": list(tmdb.keywords) if tmdb.keywords else missing("TMDB lists no keywords"),
@@ -157,7 +161,8 @@ def identity(tmdb: TMDBResult | None, item: Any) -> dict[str, Any] | None:
 
 # --- the release, from the post ----------------------------------------------
 
-_SIZE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB)\b", re.IGNORECASE)
+# A number is read from its first digit: trying each digit of a long run costs its square.
+_SIZE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB)\b", re.IGNORECASE)
 _SIZE_FACTOR = {"tb": 1024.0, "tib": 1024.0, "gb": 1.0, "gib": 1.0, "mb": 1 / 1024, "mib": 1 / 1024}
 _RESOLUTION = re.compile(r"\b(2160p|1080p|1080i|720p|576p|480p|4k|uhd)\b", re.IGNORECASE)
 _RELEASE_SOURCES = (
@@ -175,7 +180,7 @@ _RELEASE_HINT = re.compile(
     r"\b(?:2160p|1080p|720p|480p|web-?dl|web-?rip|blu-?ray|bdrip|remux|hdtv|x26[45]|h\.?26[45]|hevc)\b",
     re.IGNORECASE,
 )
-_FREELEECH = re.compile(r"(\d+)\s*%\s*free|\bfree-?leech\b", re.IGNORECASE)
+_FREELEECH = re.compile(r"(?<!\d)(\d+)\s*%\s*free|\bfree-?leech\b", re.IGNORECASE)
 _EPISODE = re.compile(r"\bS\d{1,2}\s*E\d{1,3}\b|\b\d{1,2}x\d{2}\b", re.IGNORECASE)
 _PACK = re.compile(r"\[PACK\]", re.IGNORECASE)
 _SEASON_NUMBER = re.compile(r"S(\d{1,2})", re.IGNORECASE)
@@ -517,56 +522,25 @@ def forget_kept() -> None:
     _kept.clear()
 
 
-def _bdecode(data: bytes, pos: int = 0) -> tuple[Any, int]:
-    """Decode one bencoded value. Raises ValueError on a malformed torrent."""
-    lead = data[pos:pos + 1]
-    if lead == b"i":
-        end = data.index(b"e", pos)
-        return int(data[pos + 1:end]), end + 1
-    if lead == b"l":
-        pos += 1
-        items = []
-        while data[pos:pos + 1] != b"e":
-            value, pos = _bdecode(data, pos)
-            items.append(value)
-        return items, pos + 1
-    if lead == b"d":
-        pos += 1
-        mapping = {}
-        while data[pos:pos + 1] != b"e":
-            key, pos = _bdecode(data, pos)
-            mapping[key], pos = _bdecode(data, pos)
-        return mapping, pos + 1
-    if lead.isdigit():
-        colon = data.index(b":", pos)
-        length = int(data[pos:colon])
-        start = colon + 1
-        if start + length > len(data):
-            raise ValueError("truncated string")
-        return data[start:start + length], start + length
-    raise ValueError("not bencode")
+def _torrent_files(data: bytes) -> list[str] | None:
+    """``torrent_files``, but a torrent over a limit raises ``bencode.TooLarge`` saying which."""
+    try:
+        meta = bencode.decode(data)
+    except bencode.TooLarge:
+        raise
+    except ValueError:
+        return None
+    # The file may be one a stranger posted: every shape is checked.
+    info = meta.get(b"info") if isinstance(meta, dict) else None
+    return bencode.file_names(info) if isinstance(info, dict) else None
 
 
 def torrent_files(data: bytes) -> list[str] | None:
     """The file names a .torrent holds; None when it cannot be read."""
     try:
-        meta, _ = _bdecode(data)
-        info = meta[b"info"]
-    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+        return _torrent_files(data)
+    except bencode.TooLarge:
         return None
-    # The file may be one a stranger posted: every shape is checked.
-    if not isinstance(info, dict):
-        return None
-    files = info.get(b"files")
-    if isinstance(files, list):
-        names = []
-        for entry in files:
-            path = entry.get(b"path") if isinstance(entry, dict) else None
-            if isinstance(path, list) and path and isinstance(path[-1], bytes):
-                names.append(path[-1].decode("utf-8", "replace"))
-        return names
-    name = info.get(b"name")
-    return [name.decode("utf-8", "replace")] if isinstance(name, bytes) else None
 
 
 def _extension(name: str) -> str | None:
@@ -848,6 +822,18 @@ def _read_before(item: Any) -> dict[str, Any] | None:
     return None
 
 
+async def _listed(data: bytes | None, which: str) -> dict[str, Any]:
+    """The file signals of a torrent, and ``META_UNREAD`` when it is over a limit."""
+    out: dict[str, Any] = {}
+    try:
+        names = await asyncio.to_thread(_torrent_files, data) if data else None
+    except bencode.TooLarge as exc:
+        names, out[META_UNREAD] = None, str(exc)
+    if names:
+        return file_signals(names)
+    return {**out, **{name: missing(f"{which} could not be read") for name in _TORRENT_SIGNALS}}
+
+
 async def _torrent_signals(item: Any, cfg: Any) -> dict[str, Any]:
     """File count and extensions from the item's own .torrent, else the one its post links to."""
     from vettarr import ingest
@@ -862,10 +848,7 @@ async def _torrent_signals(item: Any, cfg: Any) -> dict[str, Any]:
     own = ingest.direct_add_of(item, cfg)
     if own == "torrent file":
         data = ingest.own_torrent(item.id)
-        names = torrent_files(data) if data else None
-        if not names:
-            return {name: missing("the item's own torrent could not be read") for name in _TORRENT_SIGNALS}
-        return file_signals(names)
+        return await _listed(data, "the item's own torrent")
     if own == "magnet":
         return {name: missing("a magnet carries no file list") for name in _TORRENT_SIGNALS}
     links = list(getattr(item, "external_links", None) or [])
@@ -879,10 +862,7 @@ async def _torrent_signals(item: Any, cfg: Any) -> dict[str, Any]:
     if fetched is None and linked_not_fetched(links) is not None:
         # The tracker counts a fetch as a download, so a dry run did not fetch it.
         return {name: unavailable("dry_run", dryrun.NOT_FETCHED) for name in _TORRENT_SIGNALS}
-    names = torrent_files(fetched.data) if fetched else None
-    if not names:
-        return {name: missing("the linked torrent could not be read") for name in _TORRENT_SIGNALS}
-    return file_signals(names)
+    return await _listed(fetched.data if fetched else None, "the linked torrent")
 
 
 async def gather_signals(

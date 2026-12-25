@@ -12,6 +12,7 @@ from sqlalchemy import select, update
 
 from vettarr import delivery, dryrun, events, language
 from vettarr.checker.book_client import BookVerdict, check_book
+from vettarr.checker.folding import normalise, only_scripts_of
 from vettarr.checker.gather import context_signals, gather_signals, title_rule_hits
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
@@ -42,7 +43,7 @@ from vettarr.models import (
     MediaType,
     Recommendation,
 )
-from vettarr.parser.regex_parser import classify_non_media, parse_message
+from vettarr.parser.regex_parser import classify_non_media, drop_bracketed, parse_message
 from vettarr.searcher.qbittorrent_client import QBittorrentClient, category_for
 
 log = logging.getLogger(__name__)
@@ -63,8 +64,6 @@ RERUN_MAX_LOOPS = 50
 tmdb_client = TMDBClient()
 _qbt = QBittorrentClient()
 
-_PARENS = re.compile(r"\([^)]*\)")
-_BRACKETS = re.compile(r"\[[^\]]*\]")
 _QUOTES = re.compile(r'["""\'«»]')
 _YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 _QUALITY = re.compile(
@@ -74,9 +73,8 @@ _QUALITY = re.compile(
     r"epub|pdf|m4a|m4b|mp3|azw3?|mobi|cbr|cbz|mkv|avi|mp4)\b",
     re.IGNORECASE,
 )
-_AUTHOR_SEP = re.compile(r"\s+[-–—]\s+")
-_NON_ALNUM = re.compile(r"[^a-z0-9\s]")
-_MULTI_SPACE = re.compile(r"\s{2,}")
+# Read from the first space of a run: trying each one costs the square of its length.
+_AUTHOR_SEP = re.compile(r"(?<!\s)\s+[-–—]\s+")
 _FILE_EXT = re.compile(r"\.\w{2,4}$")
 
 _MIN_NORM_LEN = 6
@@ -147,8 +145,8 @@ def _without_edition(title: str) -> str:
 def normalize_title(title: str, media_type: MediaType | None = None) -> str:
     """Reduce a title to its core words for duplicate comparison."""
     t = _FILE_EXT.sub("", title)
-    t = _PARENS.sub(" ", t)
-    t = _BRACKETS.sub(" ", t)
+    t = drop_bracketed(t, "()", " ")
+    t = drop_bracketed(t, "[]", " ")
     t = _QUOTES.sub("", t)
     # Only strip at author/group separator for video types;
     # for books/music "Author - Title" is the full meaningful title
@@ -156,11 +154,7 @@ def normalize_title(title: str, media_type: MediaType | None = None) -> str:
         parts = _AUTHOR_SEP.split(t, maxsplit=1)
         t = parts[0]
     t = _YEAR.sub("", t)
-    t = _QUALITY.sub("", t)
-    t = unicodedata.normalize("NFD", t)
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    t = _NON_ALNUM.sub(" ", t.lower())
-    return _MULTI_SPACE.sub(" ", t).strip()
+    return normalise(_QUALITY.sub("", t))
 
 
 def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
@@ -172,6 +166,10 @@ def titles_match(a: str, b: str, media_type: MediaType | None = None) -> bool:
         # issue number and month are out of the way.
         a, b = _without_edition(a), _without_edition(b)
     na, nb = normalize_title(a, media_type), normalize_title(b, media_type)
+    # "Lumo" and "Lumo 架空の灯台" are one film: the second name says nothing about the first.
+    na, nb = only_scripts_of(na, [nb]), only_scripts_of(nb, [na])
+    if na and na == nb and not na.isascii():
+        return True  # A few signs are a whole title in some scripts.
     if not na or not nb or len(na) < _MIN_NORM_LEN or len(nb) < _MIN_NORM_LEN:
         return False
     if na == nb:

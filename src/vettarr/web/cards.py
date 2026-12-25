@@ -200,7 +200,7 @@ _STATUS = {
     _S.APPROVED: ("Approved, queued", "ok"),
     _S.SEARCHING: ("Searching", "ok"),
     _S.DOWNLOADING: ("Downloading", "ok"),
-    _S.COMPLETED: ("Downloaded", "ok"),
+    _S.COMPLETED: ("Completed", "ok"),
     _S.REJECTED: ("Rejected", "flag"),
     _S.IGNORED: ("Not media", "muted"),
     _S.CHECKING: ("Being checked", "muted"),
@@ -335,10 +335,23 @@ class Card:
 
     @property
     def progress(self) -> int | None:
-        """The download's progress in percent, while there is a download."""
-        if self.download is None:
+        """The download's progress in percent. None where nothing reports one: only a torrent's hash can be asked about."""
+        if self.download is None or not self.download.qbittorrent_hash:
             return None
         return max(0, min(100, round(float(self.download.progress or 0.0) * 100)))
+
+    @property
+    def download_done(self) -> bool:
+        return self.download is not None and self.download.status is DownloadStatus.COMPLETED
+
+    @property
+    def download_line(self) -> str:
+        """The download's state, in no more words than the app can vouch for."""
+        return _finished(self.download) if self.download_done else self.download.status.value.capitalize()
+
+    @property
+    def download_goes_to(self) -> str:
+        return delivery.LABELS.get(self.download.delivery_target, "the download client")
 
     @property
     def downloading(self) -> bool:
@@ -351,7 +364,7 @@ class Card:
         if self.item.status is _S.REJECTED:
             label = "Rejected by the policy" if self.rejected_by_policy else "Rejected by a person"
         elif self.downloading:
-            label = f"Downloading {self.progress}%"
+            label = "Downloading" if self.progress is None else f"Downloading {self.progress}%"
         return label, tone
 
     @property
@@ -360,11 +373,18 @@ class Card:
 
         Never an action's claim marker (``operation:...``): that is how the
         worker tells who holds an item, not a sentence.
+
+        A .torrent that was not read is said first, and for as long as the
+        item can be approved: a search clears the message, not the file.
         """
         message = str(self.item.error_message or "")
+        said = []
         if self.item.status in (_S.ERROR, _S.PARSE_FAILED) and message and not message.startswith("operation:"):
-            return message
-        return None
+            said.append(message)
+        unread = policy.unread_torrent(self.item.reasons)
+        if unread and unread not in said and self.item.status in REVIEWABLE_STATUSES:
+            said.insert(0, unread)
+        return " ".join(said) or None
 
     @property
     def outcome(self) -> str | None:
@@ -383,7 +403,7 @@ class Card:
         what the settings did, and the rest says what the policy found."""
         lines = []
         for reason in policy.legacy_reasons(self.item.reasons, self.item.auto_reasons):
-            if not reason.text:
+            if not reason.text or (reason.kind == policy.UNREAD and self.failed):
                 continue
             text = words.reason(reason.text)
             note = reason.kind if reason.rule and reason.kind != policy.RULE else ""
@@ -468,7 +488,7 @@ class Card:
         if status is _S.REJECTED and not self.rejected_by_policy:
             return "Rejected by a person. Nothing more to do."
         if status is _S.COMPLETED:
-            return "Downloaded. Nothing more to do."
+            return f"{_finished(self.download) if self.download_done else 'Completed'}. Nothing more to do."
         if status is _S.IGNORED:
             return "Not media, so it was never reviewed. Nothing more to do."
         return ""
@@ -513,6 +533,8 @@ class Card:
 
     @property
     def can_rerun(self) -> bool:
+        if policy.unread_torrent(self.item.reasons):
+            return False
         if self.item.status in (_S.PENDING_REVIEW, _S.AWAITING_DATA):
             return True
         # The policy's rejection of a request declined (or deleted) it there, for good.
@@ -621,6 +643,15 @@ def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
     return kind.replace("_", " ").capitalize()
 
 
+def _finished(download: Download) -> str:
+    """What a completed download row stands for, in no more words than the app can vouch for."""
+    if download.delivery_target == delivery.ABREQ:
+        return "Handed to its download client"
+    if not download.delivery_target and not download.qbittorrent_hash:
+        return "Assumed complete"
+    return "Download finished"
+
+
 def history(item: MediaItem, rows: Iterable[Any], download: Download | None) -> list[Moment]:
     """The item's events, between the dates the item itself records. Oldest first."""
     moments: list[tuple[datetime | None, str]] = [
@@ -634,7 +665,7 @@ def history(item: MediaItem, rows: Iterable[Any], download: Download | None) -> 
         moments.append((reviewed, "Rejected by a person" if item.status is _S.REJECTED else "Approved by a person"))
     if download is not None:
         moments.append((_utc(download.started_at), "Download started"))
-        moments.append((_utc(download.completed_at), "Download finished"))
+        moments.append((_utc(download.completed_at), _finished(download)))
     return [Moment(at, text) for at, text in sorted((m for m in moments if m[0] is not None), key=lambda m: m[0])]
 
 

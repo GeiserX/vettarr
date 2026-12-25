@@ -429,7 +429,8 @@ class CombinedRuleTests(unittest.TestCase):
             (("policy", "rules", 0), "rule g reads keyword but integrations.tmdb is not enabled; "
              "the rule sees missing data"),
             (("policy", "rules", 0, "all", 1, "not", "matches_any"),
-             "rule g points at the empty list 'empty'; it never hits"),
+             "rule g points at the empty list 'empty'; that check is never true, so the `not` around it holds for "
+             "every item whose data is in"),
         ])
 
     def test_the_commented_group_example_in_config_example_is_valid(self) -> None:
@@ -583,7 +584,7 @@ class ScopeConfigTests(unittest.TestCase):
         said = [(loc, message) for loc, message in warnings(cfg) if loc[:2] == ("policy", "scopes")]
         self.assertEqual(said, [
             (("policy", "scopes", 0, "when", "all", 1, "any_of"),
-             "scope kids points at the empty list 'kids'; it never applies"),
+             "scope kids points at the empty list 'kids'; that check is never true, so the `all` around it never holds"),
         ])
 
     def test_a_scope_that_leaves_a_type_with_no_rule_is_warned_about(self) -> None:

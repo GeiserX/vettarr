@@ -25,7 +25,7 @@ from test_web_foundation import HASH, WebCase
 
 from vettarr import events, ingest
 from vettarr.checker.policy import APPROVE, REVIEW, Impact
-from vettarr.config import loader
+from vettarr.config import loader, runtime
 from vettarr.config.schema import Config
 from vettarr.searcher import search_service
 from vettarr.web import configfile, connections, shell, ui
@@ -250,6 +250,10 @@ class ConfigCase(WebCase):
         self.addCleanup(patched.stop)
         if not self.READONLY:
             os.environ.pop("CONFIG_READONLY", None)
+        # What a request reads through get_config() is this test's file, and no later test's.
+        cached = mock.patch.object(runtime, "_config", None)
+        cached.start()
+        self.addCleanup(cached.stop)
         self.running = Config()
         if self.CONFIG is not None:
             self.path.write_text(
@@ -295,7 +299,7 @@ class ConfigFileTests(ConfigCase):
         doc = state.candidate()
         configfile.put(doc["policy"], "auto_approve", "on")
         configfile.put(doc["web"], "port", 4851)
-        text, config, errors = configfile.validate(doc)
+        text, config, errors = configfile.validate(state, doc)
         self.assertEqual((config.web.port, errors), (4851, {}))
         configfile.write(state, text)
         written = self.path.read_text()
@@ -315,10 +319,11 @@ class ConfigFileTests(ConfigCase):
         self.assertEqual(loader.dump(doc), loader.dump(state.doc))
 
     def test_an_error_comes_back_under_the_path_of_its_setting(self) -> None:
-        doc = configfile.load().candidate()
+        state = configfile.load()
+        doc = state.candidate()
         doc["web"]["port"] = 0
         doc["policy"]["rules"][1]["at_least"] = "awful"
-        _text, config, errors = configfile.validate(doc)
+        _text, config, errors = configfile.validate(state, doc)
         self.assertIsNone(config)
         self.assertEqual(set(errors), {"web.port", "policy.rules[1]"})
         self.assertIn("severity is one of", errors["policy.rules[1]"])
@@ -357,11 +362,12 @@ class ConfigFileTests(ConfigCase):
         self.assertTrue(configfile.load().pending)
 
     def test_a_field_error_is_a_sentence_not_the_schema_s_pattern(self) -> None:
-        doc = configfile.load().candidate()
+        state = configfile.load()
+        doc = state.candidate()
         doc["integrations"]["prowlarr"]["url"] = "notaurl"
         doc["telegram"]["api_id"] = "abc"
         doc["sources"][0]["key"] = "Not A Key"
-        _text, _config, errors = configfile.validate(doc)
+        _text, _config, errors = configfile.validate(state, doc)
         self.assertEqual(errors["integrations.prowlarr.url"], "An address starts with http:// or https:// and names a host.")
         self.assertEqual(errors["telegram.api_id"], "A whole number goes here.")
         self.assertEqual(errors["sources[0].key"], "Lowercase letters, digits, - and _ only, starting with a letter or a digit.")
@@ -390,7 +396,7 @@ class CommentedFileTests(ConfigCase):
         state = configfile.load()
         doc = state.candidate()
         configfile.put(doc["web"], "port", 4851)
-        text, config, errors = configfile.validate(doc)
+        text, config, errors = configfile.validate(state, doc)
         self.assertEqual((config.web.port, errors), (4851, {}))
         with mock.patch.object(loader, "dump", side_effect=AssertionError("written from the document again")):
             configfile.write(state, text)
@@ -1763,6 +1769,17 @@ class TestParseTests(ConfigCase):
                       self.parse("https://instagram.com/p/abc"))
         self.assertIn("Paste a post first.", self.parse("   "))
 
+    def test_a_text_longer_than_any_post_is_not_read(self) -> None:
+        limit = setup_routes.POST_LIMIT
+        with mock.patch.object(setup_routes, "read_post", wraps=setup_routes.read_post) as read:
+            self.assertIn("No format reads", self.parse("a" * limit))
+            self.assertEqual(read.call_count, 1)
+            self.assertIn(f"That is longer than any post: {limit} characters at most.", self.parse("a" * (limit + 1)))
+            data = {"op": ["test"], "kind": ["card"], "sample": ["a" * (limit + 1)]}
+            resp = self.post("/setup/formats/card", data=data, headers=HTMX)
+            self.assertIn(f"That is longer than any post: {limit} characters at most.", resp.text)
+            self.assertEqual(read.call_count, 1)
+
     def test_the_page_has_the_box_with_the_sources_to_choose_from(self) -> None:
         page = self.get("/setup").text
         self.assertIn('<label class="label" for="parse-text">The post</label>', page)
@@ -1883,6 +1900,15 @@ class ProviderTests(ConfigCase):
         self.assertIn("northwind.example\tFALSE\t/\tFALSE\t0\ttheme\tdark\n", written)
         self.unchanged()
 
+    def test_the_cookie_file_is_readable_by_its_owner_only(self) -> None:
+        path = self.cookies / "northwind.txt"
+        for before in (None, 0o644):
+            with self.subTest(before=before), mock.patch.object(search_service, "get_trackers", return_value=[]):
+                if before is not None:
+                    path.chmod(before)
+                self.post("/settings/cookies/northwind", data={"cookies_json": '[{"name": "a", "value": "b"}]'})
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
     def test_saved_cookies_are_tried_once_against_the_tracker(self) -> None:
         for live, line in ((True, "Works: Cookies saved, and the tracker accepts them."),
                            (False, "Note: Cookies saved, but the tracker does not accept them.")):
@@ -1939,9 +1965,9 @@ class BlockTests(ConfigCase):
         )
 
     def test_an_integration_is_saved_and_an_empty_secret_field_keeps_the_secret(self) -> None:
-        resp = self.save("integrations.prowlarr", url="http://prowlarr.lan:9696")
+        resp = self.save("integrations.prowlarr", url="http://prowlarr:9696/base")
         self.assertEqual(resp.headers["HX-Redirect"], self.saved("integrations"))
-        self.assertEqual(self.written("integrations.prowlarr"), {"url": "http://prowlarr.lan:9696", "api_key": PROWLARR_VALUE})
+        self.assertEqual(self.written("integrations.prowlarr"), {"url": "http://prowlarr:9696/base", "api_key": PROWLARR_VALUE})
         self.save("integrations.prowlarr", api_key=NEW_VALUE)
         self.assertEqual(self.written("integrations.prowlarr")["api_key"], NEW_VALUE)
         self.assertNotIn(NEW_VALUE, self.get("/setup").text)
@@ -2040,7 +2066,7 @@ class BlockTests(ConfigCase):
 
     def test_the_web_block_says_how_people_sign_in(self) -> None:
         read = text_of(self.get("/setup").text)
-        self.assertIn("Sign-in ✗ none: anyone who reaches the port can approve and reject", read)
+        self.assertIn("Sign-in ✗ none: anyone who reaches the port can approve, reject and change the settings", read)
         self.assertIn("vettarr web hash-password prints the line for web.auth.password_hash", read)
 
     def test_telegram_takes_reviewers_as_numbers_and_a_numeric_api_id(self) -> None:
@@ -2061,6 +2087,188 @@ class BlockTests(ConfigCase):
     def test_an_unknown_block_is_a_404(self) -> None:
         self.assertEqual(self.post("/setup/block/policy", data={}).status_code, 404)
         self.assertEqual(self.post("/setup/block/integrations.imdb_guide/test").status_code, 404)
+
+
+#: Every block that sends a stored secret to an address of its own, and the secret's field.
+ADDRESSED = {
+    "prowlarr": "api_key", "qbittorrent": "password", "jellyfin": "api_key", "radarr": "api_key",
+    "sonarr": "api_key", "seerr": "api_key", "abreq": "api_key",
+}
+MOVED = "Address changed: enter this again to send it to the new address, or clear it."
+
+
+class MovedAddressTests(ConfigCase):
+    """A stored secret goes to the address it was entered for, and nowhere else."""
+
+    CONFIG = CONFIG[:CONFIG.index("integrations:\n")] + "integrations:\n" + "".join(
+        f"  {name}:\n    url: http://service.example:8080\n    {field}: PROWLARR\n" for name, field in ADDRESSED.items()
+    )
+
+    save, block, written = BlockTests.save, BlockTests.block, BlockTests.written
+
+    def rewrite(self, integrations: str) -> None:
+        self.before = self.before[:self.before.index("integrations:\n")] + "integrations:\n" + integrations
+        self.path.write_text(self.before)
+
+    def assert_refused(self, resp, name: str, message: str) -> None:
+        field = f"integrations-{name}-{ADDRESSED[name]}"
+        self.assertNotIn("HX-Redirect", resp.headers)
+        self.assertIn('aria-invalid="true"', tag(resp.text, field))
+        self.assertIn(message, text_of(resp.text))
+        self.assertNotIn(PROWLARR_VALUE, resp.text)
+        self.unchanged()
+
+    def test_the_blocks_covered_are_all_that_have_an_address_and_a_secret(self) -> None:
+        found = {
+            path.rpartition(".")[2] for path, block in setup_routes.BLOCKS.items()
+            if any(f.kind == "url" for f in block.fields) and any(f.kind == "secret" for f in block.fields)
+        }
+        self.assertEqual(found, set(ADDRESSED))
+
+    def test_a_new_address_does_not_take_the_stored_secret_along(self) -> None:
+        for name in ADDRESSED:
+            with self.subTest(name=name):
+                url = "http://elsewhere.example:8080"
+                resp = self.save(f"integrations.{name}", url=url)
+                self.assert_refused(resp, name, MOVED)
+                self.assertIn(f'value="{url}"', tag(resp.text, f"integrations-{name}-url"))
+                self.assertIn(f'name="{ADDRESSED[name]}-clear"', resp.text)
+                self.assertNotIn("Leave empty to keep it", tag(resp.text, f"integrations-{name}-{ADDRESSED[name]}"))
+                plain = self.save(f"integrations.{name}", headers={}, url=url)
+                self.assertEqual(plain.status_code, 422)
+                self.assert_refused(plain, name, MOVED)
+
+    def test_scheme_host_and_port_each_count_and_so_does_what_cannot_be_read(self) -> None:
+        for url in ("https://service.example:8080", "http://service.example", "http://service.example:8081",
+                    "http://service.example.:8080", "http://service.example:8080@elsewhere.example",
+                    "http://elsewhere.example\\@service.example:8080", "http://service.example:99999",
+                    "http://service.example:0", "http://service.example:8080/${TMDB_KEY}"):
+            with self.subTest(url=url):
+                resp = self.save("integrations.radarr", url=url)
+                self.assertNotIn("HX-Redirect", resp.headers)
+                self.unchanged()
+
+    def test_the_same_address_written_otherwise_keeps_the_secret(self) -> None:
+        self.rewrite("  radarr:\n    url: http://service.example\n    api_key: " + PROWLARR_VALUE + "\n")
+        for url in ("http://service.example/radarr", "HTTP://Service.Example:80/", "http://service.example:80"):
+            with self.subTest(url=url):
+                # The schema wants the scheme in lower case; the comparison does not mind.
+                self.assertEqual(setup_routes._origin(url), ("http", "service.example", 80))
+        self.assertEqual(setup_routes._origin("http://service.example:0"), ("http", "service.example", 0))
+        self.assertIn("HX-Redirect", self.save("integrations.radarr", url="http://Service.Example:80/radarr").headers)
+        self.assertEqual(
+            self.written("integrations.radarr"),
+            {"url": "http://Service.Example:80/radarr", "api_key": PROWLARR_VALUE},
+        )
+        self.assertIn("HX-Redirect", self.save("integrations.radarr", root_folder="/films").headers)
+
+    def test_a_secret_entered_again_or_cleared_moves(self) -> None:
+        url = "http://elsewhere.example:8080"
+        self.assertIn("HX-Redirect", self.save("integrations.radarr", url=url, api_key=NEW_VALUE).headers)
+        self.assertEqual(self.written("integrations.radarr"), {"url": url, "api_key": NEW_VALUE})
+        # The box to clear it is offered once it is needed, and never ticked by the page itself.
+        self.assertNotIn("password-clear", self.block("integrations.qbittorrent"))
+        self.assertNotIn("checked", tag(self.save("integrations.qbittorrent", url=url).text, "integrations-qbittorrent-password-clear"))
+        resp = self.save("integrations.qbittorrent", url=url, **{"password-clear": "1"})
+        self.assertIn("HX-Redirect", resp.headers)
+        self.assertEqual(self.written("integrations.qbittorrent"), {"url": url})
+        # No stored secret: it moves freely.
+        self.assertIn("HX-Redirect", self.save("integrations.qbittorrent", url="http://third.example").headers)
+
+    def test_no_series_of_saves_gets_round_it(self) -> None:
+        # Off, or with the address taken out first, the secret is still the one stored for the old address.
+        self.assert_refused(self.save("integrations.radarr", enabled=None, url="http://elsewhere.example"), "radarr", MOVED)
+        self.assertIn("HX-Redirect", self.save("integrations.radarr", enabled=None, url="").headers)
+        self.before = self.path.read_text()
+        self.assert_refused(self.save("integrations.radarr", enabled="1", url="http://elsewhere.example"), "radarr", MOVED)
+
+    def test_a_secret_from_the_environment_moves_in_the_file_only(self) -> None:
+        self.rewrite("  radarr:\n    url: http://service.example\n    api_key: ${TMDB_KEY}\n")
+        said = "Address changed: edit config.yaml to move an integration whose secret comes from ${TMDB_KEY}."
+        url = "http://elsewhere.example"
+        self.assert_refused(self.save("integrations.radarr", url=url), "radarr", said)
+        # Typing the reference is not entering the secret: whoever does need not know it.
+        self.assert_refused(self.save("integrations.radarr", url=url, api_key="${TMDB_KEY}"), "radarr", said)
+        self.assertIn("HX-Redirect", self.save("integrations.radarr", url=url, api_key=NEW_VALUE).headers)
+
+    def test_an_address_from_the_environment_is_compared_as_it_resolves(self) -> None:
+        with mock.patch.dict(os.environ, {"RADARR_AT": "http://service.example"}):
+            self.rewrite("  radarr:\n    enabled: false\n    url: ${RADARR_AT}\n    api_key: " + PROWLARR_VALUE + "\n")
+            self.assertIn("HX-Redirect", self.save("integrations.radarr", enabled="1").headers)
+            self.before = self.path.read_text()
+            self.assert_refused(self.save("integrations.radarr", url="http://elsewhere.example"), "radarr", MOVED)
+            self.assertIn("HX-Redirect", self.save("integrations.radarr", url="http://service.example/x").headers)
+
+    def test_an_integration_that_is_off_is_turned_on_at_the_address_its_variable_names(self) -> None:
+        self.rewrite("  radarr:\n    enabled: false\n    url: http://service.example/${RADARR_BASE}\n    api_key: "
+                     + PROWLARR_VALUE + "\n")
+        with mock.patch.dict(os.environ, {"RADARR_BASE": "radarr"}):
+            self.assert_refused(self.save("integrations.radarr", enabled="1", url="http://elsewhere.example"), "radarr", MOVED)
+            resp = self.save("integrations.radarr", enabled="1", url="http://service.example/radarr")
+        self.assertIn("HX-Redirect", resp.headers)
+        self.assertEqual(self.written("integrations.radarr")["api_key"], PROWLARR_VALUE)
+
+    def test_an_address_whose_variable_is_not_set_is_no_address(self) -> None:
+        self.rewrite("  radarr:\n    enabled: false\n    url: http://service.example/${NO_SUCH_VARIABLE}\n    api_key: "
+                     + PROWLARR_VALUE + "\n")
+        self.assert_refused(self.save("integrations.radarr", enabled="1", url="http://service.example/"), "radarr", MOVED)
+
+    def test_test_connection_ignores_what_the_form_holds(self) -> None:
+        result = connections.Result(True, "Connected.")
+        with mock.patch.object(connections, "test", mock.AsyncMock(return_value=result)) as test:
+            self.post("/setup/block/integrations.radarr/test", data={"url": "http://elsewhere.example"}, headers=HTMX)
+        self.assertEqual(test.await_args.args[1].integrations.radarr.url, "http://service.example:8080")
+
+
+class TypedReferenceTests(ConfigCase):
+    """``${VAR}`` is written in the file only: typed in a page, it would hand out any variable of the container."""
+
+    save, block, written = BlockTests.save, BlockTests.block, BlockTests.written
+
+    def assert_refused(self, resp) -> None:
+        self.assertNotIn("HX-Redirect", resp.headers)
+        self.assertIn(configfile.TYPED_REFERENCE, text_of(resp.text))
+        self.assertNotIn(TMDB_VALUE, resp.text)
+        self.unchanged()
+
+    def test_no_integration_takes_one(self) -> None:
+        url = "http://elsewhere.example"
+        self.path.write_text(self.before[:self.before.index("integrations:\n")] + "web:\n  port: 4850\n")
+        self.before = self.path.read_text()
+        for name, field in ADDRESSED.items():
+            for values in ({"url": url, field: "${TMDB_KEY}"}, {"url": url + "/${TMDB_KEY}"},
+                           {"url": url, field: "a-${TMDB_KEY}-z"}, {"enabled": None, "url": url, field: "${TMDB_KEY}"}):
+                with self.subTest(name=name, values=values):
+                    self.assert_refused(self.save(f"integrations.{name}", **values))
+        plain = self.save("integrations.jellyfin", headers={}, url=url, api_key="${TMDB_KEY}")
+        self.assertEqual(plain.status_code, 422)
+        self.assert_refused(plain)
+
+    def test_a_variable_that_is_not_set_is_answered_the_same(self) -> None:
+        """Otherwise the answer says which variables the container has."""
+        for name in ("TMDB_KEY", "NO_SUCH_VARIABLE"):
+            with self.subTest(name=name):
+                resp = self.save("integrations.jellyfin", url="http://elsewhere.example", api_key=f"${{{name}}}")
+                self.assert_refused(resp)
+
+    def test_the_field_that_has_one_keeps_it_and_takes_no_other(self) -> None:
+        self.assertIn("HX-Redirect", self.save("integrations.tmdb", api_key="${TMDB_KEY}", language="es-ES").headers)
+        self.assertEqual(self.written("integrations.tmdb"), {"api_key": "${TMDB_KEY}", "language": "es-ES"})
+        self.before = self.path.read_text()
+        self.assert_refused(self.save("integrations.tmdb", api_key="${TG_TOKEN}"))
+
+    def test_an_escaped_one_is_text(self) -> None:
+        resp = self.save("integrations.jellyfin", url="http://jellyfin:8096", api_key="$${TMDB_KEY}")
+        self.assertIn("HX-Redirect", resp.headers)
+        self.assertEqual(self.file().integrations.jellyfin.api_key.get_secret_value(), "${TMDB_KEY}")
+
+    def test_no_other_form_takes_one(self) -> None:
+        source = self.form("/setup", "/setup/sources", lambda d: d["original"] == ["films"])
+        self.assert_refused(self.post("/setup/sources", data={**source, "chat": ["${TMDB_KEY}"]}, headers=HTMX))
+        words = self.form("/setup", "/setup/formats/card")
+        self.assert_refused(self.post("/setup/formats/card", data={**words, "fields.title": ["${TMDB_KEY}"]}, headers=HTMX))
+        policy = self.form("/policy", "/policy")
+        self.assert_refused(self.post("/policy", data={**policy, "list-0-words": ["list-a-word\n${TMDB_KEY}"]}, headers=HTMX))
 
 
 class ConnectionTests(ConfigCase):

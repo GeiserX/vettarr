@@ -440,6 +440,10 @@ class EnvCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(dryrun.ENV, None)
+        # What get_config() resolves under this test's DRY_RUN is no later test's.
+        cached = mock.patch.object(runtime, "_config", None)
+        cached.start()
+        self.addCleanup(cached.stop)
         drain()
         self.addCleanup(drain)
 

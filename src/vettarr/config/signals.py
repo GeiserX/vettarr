@@ -142,3 +142,26 @@ GROUP_NEEDS: dict[str, str] = {
     "title": "tmdb",
     "parents_guide": "imdb_guide",
 }
+
+
+# Rating scales, mildest first, for `certification: {at_least: CC:rating}`.
+# A country not here, or a rating not on its scale, cannot be ordered, and
+# the rule then counts as missing data for that item.
+CERTIFICATION_SCALES: dict[str, tuple[str, ...]] = {
+    "US": ("G", "TV-Y", "TV-Y7", "TV-G", "PG", "TV-PG", "PG-13", "TV-14", "R", "TV-MA", "NC-17", "X"),
+    "GB": ("U", "PG", "12A", "12", "15", "18", "R18"),
+    "ES": ("A", "APTA", "TP", "7", "10", "12", "13", "16", "18", "X"),
+    "DE": ("0", "6", "12", "16", "18"),
+    "FR": ("U", "TP", "10", "12", "16", "18"),
+    "IT": ("T", "6+", "14+", "18+"),
+    "NL": ("AL", "6", "9", "12", "14", "16", "18"),
+    "BR": ("L", "10", "12", "14", "16", "18"),
+    "CA": ("G", "PG", "14A", "18A", "R", "A"),
+    "AU": ("G", "PG", "M", "MA15+", "R18+", "X18+"),
+}
+
+
+def certification_rank(country: str, rating: str) -> int | None:
+    """Where a rating stands on its country's scale, 0 the mildest; None when it cannot be ordered."""
+    scale = [name.upper() for name in CERTIFICATION_SCALES.get(country.upper(), ())]
+    return scale.index(rating.upper()) if rating.upper() in scale else None

@@ -143,6 +143,22 @@ The suite runs without a database or a browser:
 .venv/bin/python -m unittest discover -s tests
 ```
 
+CI runs it with [`scripts/run_tests.py`](../scripts/run_tests.py), which is quicker: one process per module, four at a time (`-j`). It fails when a module fails, runs no test or takes longer than five minutes. Name modules to run only those:
+
+```sh
+.venv/bin/python scripts/run_tests.py -j 4
+.venv/bin/python scripts/run_tests.py test_wiring test_pipeline_auto_approve
+```
+
+The tests that need a real Postgres skip unless `MIGRATION_TEST_DSN` names a server. A server that does not answer is an error, not a skip. They create their own schemas and one database, and drop them again, so do not run them twice at once on the same server. With the container from step 1:
+
+```sh
+MIGRATION_TEST_DSN=postgresql://vettarr:vettarr@127.0.0.1:5439/vettarr \
+  .venv/bin/python scripts/run_tests.py --no-skips
+```
+
+`--no-skips` fails on any skipped test. CI uses it, so a test that loses its database there turns the run red.
+
 [`tests/test_web_foundation.py`](../tests/test_web_foundation.py) drives the app through Starlette's test client. Its `WebCase` builds an app on any `web` block and replaces the banner's database read and what the item pages read (`self.load_inbox`, `self.load_detail` and the rest: set `return_value` to what a page should find). Start a page's tests from it. [`tests/test_web_inbox.py`](../tests/test_web_inbox.py) builds its items from the demo seed.
 
 Because the pages' tests replace the readers, they never run a query. [`tests/test_web_readers.py`](../tests/test_web_readers.py) does: it creates the models' tables in an in-memory SQLite database and asks `load_inbox`, `load_rows`, `load_detail`, `load_download` and `load_review` what a page asks them (paging, order, counts under the filters, which search and download belong to which item, the place in the Review queue). When you add a query to `web/cards.py`, add its test there.

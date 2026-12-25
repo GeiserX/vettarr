@@ -26,6 +26,7 @@ from vettarr.bot.keyboards import (
     review_keyboard,
     torrent_keyboard,
 )
+from vettarr.checker.policy import unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
@@ -126,7 +127,13 @@ _AUTO_LABELS = {
 
 
 def _auto_decision_line(item: MediaItem) -> str | None:
-    """One line saying what the policy decided about this item, and why."""
+    """One line saying what the policy decided about this item, and why.
+
+    Or that nothing did, because its .torrent was not read.
+    """
+    unread = unread_torrent(item.reasons)
+    if unread:
+        return f"\n\u26a0\ufe0f {_h(unread)}"
     if item.auto_decision is None:
         return None
     label = _AUTO_LABELS.get(item.auto_decision, item.auto_decision.value)

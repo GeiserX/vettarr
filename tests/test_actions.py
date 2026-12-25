@@ -89,6 +89,8 @@ def _value(expr, row):
     if isinstance(expr, Null):
         return None
     if isinstance(expr, Column):
+        if isinstance(row, dict):
+            row = row[expr.table.name]
         return getattr(row, expr.key)
     raise NotImplementedError(f"cannot evaluate {type(expr).__name__}: {expr}")
 
@@ -111,6 +113,8 @@ def _matches(criterion, row) -> bool:
             return left is right
         if op is operators.is_not:
             return left is not right
+        if op is operators.is_not_distinct_from:
+            return left == right
         if left is None or right is None:
             return False
         return bool(op(left, right))
@@ -132,8 +136,9 @@ class _Scalars:
 
 
 class _Result:
-    def __init__(self, rows):
+    def __init__(self, rows, rowcount=None):
         self._rows = list(rows)
+        self.rowcount = len(self._rows) if rowcount is None else rowcount
 
     def all(self):
         return list(self._rows)
@@ -178,11 +183,17 @@ class FakeSession:
     def __init__(self, store: Store):
         self.store = store
         self.pending = []
+        self.uncommitted = []
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *exc):
+        # Closing without a commit rolls back, as the real session does.
+        for row, key, before in reversed(self.uncommitted):
+            setattr(row, key, before)
+        self.uncommitted.clear()
+        self.pending.clear()
         return False
 
     async def get(self, cls, ident, **_kwargs):
@@ -198,6 +209,7 @@ class FakeSession:
 
     async def commit(self):
         await self.flush()
+        self.uncommitted.clear()
 
     async def execute(self, statement):
         self.store.statements.append(statement)
@@ -214,9 +226,10 @@ class FakeSession:
         for row in hit:
             for column, value in statement._values.items():
                 key = column if isinstance(column, str) else column.key
+                self.uncommitted.append((row, key, getattr(row, key)))
                 setattr(row, key, value.effective_value if isinstance(value, BindParameter) else value)
         if not statement._returning:
-            return _Result([])
+            return _Result([], rowcount=len(hit))
         keys = [c.key for c in statement._returning]
         Row = namedtuple("Row", keys)
         return _Result([Row(*(getattr(r, k) for k in keys)) for r in hit])
@@ -224,6 +237,20 @@ class FakeSession:
     def _select(self, statement):
         described = statement.column_descriptions
         entity = described[0]["entity"]
+        if entity is Download and statement._setup_joins:
+            # Recovery checks both status columns, even though they have the same name.
+            [(target, on, _, _)] = statement._setup_joins
+            assert target.name == MediaItem.__tablename__
+            found = []
+            for dl in self.store.all(Download):
+                item = self.store.rows[MediaItem].get(dl.media_item_id)
+                pair = {Download.__tablename__: dl, MediaItem.__tablename__: item}
+                if item and _matches(on, pair) and _matches(statement.whereclause, pair):
+                    found.append(tuple(
+                        dl if d["expr"] is Download else getattr(pair[d["entity"].__tablename__], d["name"])
+                        for d in described
+                    ))
+            return _Result(found)
         rows = [
             row for row in self.store.rows[entity].values()
             if statement.whereclause is None or _matches(statement.whereclause, row)

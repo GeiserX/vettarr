@@ -54,10 +54,12 @@ A signal snapshot is a JSON-ready mapping, signal name to value:
 - ``{"missing": "why"}`` or no key at all: the data is not in
 - ``{"unavailable": "<integration>"}``: the integration that feeds it is off
 
-plus four keys starting with ``_`` that are not signals: ``_duplicate``
+plus five keys starting with ``_`` that are not signals: ``_duplicate``
 (what this item duplicates), ``_identity`` (``{"ok": bool, "text": str}``,
-whether the TMDB match is the title), ``_no_title`` and ``_released_on``
-(the first day anyone could watch it).
+whether the TMDB match is the title), ``_no_title``, ``_released_on``
+(the first day anyone could watch it) and ``_certifications``
+(``{"US": ["R", "PG-13"], ...}``, every rating a country lists, where
+``certification`` holds the strictest; the rules read them all).
 """
 
 from __future__ import annotations
@@ -65,15 +67,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from vettarr.checker import folding
 from vettarr.checker.content_rules import IDENTITY_UNCONFIRMED
 from vettarr.config.schema import Condition, Policy, Rule, Scope, TypePolicy
-from vettarr.config.signals import MEDIA_TYPES, RESOLUTIONS, SEVERITIES, SIGNALS
+from vettarr.config.signals import MEDIA_TYPES, RESOLUTIONS, SEVERITIES, SIGNALS, certification_rank
 
 APPROVE = "approve"
 REVIEW = "review"
@@ -84,7 +86,8 @@ OUTCOMES = (APPROVE, REVIEW, REJECT, WAIT)
 # Reason kinds. `rule` is a rule that hit; `missing` and `unavailable` a rule
 # that could not be checked; `clear` what an approval rested on; `scope` the
 # scope a decision was made under, always the last reason; `legacy` a reason
-# written before reasons were structured.
+# written before reasons were structured; `unread` a .torrent too large to
+# check, found at intake or while deciding.
 RULE = "rule"
 MISSING = "missing"
 UNAVAILABLE = "unavailable"
@@ -98,6 +101,7 @@ EXPIRED = "expired"
 CLEAR = "clear"
 SCOPE = "scope"
 LEGACY = "legacy"
+UNREAD = "unread"
 
 # Reasons a review came from the settings, not from anything found about the
 # item. The backlog re-run re-decides exactly these.
@@ -106,8 +110,12 @@ SETTINGS_KINDS = frozenset({SETTING, SHADOW, TYPE})
 META_DUPLICATE = "_duplicate"
 META_IDENTITY = "_identity"
 META_NO_TITLE = "_no_title"
+#: Why the .torrent this item downloads was not read, when it is over a limit.
+META_UNREAD = "_unread"
 #: The first day anyone could watch the title, ``YYYY-MM-DD`` (TMDB).
 META_RELEASED_ON = "_released_on"
+#: Country -> every distinct rating TMDB lists for it.
+META_CERTIFICATIONS = "_certifications"
 
 AUTO_APPROVE_OFF = "auto-approval is switched off"
 # How the reason of a decision made under a scope starts; the scope's id follows.
@@ -120,26 +128,10 @@ LEGACY_NOT_IN_TYPE_LIST = " is not in the auto-approve list"
 # the matched TMDB record, so a wrong match answers them for another title.
 _TMDB_RECORD_SIGNALS = frozenset({"status", "episode_count", "in_library"})
 # Reasons that say something was found about the item itself.
-_FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY})
+_FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY, UNREAD})
 
 _SEVERITY_RANK = {name: n for n, name in enumerate(SEVERITIES)}
 _RESOLUTION_RANK = {name: n for n, name in enumerate(RESOLUTIONS)}
-
-# Rating scales, mildest first, for `certification: {at_least: CC:rating}`.
-# A country not here, or a rating not on its scale, cannot be ordered, and
-# the rule then counts as missing data for that item.
-CERTIFICATION_SCALES: dict[str, tuple[str, ...]] = {
-    "US": ("G", "TV-Y", "TV-Y7", "TV-G", "PG", "TV-PG", "PG-13", "TV-14", "R", "TV-MA", "NC-17", "X"),
-    "GB": ("U", "PG", "12A", "12", "15", "18", "R18"),
-    "ES": ("A", "APTA", "TP", "7", "10", "12", "13", "16", "18", "X"),
-    "DE": ("0", "6", "12", "16", "18"),
-    "FR": ("U", "TP", "10", "12", "16", "18"),
-    "IT": ("T", "6+", "14+", "18+"),
-    "NL": ("AL", "6", "9", "12", "14", "16", "18"),
-    "BR": ("L", "10", "12", "14", "16", "18"),
-    "CA": ("G", "PG", "14A", "18A", "R", "A"),
-    "AU": ("G", "PG", "M", "MA15+", "R18+", "X18+"),
-}
 
 
 @dataclass(frozen=True)
@@ -208,6 +200,21 @@ def legacy_reasons(reasons: Any, auto_reasons: Iterable[str] | None) -> list[Rea
     return out
 
 
+def unread_reason(why: str) -> Reason:
+    """The reason that keeps an item from the policy from now on (``unread_torrent``)."""
+    return Reason(UNREAD, None, f"The .torrent was not read: {why}. Nothing in it was checked.")
+
+
+def unread_torrent(reasons: Any) -> str | None:
+    """Why the item's ``.torrent`` was not read, when it was not.
+
+    Such an item is a person's alone: what the policy would decide it on is
+    the name its sender gave the file. The reason stays on the row whatever
+    its status and ``error_message`` become.
+    """
+    return next((r.text for r in legacy_reasons(reasons, None) if r.kind == UNREAD), None)
+
+
 def unavailable(integration: str, why: str | None = None) -> dict[str, str]:
     """The integration that feeds a signal is off; ``why`` says so in other words when it is not a setting."""
     return {"unavailable": integration, **({"why": why} if why else {})}
@@ -221,11 +228,8 @@ def missing(why: str) -> dict[str, str]:
 
 
 def fold(text: Any) -> str:
-    """Lowercase, accent-free, punctuation as spaces, single-spaced."""
-    t = unicodedata.normalize("NFD", str(text))
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn").lower()
-    t = re.sub(r"[^a-z0-9+:.\s-]", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    """A term as ``any_of`` and ``none_of`` compare it: "" when nothing in it can be read."""
+    return folding.fold(text, keep="+:.-")
 
 
 def _words(value: Any, lists: Mapping[str, list[str]]) -> list[str]:
@@ -235,8 +239,12 @@ def _words(value: Any, lists: Mapping[str, list[str]]) -> list[str]:
 
 
 def _loose(text: Any) -> str:
-    """``fold`` with every punctuation mark a space: "sea-monster" reads "sea monster"."""
-    return re.sub(r"\s+", " ", re.sub(r"[+:.\-]", " ", fold(text))).strip()
+    """``fold`` with every punctuation mark a space: "sea-monster" reads "sea monster".
+
+    A run of Latin letters and digits is a word of its own, also right beside
+    another script: "SF映画" reads "sf 映画".
+    """
+    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+|\\d+)", r" \1 ", folding.fold(text)).split())
 
 
 def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
@@ -244,7 +252,7 @@ def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
     ordered = sorted({_loose(w) for w in words if _loose(w)}, key=len, reverse=True)
     if not ordered:
         return None
-    return re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in ordered) + r")(?![a-z0-9])")
+    return re.compile(r"(?<!\S)(?:" + "|".join(re.escape(w) for w in ordered) + r")(?!\S)")
 
 
 def _share(breakdown: Mapping[str, Any] | None, threshold: str, above: bool) -> float | None:
@@ -261,15 +269,6 @@ def _share(breakdown: Mapping[str, Any] | None, threshold: str, above: bool) -> 
         if (rank >= line) if above else (rank <= line):
             inside += votes
     return inside / total if total > 0 else None
-
-
-def _cert_rank(country: str, rating: str) -> int | None:
-    scale = CERTIFICATION_SCALES.get(country.upper())
-    if scale is not None:
-        folded = [s.upper() for s in scale]
-        if rating.upper() in folded:
-            return folded.index(rating.upper())
-    return None
 
 
 def _split_cert(value: str) -> tuple[str, str]:
@@ -328,9 +327,11 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
     items = value["partial"] if partial else value
     if not isinstance(items, list):
         return None, f"{rule.check}: no data"
-    words = _words(rule.value, lists)
+    # A value with nothing to read is no value: it neither hits nor clears.
+    items = [i for i in items if folding.fold(i)]
+    words = [w for w in _words(rule.value, lists) if folding.fold(w)]
     op = rule.operator
-    if not any(fold(w) for w in words):
+    if not words:
         # An empty named list names nothing, so nothing is in it and nothing
         # is measured against it: the rule never hits. `config check` warns.
         return False, ""
@@ -353,10 +354,28 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
     return False, ""
 
 
-def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]]) -> Outcome:
+#: What a release nobody rated is listed as. Beside a real rating it says nothing.
+_NOT_RATED = frozenset({"NR", "NOT RATED"})
+
+
+def _telling(country: str, ratings: list[str]) -> list[str]:
+    """What decides whether a title may pass: its strictest rating, first, and each one its scale cannot order.
+
+    "Unrated" beside a PG-13 can be a stronger cut, so it is not dropped.
+    """
+    ranked = [(rank, r) for r in ratings if (rank := certification_rank(country, r)) is not None]
+    if not ranked:
+        return ratings
+    return [max(ranked)[1]] + [
+        r for r in ratings if certification_rank(country, r) is None and r.upper() not in _NOT_RATED
+    ]
+
+
+def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]], stops: bool) -> Outcome:
     if not isinstance(value, Mapping):
         return None, "certification: no data"
-    certs = {str(k).upper(): str(v) for k, v in value.items() if v}
+    # Country -> its ratings: one as stored, or every one TMDB lists.
+    certs = {str(k).upper(): [str(r) for r in (v if isinstance(v, list) else [v])] for k, v in value.items() if v}
     op = rule.operator
     if op == "at_least":
         country, rating = _split_cert(rule.value)
@@ -364,14 +383,22 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
         if have is None:
             # No rating in the rule's country says nothing about the title.
             return None, f"certification: none for {country}"
-        rank, line = _cert_rank(country, have), _cert_rank(country, rating)
-        if rank is None or line is None:
-            return None, f"certification: {country}:{have} cannot be ordered against {rating}"
-        return rank >= line, f"certification: {country}:{have}"
+        line = certification_rank(country, rating)
+        telling = _telling(country, have)
+        rank = certification_rank(country, telling[0])
+        if rank is not None and line is not None and (rank >= line or len(telling) == 1):
+            return rank >= line, f"certification: {country}:{telling[0]}"
+        return None, f"certification: {country}:{telling[-1]} cannot be ordered against {rating}"
     wanted = [_split_cert(v) for v in _words(rule.value, lists)]
     if not wanted:
         return False, ""
-    found = [f"{c}:{certs[c]}" for c, r in wanted if c in certs and certs[c].upper() == r.upper()]
+    listed = {(c, r.upper()) for c, r in wanted}
+    found = [f"{c}:{have}" for c, r in wanted for have in certs.get(c, ()) if have.upper() == r.upper()]
+    if (op == "any_of") != stops:
+        # A listed rating lets the title through here, so a mild release must
+        # not speak for a strict one, nor for one nobody can order.
+        clear = {c for c, have in certs.items() if all((c, r.upper()) in listed for r in _telling(c, have))}
+        found = [text for text in found if text.partition(":")[0] in clear]
     if op == "any_of":
         return (True, f"certification: {', '.join(found)}") if found else (False, "")
     named = {c for c, _ in wanted}
@@ -379,7 +406,8 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
         return None, f"certification: none for {', '.join(sorted(named))}"
     if found:
         return False, ""
-    shown = ", ".join(f"{c}:{certs[c]}" for c in sorted(named & set(certs)))
+    shown = ", ".join(f"{c}:{have}" for c in sorted(named & set(certs)) for have in certs[c]
+                      if (c, have.upper()) not in listed)
     return True, f"certification: {shown} is none of the listed"
 
 
@@ -411,8 +439,14 @@ def _check_time(rule: Condition, value: Any) -> Outcome:
     return inside, f"time_window: {value}"
 
 
-def check_rule(rule: Condition, value: Any, lists: Mapping[str, list[str]], min_votes: int) -> Outcome:
-    """Whether one rule hits on one value: True, False, or None for missing data."""
+def check_rule(
+    rule: Condition, value: Any, lists: Mapping[str, list[str]], min_votes: int, stops: bool = True
+) -> Outcome:
+    """Whether one rule hits on one value: True, False, or None for missing data.
+
+    ``stops`` says what a hit does: stop the title (or tell someone), or let
+    it through. Only a country with several ratings reads differently for it.
+    """
     if isinstance(value, Mapping) and "unavailable" in value:
         if value.get("why"):
             return None, f"{rule.check}: {value['why']}"
@@ -430,7 +464,7 @@ def check_rule(rule: Condition, value: Any, lists: Mapping[str, list[str]], min_
     if kind == "bool":
         return _check_bool(rule, value)
     if kind == "certification":
-        return _check_certification(rule, value, lists)
+        return _check_certification(rule, value, lists, stops)
     if kind == "resolution":
         return _check_resolution(rule, value, lists)
     if kind == "time":
@@ -438,18 +472,30 @@ def check_rule(rule: Condition, value: Any, lists: Mapping[str, list[str]], min_
     return _check_terms(rule, value, lists)
 
 
+def _signal(name: str, signals: Mapping[str, Any]) -> Any:
+    """What a check reads: the signal, and for ``certification`` every rating kept beside it."""
+    value = signals.get(name)
+    every = signals.get(META_CERTIFICATIONS)
+    if name != "certification" or not isinstance(value, Mapping) or not isinstance(every, Mapping):
+        return value
+    return value if "missing" in value or "unavailable" in value else {**value, **every}
+
+
 def _condition(
-    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int
+    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int,
+    stops: bool = True,
 ) -> tuple[bool | None, str, Condition | None]:
     """``check_condition``, plus the leaf whose missing data a missing outcome names."""
     if not cond.is_group:
         min_votes = cond.min_votes if cond.min_votes is not None else min_votes_default
-        hit, text = check_rule(cond, signals.get(cond.check), lists, min_votes)
+        hit, text = check_rule(cond, _signal(cond.check, signals), lists, min_votes, stops)
         return hit, text, cond if hit is None else None
     # Every child is checked, none skipped: False settles `all` and True
     # settles `any` whatever a missing child would say, and the text needs
     # every child that hit.
-    outcomes = [_condition(child, signals, lists, min_votes_default) for child in cond.children]
+    # `not` turns a hit into its opposite, so what it holds is read for the opposite effect.
+    inner = stops if cond.not_ is None else not stops
+    outcomes = [_condition(child, signals, lists, min_votes_default, inner) for child in cond.children]
     first_missing = next(((text, leaf) for hit, text, leaf in outcomes if hit is None), None)
     if cond.not_ is not None:
         hit, text, leaf = outcomes[0]
@@ -653,7 +699,7 @@ def evaluate(
     notes: list[Reason] = []
     approved_by: Reason | None = None
     for rule in rules:
-        hit, text, short = _condition(rule, signals, policy.lists, min_votes_default)
+        hit, text, short = _condition(rule, signals, policy.lists, min_votes_default, rule.on_hit != "approve")
         if hit is None:
             value = signals.get(short.check) if short is not None else None
             off = isinstance(value, Mapping) and "unavailable" in value
@@ -683,6 +729,10 @@ def evaluate(
     if approved_by is not None:
         return done(APPROVE, approved_by, *notes)
     if gaps:
+        if signals.get(META_UNREAD):
+            # Not data that is late or was never there: the file was in hand
+            # and refused, so no `when_missing` speaks for it.
+            return done(REVIEW, unread_reason(str(signals[META_UNREAD])), *gaps, *notes)
         # A review now beats a wait, which ends in review at the latest.
         if "review" in held:
             # The gaps that asked for a person lead, so the card names them.
