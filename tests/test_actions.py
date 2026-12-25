@@ -89,6 +89,8 @@ def _value(expr, row):
     if isinstance(expr, Null):
         return None
     if isinstance(expr, Column):
+        if isinstance(row, dict):
+            row = row[expr.table.name]
         return getattr(row, expr.key)
     raise NotImplementedError(f"cannot evaluate {type(expr).__name__}: {expr}")
 
@@ -224,6 +226,17 @@ class FakeSession:
     def _select(self, statement):
         described = statement.column_descriptions
         entity = described[0]["entity"]
+        if entity is Download and statement._setup_joins:
+            # Recovery checks both status columns, even though they have the same name.
+            [(target, on, _, _)] = statement._setup_joins
+            assert target.name == MediaItem.__tablename__
+            found = []
+            for dl in self.store.all(Download):
+                item = self.store.rows[MediaItem].get(dl.media_item_id)
+                pair = {Download.__tablename__: dl, MediaItem.__tablename__: item}
+                if item and _matches(on, pair) and _matches(statement.whereclause, pair):
+                    found.append(dl)
+            return _Result(found)
         rows = [
             row for row in self.store.rows[entity].values()
             if statement.whereclause is None or _matches(statement.whereclause, row)

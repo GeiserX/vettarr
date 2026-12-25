@@ -1417,7 +1417,45 @@ class RadarrCompletionTests(CompletionCase):
         self.assertEqual([kind for kind, _id, _p in drain()], [events.DELIVERY_FAILED, events.NEEDS_YOU])
         asked = len(self.radarr.calls)
         self.poll()
-        self.assertEqual(len(self.radarr.calls), asked)
+        self.assertEqual(len(self.radarr.calls), asked + 1)
+        self.assertEqual(drain(), [])
+
+    def test_a_movie_arriving_after_an_outage_finishes_once(self) -> None:
+        item, ref = self.claimed()
+        dl = self.delivered(ref)
+        self.radarr.down = httpx.ReadTimeout
+        scheduler._unanswered[dl.id] = scheduler.UNANSWERED_LIMIT - 1
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.ERROR)
+        drain()
+        self.radarr.down = None
+        self.radarr.movies[11]["hasFile"] = True
+        self.poll()
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.COMPLETED, ItemStatus.COMPLETED))
+        self.assertIsNone(item.error_message)
+        self.assertIsNotNone(dl.completed_at)
+        self.assertEqual([kind for kind, _id, _p in drain()], [events.COMPLETED])
+        self.posts.after.assert_awaited_once_with("download", item.id)
+        self.assertEqual(len(self.radarr.writes()), 1)
+
+    def test_live_and_failed_downloads_share_one_outage_check(self) -> None:
+        for i in (1, 2, 3):
+            self.claimed(i, status=ItemStatus.ERROR if i < 3 else ItemStatus.DOWNLOADING)
+            self.store.put(Download(
+                id=i, media_item_id=i, delivery_target="radarr", remote_id=str(i),
+                status=DownloadStatus.ERROR if i < 3 else DownloadStatus.DOWNLOADING,
+            ))
+        self.radarr.down = httpx.ConnectError
+        scheduler._unanswered[3] = scheduler.UNANSWERED_LIMIT - 1
+        self.poll()
+        self.assertEqual(len(self.radarr.calls), 1)
+        self.assertEqual([kind for kind, _id, _p in drain()], [events.DELIVERY_FAILED, events.NEEDS_YOU])
+        self.radarr.down, self.radarr.accepts = None, "another-key"
+        self.poll()
+        self.assertEqual(len(self.radarr.calls), 2)
+        self.assertEqual(scheduler._unanswered, {})
+        self.assertEqual(drain(), [])
 
     def test_an_answer_starts_the_count_again(self) -> None:
         item, ref = self.claimed()
@@ -1507,6 +1545,17 @@ class RadarrCompletionTests(CompletionCase):
 
 
 class SonarrCompletionTests(CompletionCase):
+    def test_a_season_arriving_after_an_error_clears_it(self) -> None:
+        item, ref = self.series("S02")
+        dl = self.delivered(ref)
+        self.sonarr.series[21]["monitored"] = False
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.ERROR)
+        self.sonarr.set_files(21, 2, fakes.EPISODES)
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.COMPLETED, ItemStatus.COMPLETED))
+        self.assertIsNone(item.error_message)
+
     def test_the_season_is_complete_when_every_episode_has_a_file(self) -> None:
         item, ref = self.series("S02")
         dl = self.delivered(ref)
@@ -1637,6 +1686,62 @@ class SeerrCompletionTests(CompletionCase):
         self.poll()
         self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.REJECTED))
         self.assertEqual(drain(), [])
+
+    def test_a_request_back_at_work_resumes_without_another_notification(self) -> None:
+        item, ref = self.claimed()
+        dl = self.delivered(ref)
+        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.ERROR)
+        drain()
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.ERROR)
+        self.seerr.set_request(31, fakes.REQUEST_APPROVED)
+        self.poll()
+        self.assertEqual((dl.status, item.status), (DownloadStatus.DOWNLOADING, ItemStatus.DOWNLOADING))
+        self.assertIsNone(item.error_message)
+        self.assertIsNone(dl.completed_at)
+        self.seerr.down = httpx.ReadTimeout
+        for _ in range(scheduler.UNANSWERED_LIMIT - 1):
+            self.poll()
+        self.assertEqual(item.status, ItemStatus.DOWNLOADING)
+        self.assertEqual(scheduler._unanswered, {dl.id: scheduler.UNANSWERED_LIMIT - 1})
+        self.seerr.down = None
+        self.poll()
+        self.assertEqual(scheduler._unanswered, {})
+        self.assertEqual(drain(), [])
+        self.assertEqual(len(self.seerr.writes()), 1)
+        self.posts.after.assert_not_awaited()
+
+    def test_recovery_skips_items_already_moved_on(self) -> None:
+        item, ref = self.claimed()
+        self.delivered(ref)
+        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.poll()
+        asked = len(self.seerr.calls)
+        for status in (ItemStatus.REJECTED, ItemStatus.APPROVED):
+            item.status = status
+            self.poll()
+        self.assertEqual(len(self.seerr.calls), asked)
+
+    def test_a_decision_during_recovery_wins_over_resuming_or_completing(self) -> None:
+        item, ref = self.claimed()
+        dl = self.delivered(ref)
+        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.poll()
+        drain()
+        for done in (False, True):
+            item.status = ItemStatus.ERROR
+
+            async def moved(_dl):
+                item.status = ItemStatus.REJECTED
+                return delivery.RemoteState(done=done)
+
+            with mock.patch.object(delivery, "poll", moved):
+                self.poll()
+            self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.REJECTED))
+        self.assertEqual(drain(), [])
+        self.posts.after.assert_not_awaited()
 
     def test_a_pending_request_keeps_waiting_however_long(self) -> None:
         item, ref = self.claimed()
