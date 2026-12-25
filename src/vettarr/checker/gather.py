@@ -28,12 +28,18 @@ import httpx
 
 from vettarr import bencode, dryrun
 from vettarr.checker.book_client import BookVerdict
-from vettarr.checker.content_rules import NAMED_BY_ID, identity_problem, identity_reason
+from vettarr.checker.content_rules import (
+    NAMED_BY_ID,
+    SET_BY_A_PERSON,
+    identity_problem,
+    identity_reason,
+)
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import (
     META_CERTIFICATIONS,
     META_DUPLICATE,
     META_IDENTITY,
+    META_MATCH_SET,
     META_NO_TITLE,
     META_UNREAD,
     META_RELEASED_ON,
@@ -154,12 +160,44 @@ def title_rule_hits(policy: Any, media_type: str, tmdb: TMDBResult | None, cfg: 
     return hits
 
 
+def match_set(item: Any) -> Mapping[str, Any] | None:
+    """What a person set the item's TMDB match to, or None when nobody did.
+
+    ``id``, ``title`` and ``year`` of the title they named, ``was`` (the id
+    matched before), ``post_title`` and ``post_year`` as the post was read, and
+    ``at``. Every decision hands it on to the next.
+    """
+    signals = getattr(item, "signals", None)
+    chosen = signals.get(META_MATCH_SET) if isinstance(signals, Mapping) else None
+    if not isinstance(chosen, Mapping) or chosen.get("id") != getattr(item, "named_tmdb_id", None):
+        return None
+    return chosen
+
+
+def _set_by_a_person(tmdb: TMDBResult, item: Any, chosen: Mapping[str, Any]) -> dict[str, Any]:
+    """The identity of a match a person set: theirs to say, and what the post says otherwise is told.
+
+    Except where the post's own torrent is what downloads: that is the post's
+    title, whatever the match says, so the two have to agree or a person approves it.
+    """
+    from vettarr import delivery, ingest
+
+    problem = identity_problem(tmdb, chosen.get("post_title"), chosen.get("post_year"))
+    if not problem:
+        return {"ok": True, "text": SET_BY_A_PERSON}
+    own = ingest.direct_add_of(item) if delivery.target_for(item.media_type) == delivery.QBITTORRENT else None
+    if own:
+        return {"ok": False, "text": f"{SET_BY_A_PERSON}, but the {own} this post carries is downloaded as it is: {problem}"}
+    return {"ok": True, "text": f"{SET_BY_A_PERSON}, and the post may name another title: {problem}"}
+
+
 def identity(tmdb: TMDBResult | None, item: Any) -> dict[str, Any] | None:
     """Whether the TMDB match is the title the post asked for; None without a match."""
     if tmdb is None or not tmdb.tmdb_id:
         return None
     if tmdb.tmdb_id == getattr(item, "named_tmdb_id", None):
-        return {"ok": True, "text": NAMED_BY_ID}
+        chosen = match_set(item)
+        return _set_by_a_person(tmdb, item, chosen) if chosen else {"ok": True, "text": NAMED_BY_ID}
     problem = identity_problem(tmdb, getattr(item, "title", None), getattr(item, "year", None))
     if problem:
         return {"ok": False, "text": problem}
@@ -292,7 +330,8 @@ def release_signals(item: Any, words: ReleaseWords | None = None) -> dict[str, A
     """
     known = _compiled(words)
     raw = getattr(item, "raw_text", None) or ""
-    title = getattr(item, "title", None) or ""
+    # The title as the post has it, which is not the item's once a person set another match.
+    title = (match_set(item) or {}).get("post_title") or getattr(item, "title", None) or ""
     text = f"{title}\n{raw}"
     out: dict[str, Any] = {}
 
@@ -456,6 +495,8 @@ def base_signals(
         ident = identity(tmdb, item)
         if ident is not None:
             snapshot[META_IDENTITY] = ident
+        if (chosen := match_set(item)) is not None:
+            snapshot[META_MATCH_SET] = dict(chosen)
         if tmdb is not None and tmdb.tmdb_id and tmdb.released_on:
             snapshot[META_RELEASED_ON] = tmdb.released_on
         if media_type == "series":
@@ -793,6 +834,8 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
         episode=episode_asked(item.season, getattr(item, "raw_text", None)),
     )
     stored = await _latest_search(session, item.id)
+    if stored is not None and (chosen := match_set(item)) and stored.searched_at < datetime.fromisoformat(chosen["at"]):
+        stored = None  # It searched for the title the item was matched to before.
     if stored is not None and (stored.best_match_title or stored.prowlarr_results):
         if not fits(stored.best_match_title, asked)[0]:
             return none_fits
@@ -803,7 +846,8 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
             return gap(missing("the post's own torrent is what downloads, and no search describes it"))
         if not getattr(item, "title", None):
             return gap(missing("no title to search for"))
-        found = _recall(("search", item.id))
+        kept = ("search", item.id, asked.tmdb_id)  # Another match is another search.
+        found = _recall(kept)
         if found is None:
             result = await search_for(asked, cfg)
             if result.error == NO_SEARCH:
@@ -812,7 +856,7 @@ async def _search_signals(session, item: Any, tmdb: TMDBResult | None, needed: s
                 return gap(missing("the search failed"))
             best = first_that_fits(result, asked)
             found = (len(result.results), best is not None, getattr(best, "seeders", None), getattr(best, "size", None))
-            _keep(("search", item.id), found, SEARCH_SECONDS)
+            _keep(kept, found, SEARCH_SECONDS)
         if not found[0]:
             return gap(missing("the search found nothing"))
         _count, any_fits, seeders, size = found

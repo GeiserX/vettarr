@@ -575,6 +575,7 @@ KIND_LABELS = {
     events.COMPLETED: "Completed",
     events.DELIVERY_FAILED: "Delivery failed",
     events.DECLINED: "Declined at the target",
+    events.MATCH_SET: "Match set",
     events.WEBHOOK_TEST: "Webhook test",
     events.BOT_CHAT: "Bot chat",
 }
@@ -652,6 +653,8 @@ def _sentence(kind: str, payload: dict[str, Any]) -> str:
     delivered = cards.delivery_line(kind, payload)
     if delivered:
         return f"{delivered}."
+    if kind == events.MATCH_SET:
+        return f"{cards.match_line(payload)}."
     if kind == events.WEBHOOK_TEST:
         source = payload.get("source")
         app = payload.get("app") or "Seerr"

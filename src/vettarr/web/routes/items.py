@@ -9,8 +9,9 @@ Every action answers with the panel as it is now and a toast, and announces
 from __future__ import annotations
 
 import json
+from html import escape
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from vettarr import actions
@@ -90,3 +91,12 @@ async def download_torrent(request: Request, item_id: ItemId, search_id: ItemId,
 @router.post("/item/{item_id}/rerun")
 async def rerun_policy(request: Request, item_id: ItemId):
     return await _answer(request, item_id, await actions.rerun(item_id))
+
+
+@router.post("/item/{item_id}/match")
+async def set_match(request: Request, item_id: ItemId, tmdb: str = Form("")):
+    result = await actions.set_match(item_id, tmdb)
+    if result.status is actions.Status.FAILED:
+        # Nothing changed: the panel stays as it is, with what was typed still in the field.
+        return HTMLResponse(escape(result.message), status_code=422)
+    return await _answer(request, item_id, result)

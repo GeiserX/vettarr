@@ -1,4 +1,4 @@
-"""What a person can do to an item: approve, reject, search, grab, skip and rerun.
+"""What a person can do to an item: approve, reject, search, grab, skip, rerun and set its match.
 
 The web UI and the Telegram bot each carried their own copy of every action,
 and the copies drifted: the bot searched without the season, `/rescan` sent
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Iterable
@@ -26,15 +27,18 @@ from sqlalchemy import and_, or_, select, update
 
 from vettarr import delivery, dryrun, ingest
 from vettarr.checker.policy import unread_torrent
+from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
     OP_APPROVAL,
     OP_MANUAL_DOWNLOAD,
     OP_MANUAL_SEARCH,
+    OP_RECHECK,
     REVIEWABLE_STATUSES,
     ContentCheck,
     ItemStatus,
     MediaItem,
+    MediaType,
     TorrentSearch,
 )
 from vettarr.review import finish_rejection, reject_item
@@ -173,6 +177,18 @@ def _not_approvable(item: MediaItem) -> str:
     if status is ItemStatus.APPROVED or (status is ItemStatus.SEARCHING and item.error_message == OP_APPROVAL):
         return "This item is already approved."
     return BUSY_MESSAGE
+
+
+def _undecided():
+    """The items `rerun` and `set_match` take: held, waiting, or rejected by the policy. No person decided one."""
+    return or_(
+        MediaItem.status.in_([ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA]),
+        and_(
+            MediaItem.status == ItemStatus.REJECTED,
+            MediaItem.reviewed_at.is_(None),
+            MediaItem.policy_outcome == "reject",
+        ),
+    )
 
 
 def _approve_statement(item_ids: Iterable[int], *, overrule: bool = True):
@@ -606,12 +622,15 @@ RERUN_ABREQ_DELETED = (
 )
 
 
-async def _put_back(item_id: int, status: ItemStatus, error_message: str | None) -> None:
-    """Return an item `rerun` moved to waiting to where it was, unless something took it since."""
+async def _put_back(item_id: int, status: ItemStatus, error_message: str | None, *held) -> None:
+    """Return an item an action took to where it was, unless something took it since.
+
+    ``held`` is what tells that nothing did; `rerun` moves its item to waiting.
+    """
     async with async_session() as session:
         await session.execute(
             update(MediaItem)
-            .where(MediaItem.id == item_id, MediaItem.status == ItemStatus.AWAITING_DATA)
+            .where(MediaItem.id == item_id, *(held or (MediaItem.status == ItemStatus.AWAITING_DATA,)))
             .values(status=status, error_message=error_message)
         )
         await session.commit()
@@ -643,11 +662,6 @@ async def rerun(item_id: int) -> ActionResult:
     """
     from vettarr.pipeline import recheck_waiting_items
 
-    rejected_by_policy = and_(
-        MediaItem.status == ItemStatus.REJECTED,
-        MediaItem.reviewed_at.is_(None),
-        MediaItem.policy_outcome == "reject",
-    )
     async with async_session() as session:
         item = await session.get(MediaItem, item_id)
         if item is None:
@@ -668,10 +682,7 @@ async def rerun(item_id: int) -> ActionResult:
                 .where(
                     MediaItem.id == item_id,
                     MediaItem.status == before,
-                    or_(
-                        MediaItem.status.in_([ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA]),
-                        rejected_by_policy,
-                    ),
+                    _undecided(),
                 )
                 .values(status=ItemStatus.AWAITING_DATA, error_message=None)
                 .returning(MediaItem.title)
@@ -707,3 +718,159 @@ async def rerun(item_id: int) -> ActionResult:
     if looked_up is not None and looked_up[0] is None:
         message += RERUN_NO_MATCH
     return ActionResult(item_id=item_id, status=Status.OK, title=row.title, message=message)
+
+
+# --- another TMDB match --------------------------------------------------------
+
+_KIND = {MediaType.MOVIE: ("movie", "film"), MediaType.SERIES: ("tv", "series")}
+_BARE_ID = re.compile(r"[0-9]+")
+_LINK_MAX_CHARS = 500
+#: The id column is an int4: TMDB has no title past it, and the database no room.
+_TMDB_ID_MAX = 2**31 - 1
+
+MATCH_NOT_VIDEO = "Only a film or a series has a TMDB match."
+MATCH_REQUEST = "This item is a request, and the request itself names its title. Reject it and ask for the right one there."
+MATCH_UNREAD = "Its .torrent was not read, so a match would decide nothing. Approve or reject it yourself."
+MATCH_NO_TITLE = "This post has no title, so there is nothing to match."
+MATCH_TMDB_OFF = "TMDB is switched off in Setup, so no title can be looked up."
+MATCH_NOT_READ = "That is not a TMDB link or id. Paste the title's page from themoviedb.org, or its number."
+MATCH_TMDB_SILENT = "TMDB did not answer, so nothing was changed. Try again in a moment."
+MATCH_NOT_WAITING = "A match can only be set while the item waits for a decision. Nothing was changed."
+MATCH_MOVED = "This item changed in the meantime, so the match was not set. Look at it again."
+MATCH_NOT_RUN = "The item could not be checked on that title just now. Nothing was changed."
+
+
+def match_refusal(item: MediaItem) -> str | None:
+    """Why the item's kind takes no other TMDB match, whatever its status. The page asks it too."""
+    if item.media_type not in _KIND:
+        return MATCH_NOT_VIDEO
+    if delivery.request_kind(item.origin_key) is not None:
+        return MATCH_REQUEST
+    if unread_torrent(item.reasons) is not None:
+        return MATCH_UNREAD
+    if not item.title:
+        return MATCH_NO_TITLE
+    if not settings.config.integrations.enabled("tmdb"):
+        return MATCH_TMDB_OFF
+    return None
+
+
+def _asked_id(text: str, media_type: MediaType) -> tuple[int | None, str]:
+    """The TMDB id a person typed or pasted, or None and why it is refused."""
+    text = (text or "").strip()
+    if len(text) > _LINK_MAX_CHARS:
+        return None, MATCH_NOT_READ
+    kind, called = _KIND[media_type]
+    link = ingest.tmdb_link(text)
+    if link is not None and link[0] != kind:
+        other = "series" if link[0] == "tv" else "film"
+        return None, f"That link is a {other} on TMDB, and this item is a {called}. Nothing was changed."
+    if link is None and not _BARE_ID.fullmatch(text):
+        return None, MATCH_NOT_READ
+    return (link[1] if link is not None else int(text)), ""
+
+
+def _not_matchable(item: MediaItem) -> str:
+    """Why an item in this status takes no match now."""
+    if item.status in REVIEWABLE_STATUSES:
+        return MATCH_NOT_WAITING
+    return _not_approvable(item)
+
+
+def _may_match(item: MediaItem) -> bool:
+    """`_undecided`, read from a loaded row."""
+    if item.status is ItemStatus.REJECTED:
+        return item.reviewed_at is None and item.policy_outcome == "reject"
+    return item.status in (ItemStatus.PENDING_REVIEW, ItemStatus.AWAITING_DATA)
+
+
+async def set_match(item_id: int, text: str) -> ActionResult:
+    """Say which TMDB title the item is, and have the policy decide it again on that title.
+
+    Never an approval by itself: the rules read the new title's data, and what
+    they say is done. Only for an item no person has decided, as `rerun`, and
+    never for a request, which names its title itself.
+
+    TMDB is asked before anything is claimed, and once: every refusal leaves
+    the item exactly as it was. The claim then holds only for the status and
+    the named id that were read first, so of two clicks one acts. What the
+    title brings and the decision are written together (`decide_with_match`),
+    and a run that breaks off puts the item back.
+    """
+    from vettarr import pipeline
+
+    def refused(message: str, status: Status = Status.FAILED) -> ActionResult:
+        return ActionResult(item_id=item_id, status=status, title=item.title, message=message)
+
+    async with async_session() as session:
+        item = await session.get(MediaItem, item_id)
+    if item is None:
+        return _not_found(item_id)
+    if message := match_refusal(item):
+        return refused(message)
+    if not _may_match(item):
+        return refused(_not_matchable(item), Status.BUSY)
+    before, error_before, named_before = item.status, item.error_message, item.named_tmdb_id
+    tmdb_id, message = _asked_id(text, item.media_type)
+    if tmdb_id is None:
+        return refused(message)
+    if tmdb_id == named_before:
+        return refused(f"This item is already matched to TMDB {tmdb_id}. Rerun policy checks it again.")
+    called = _KIND[item.media_type][1]
+    unknown = f"TMDB knows no {called} with the id {tmdb_id}. Nothing was changed."
+    if not 0 < tmdb_id <= _TMDB_ID_MAX:
+        return refused(unknown)
+    match = await pipeline.tmdb_client.by_id(tmdb_id, item.media_type)
+    if match.lookup_failed:
+        return refused(MATCH_TMDB_SILENT)
+    if not match.tmdb_id or not (match.title or match.original_title):
+        return refused(unknown)
+
+    async with async_session() as session:
+        claimed = (
+            await session.execute(
+                update(MediaItem)
+                .where(
+                    MediaItem.id == item_id,
+                    MediaItem.status == before,
+                    MediaItem.named_tmdb_id.is_not_distinct_from(named_before),
+                    _undecided(),
+                )
+                .values(status=ItemStatus.CHECKING, error_message=OP_RECHECK)
+                .returning(MediaItem.id)
+            )
+        ).one_or_none()
+        if claimed is None:
+            now = await session.get(MediaItem, item_id, populate_existing=True)
+            if now is None:
+                return _not_found(item_id)
+            return refused(MATCH_MOVED if _may_match(now) else _not_matchable(now), Status.BUSY)
+        await session.commit()
+
+    outcome = None
+    try:
+        outcome = await pipeline.decide_with_match(item_id, match)
+    except Exception:
+        log.exception("Item %d could not be decided on the match a person set", item_id)
+    if outcome is None:
+        try:
+            await _put_back(
+                item_id, before, error_before,
+                MediaItem.status == ItemStatus.CHECKING, MediaItem.error_message == OP_RECHECK,
+            )
+        except Exception:
+            log.exception("Item %d could not be put back; the next re-check does", item_id)
+            pipeline.give_back_later(item_id)
+        async with async_session() as session:
+            now = await session.get(MediaItem, item_id)
+        if now is None:
+            return _not_found(item_id)
+        if not _may_match(now):
+            return refused(_not_matchable(now), Status.BUSY)
+        return refused(MATCH_NOT_RUN)
+    name = match.title or match.original_title
+    what = f"{name} ({match.year})" if match.year else name
+    return ActionResult(
+        item_id=item_id, status=Status.OK, title=name,
+        message=f"Matched to {what}. {_RERUN.get(outcome, 'The policy was run again.')}",
+    )

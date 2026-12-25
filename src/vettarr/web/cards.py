@@ -27,7 +27,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import Select, and_, func, or_, select
 
 from vettarr import actions, delivery, dryrun, events, ingest
-from vettarr.checker import policy
+from vettarr.checker import gather, policy
 from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
 from vettarr.searcher import search_service
@@ -236,6 +236,10 @@ REJECT_BULK_POSTS = {
 REJECT_BULK_MIXED = "Each post is deleted, gets a reaction or stays, as its source's on_reject says."
 
 
+def _titled(title: Any, year: Any) -> str:
+    return f"\u201c{title}\u201d ({year})" if year else f"\u201c{title}\u201d"
+
+
 def _value(enum_or_none: Any) -> Any:
     return getattr(enum_or_none, "value", enum_or_none)
 
@@ -339,9 +343,33 @@ class Card:
         identity = (self.item.signals or {}).get(policy.META_IDENTITY)
         if self.check is None or not isinstance(identity, Mapping) or identity.get("ok") is not False:
             return None
+        if self.match_set:
+            return None  # That line says whose word it is, and the reasons say what is wrong with it.
         name = self.check.tmdb_title or self.check.tmdb_original_title or "a title with no name"
         why = f" ({identity['text']})" if identity.get("text") else ""
         return f"TMDB matched this post to \u201c{name}\u201d, which may be another title{why}. The poster, plot and ratings are from that match."
+
+    @property
+    def match_set(self) -> str | None:
+        """Who says which title this is, when a person did: to what, from what, and what the post calls it."""
+        chosen = gather.match_set(self.item)
+        if chosen is None:
+            return None
+        before = f"instead of TMDB {chosen['was']}" if chosen.get("was") else "where TMDB had found none"
+        if chosen.get("was") == chosen["id"]:
+            before = "which TMDB had found too"
+        return (
+            f"A person set the TMDB match to {_titled(chosen.get('title'), chosen.get('year'))}, TMDB {chosen['id']}, "
+            f"{before}. The post was read as {_titled(chosen.get('post_title'), chosen.get('post_year'))}."
+        )
+
+    @property
+    def can_set_match(self) -> bool:
+        return self.can_rerun and actions.match_refusal(self.item) is None
+
+    @property
+    def match_placeholder(self) -> str:
+        return f"https://www.themoviedb.org/{'tv' if self.media_type == 'series' else 'movie'}/..."
 
     @property
     def seerr_request(self) -> bool:
@@ -678,6 +706,15 @@ def delivery_line(kind: str, payload: Mapping[str, Any]) -> str | None:
     return None
 
 
+def match_line(payload: Mapping[str, Any]) -> str:
+    """A ``match_set`` event as one line, with the old id and the new one."""
+    old = payload.get("old_tmdb_id")
+    return (
+        f"A person set the TMDB match to {_titled(payload.get('title') or 'a title', payload.get('year'))}: "
+        f"TMDB {payload.get('tmdb_id')}, before {f'TMDB {old}' if old else 'none'}"
+    )
+
+
 def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
     """An event as one line of an item's history."""
     payload = payload or {}
@@ -696,6 +733,8 @@ def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
         return "Sent to the review queue"
     if kind == events.BOT_ADDED:
         return "Sent to the bot"
+    if kind == events.MATCH_SET:
+        return match_line(payload)
     return delivery_line(kind, payload) or kind.replace("_", " ").capitalize()
 
 

@@ -9,18 +9,26 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 
 from vettarr import delivery, dryrun, events, ingest, language
 from vettarr.checker.book_client import BookVerdict, check_book
 from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
 from vettarr.checker.folding import fold, normalise, only_scripts_of, written_names
-from vettarr.checker.gather import context_signals, gather_signals, identity, title_rule_hits
+from vettarr.checker.gather import (
+    context_signals,
+    gather_signals,
+    identity,
+    match_set,
+    title_rule_hits,
+)
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
     APPROVE,
     META_DUPLICATE,
     META_IDENTITY,
+    META_MATCH_SET,
     REJECT,
     REVIEW,
     RULE,
@@ -52,6 +60,7 @@ from vettarr.models import (
     MediaItem,
     MediaType,
     Recommendation,
+    TorrentSearch,
 )
 from vettarr.parser.regex_parser import classify_non_media, drop_bracketed, parse_message
 from vettarr.searcher import fits as releases
@@ -998,7 +1007,7 @@ class LookupMissed(Exception):
 
 @dryrun.about_item("item")
 async def _run_content_check(
-    session, item: MediaItem, *, keep_match: bool = False
+    session, item: MediaItem, *, keep_match: bool = False, match: TMDBResult | None = None,
 ) -> tuple[TMDBResult, ParentsGuide]:
     """Look the title up and store the content check. Never touches status.
 
@@ -1013,6 +1022,9 @@ async def _run_content_check(
     A stored answer to whether the match is the title asked for is renewed
     with it: the duplicate check of another item reads both before this one is
     decided, and after a run that broke off.
+
+    ``match`` is the record of a title a person set. It is not looked up again,
+    and nothing is committed: the caller writes it together with the decision.
     """
     tmdb_result = TMDBResult()
     parents_guide = ParentsGuide()
@@ -1023,7 +1035,9 @@ async def _run_content_check(
     asked = tmdb_link(item.raw_text) if seerr_api.request_of(item.origin_key) else None
     named = asked[1] if asked is not None else item.named_tmdb_id
     try:
-        if named is not None:
+        if match is not None:
+            tmdb_result = match
+        elif named is not None:
             tmdb_result = await tmdb_client.by_id(named, item.media_type)
         else:
             tmdb_result = await tmdb_client.search(item.title, item.year, item.media_type)
@@ -1073,9 +1087,10 @@ async def _run_content_check(
     check.title_rule_words = title_flags
     if existing is None:
         session.add(check)
-    if META_IDENTITY in (item.signals or {}):
-        item.signals = {**item.signals, META_IDENTITY: identity(tmdb_result, item)}
-    await session.commit()
+    if match is None:
+        if META_IDENTITY in (item.signals or {}):
+            item.signals = {**item.signals, META_IDENTITY: identity(tmdb_result, item)}
+        await session.commit()
 
     log.info(
         "Content check done for '%s' (id=%d): title flags=%d guide_fetched=%s",
@@ -1124,6 +1139,11 @@ async def _release_waiting_item(item_id: int) -> None:
 _unreleased: set[int] = set()
 
 
+def give_back_later(item_id: int) -> None:
+    """The next re-check puts this claim back to waiting before it starts."""
+    _unreleased.add(item_id)
+
+
 async def _give_back(*item_ids: int) -> None:
     """Put claims back. Never raises: one that cannot be is put back before the next pass."""
     for item_id in item_ids:
@@ -1161,14 +1181,19 @@ async def _write_recheck_result(
     flags: list[str],
     duplicate_of: str | None,
     now: datetime,
+    *,
+    named: dict | None = None,
 ) -> bool:
     """Write the decision, but only if the item is still the one we claimed.
 
     Everything between the claim and here is network time. If the operator rejected
     the item while TMDB and IMDb were being asked, their decision is the one that
     counts and this UPDATE matches nothing.
+
+    ``named`` is the columns of a title a person set. They land with the
+    decision or not at all, and the searches for the title before it go.
     """
-    values = decision_values(result, now)
+    values = {**decision_values(result, now), **(named or {})}
     if duplicate_of:
         values["error_message"] = duplicate_of
         values["auto_recommendation"] = Recommendation.REJECT
@@ -1188,8 +1213,79 @@ async def _write_recheck_result(
     if written.scalar_one_or_none() is None:
         await session.rollback()
         return False
+    if named:
+        await session.execute(delete(TorrentSearch).where(TorrentSearch.media_item_id == item_id))
     await session.commit()
     return True
+
+
+async def _decide_again(
+    session, item: MediaItem, **lookup,
+) -> tuple[Verdict, list[str], str | None]:
+    """Look a claimed item up and decide it: the verdict, its flags, and the copy it duplicates.
+
+    ``lookup`` is passed on to ``_run_content_check``.
+    """
+    tmdb_result: TMDBResult | None = None
+    parents_guide: ParentsGuide | None = None
+    flags: list[str] = []
+    if item.media_type in _VIDEO_TYPES and item.title:
+        tmdb_result, parents_guide = await _run_content_check(session, item, **lookup)
+    # Asked again, not carried over: a title approved by hand in the
+    # meantime must not be downloaded a second time.
+    duplicate_of = await _check_duplicate(session, item, tmdb=tmdb_result)
+    book = None if duplicate_of else await _lookup_book(item)
+    now = _now()
+    result = await _decide(session, item, tmdb_result, parents_guide, book, duplicate_of, now)
+    result, settled = await _last_look(session, item, result, now, tmdb=tmdb_result)
+    if item.media_type in _VIDEO_TYPES:
+        _rec, flags = flags_of(result.decision)
+    return result, flags, duplicate_of or settled
+
+
+@dryrun.about_item("item_id")
+async def decide_with_match(item_id: int, match: TMDBResult) -> str | None:
+    """Decide a claimed item (``OP_RECHECK``) as the title a person set. What was done, or None.
+
+    The item becomes that title, as one a link named is: its id, its name and
+    its year, so the search, the delivery and the duplicate checks all ask for
+    what was judged. What the post said is kept in the signals. Everything is
+    written in one transaction, on the condition every re-check has: when a
+    person rejected the item meanwhile, or a step here raised, nothing of the
+    new title is stored.
+    """
+    async with async_session() as session:
+        item = await session.get(MediaItem, item_id)
+        if item is None:
+            return None
+        was = (
+            await session.execute(select(ContentCheck.tmdb_id).where(ContentCheck.media_item_id == item_id))
+        ).scalar_one_or_none()
+        # Set a second time, the item's own title is the first one's, not the post's.
+        before = match_set(item) or {"post_title": item.title, "post_year": item.year}
+        named = {
+            "named_tmdb_id": match.tmdb_id, "title": (match.title or match.original_title)[:500], "year": match.year,
+        }
+        chosen = {
+            "id": match.tmdb_id, "title": named["title"], "year": match.year, "was": was,
+            "post_title": before["post_title"], "post_year": before["post_year"], "at": _now().isoformat(),
+        }
+        # Read by the checks below, and not the session's to write: the last UPDATE does.
+        for column, value in {**named, "signals": {**(item.signals or {}), META_MATCH_SET: chosen}}.items():
+            set_committed_value(item, column, value)
+        # Unflushed until then too, so nobody waits on this item's rows while the lookups run.
+        with session.no_autoflush:
+            result, flags, duplicate_of = await _decide_again(session, item, match=match)
+            if not await _write_recheck_result(session, item_id, result, flags, duplicate_of, _now(), named=named):
+                return None
+    events.emit(
+        events.MATCH_SET, item_id, title=chosen["title"], year=match.year, media_type=item.media_type.value,
+        tmdb_id=match.tmdb_id, old_tmdb_id=was, post_title=chosen["post_title"],
+    )
+    # The reviewers were told of it when it was first held.
+    emit_decision(item, result, newly_held=False)
+    log.info("Item %d: a person set its TMDB match to %s (was %s): %s", item_id, match.tmdb_id, was, result.applied.outcome)
+    return result.applied.outcome
 
 
 async def recheck_waiting_items(
@@ -1236,25 +1332,7 @@ async def recheck_waiting_items(
                 item = await _claim_waiting_item(session, item_id)
                 if item is None:
                     continue
-                tmdb_result: TMDBResult | None = None
-                parents_guide: ParentsGuide | None = None
-                flags: list[str] = []
-                if item.media_type in _VIDEO_TYPES and item.title:
-                    tmdb_result, parents_guide = await _run_content_check(
-                        session, item, keep_match=keep_match
-                    )
-                # Asked again, not carried over: a title approved by hand in the
-                # meantime must not be downloaded a second time.
-                duplicate_of = await _check_duplicate(session, item, tmdb=tmdb_result)
-                book = None if duplicate_of else await _lookup_book(item)
-                now = _now()
-                result = await _decide(
-                    session, item, tmdb_result, parents_guide, book, duplicate_of, now
-                )
-                result, settled = await _last_look(session, item, result, now, tmdb=tmdb_result)
-                duplicate_of = duplicate_of or settled
-                if item.media_type in _VIDEO_TYPES:
-                    _rec, flags = flags_of(result.decision)
+                result, flags, duplicate_of = await _decide_again(session, item, keep_match=keep_match)
                 if await _write_recheck_result(
                     session, item_id, result, flags, duplicate_of, _now()
                 ):

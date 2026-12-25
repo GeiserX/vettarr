@@ -26,6 +26,7 @@
             {% endif %}
 
             {% if card.doubted_match %}<p class="notice notice-warn mt-2">{{ card.doubted_match }}</p>{% endif %}
+            {% if card.match_set %}<p class="notice notice-info mt-2">{{ card.match_set }}</p>{% endif %}
             <div class="panel-actions">
                 {% if card.can_approve %}
                 <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>
@@ -46,6 +47,17 @@
             {% if card.final %}<p class="text-sm text-muted">{{ card.final }}</p>{% endif %}
             {% if card.can_rerun %}
             <p id="rerun-says" class="text-sm text-muted">Rerun policy asks TMDB and the parents guide again and decides the item under the policy as it is now. If the lookup finds nothing, the item is left as it is.</p>
+            {% endif %}
+            {% if card.can_set_match %}
+            <details class="fold">
+                <summary>Wrong TMDB match? Set another</summary>
+                <form class="pb-2" method="post" action="/item/{{ card.id }}/match" hx-post="/item/{{ card.id }}/match" hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">
+                    <label class="label" for="match-tmdb">TMDB link or id of the right {{ 'series' if card.media_type == 'series' else 'film' }}</label>
+                    <input class="input" type="text" id="match-tmdb" name="tmdb" required maxlength="500" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="{{ card.match_placeholder }}" aria-describedby="match-says">
+                    <p id="match-says" class="hint">The item is checked again on that title, and the policy decides. This does not approve it.</p>
+                    <button class="btn btn-secondary btn-lg mt-2">Set match and check again</button>
+                </form>
+            </details>
             {% endif %}
         </div>
     </header>

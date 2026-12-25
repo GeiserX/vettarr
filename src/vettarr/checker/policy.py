@@ -116,6 +116,8 @@ META_UNREAD = "_unread"
 META_RELEASED_ON = "_released_on"
 #: Country -> every distinct rating TMDB lists for it.
 META_CERTIFICATIONS = "_certifications"
+#: The TMDB title a person set for the item, and what stood there before (``gather.match_set``).
+META_MATCH_SET = "_match_set"
 
 AUTO_APPROVE_OFF = "auto-approval is switched off"
 # How the reason of a decision made under a scope starts; the scope's id follows.
