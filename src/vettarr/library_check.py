@@ -3,13 +3,15 @@
 The rules guard the door, and most libraries were filled before they existed.
 This lists every film and series Jellyfin holds, reads each one's TMDB record
 by the id Jellyfin has for it, and prints which the rules would refuse, which
-they would ask about, which could not be checked and which are clear.
+they would ask about, which could not be checked and which are clear. A title
+whose id is another title's at TMDB could not be checked.
 
 It only reads: no database, no event, no file, and nothing but GET to
 Jellyfin. The rules are checked by ``policy.check_title``.
 
 Exit codes: 0 every title was looked at and every lookup was answered, 1 not
-configured, stopped halfway or a lookup went unanswered, 2 bad usage.
+configured, stopped halfway, a lookup went unanswered or nobody read the output
+to its end, 2 bad usage, 130 interrupted.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,12 +27,15 @@ from datetime import datetime, timezone
 from typing import Any
 
 from vettarr.checker import gather
+from vettarr.checker.content_rules import identity_problem
 from vettarr.checker.folding import normalise
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.jellyfin_client import JellyfinClient, LibraryTitle, LibraryUnread
 from vettarr.checker.policy import (
     ASKED,
     CLEAR,
+    CLEAR_WITHOUT_GUIDE,
+    GUIDE_NOT_ASKED,
     META_RELEASED_ON,
     MISSING,
     REFUSED,
@@ -48,15 +54,15 @@ from vettarr.models import MediaType
 
 # Titles in a row without an answer before the run stops: by then it is an outage.
 _GIVE_UP_AFTER = 3
-_NO_GUIDE = "not checked (no --with-guide)"
 # What IMDb says of a title it has no guide for. Any other error is no answer.
 _GUIDE_HAS_NONE = "title not found"
 
 _GROUPS = (
-    (REFUSED, "Would be refused"),
-    (ASKED, "Would be asked about"),
-    (UNCHECKED, "Could not be checked"),
-    (CLEAR, "Clear"),
+    (REFUSED, "Would be refused", "refused"),
+    (ASKED, "Would be asked about", "asked about"),
+    (UNCHECKED, "Could not be checked", "not checked"),
+    (CLEAR_WITHOUT_GUIDE, "Clear so far, parents guide not asked", "clear so far"),
+    (CLEAR, "Clear", "clear"),
 )
 _KINDS = {"movie": "film", "series": "series"}
 
@@ -67,6 +73,8 @@ class Checked:
     group: str
     reasons: tuple[Reason, ...]
     tmdb: TMDBResult | None = None
+    #: The reasons already say what TMDB calls it.
+    named: bool = False
 
     @property
     def unrated(self) -> bool:
@@ -74,7 +82,7 @@ class Checked:
 
     @property
     def differs(self) -> bool:
-        """TMDB's record carries another title or year, so its id may be another title's."""
+        """TMDB writes the title or the year in another way: a translation, or a year off by one."""
         if self.tmdb is None:
             return False
         names = {normalise(name) or name for name in (self.tmdb.title, self.tmdb.original_title) if name}
@@ -119,6 +127,13 @@ class Report:
 # --- one title ---------------------------------------------------------------
 
 
+def _is_the_title(record: TMDBResult, title: LibraryTitle) -> bool:
+    """Whether the record is this title: the check a post's own match has to pass, by either of its names."""
+    return any(
+        name and identity_problem(record, name, title.year) is None for name in (title.title, title.original_title)
+    )
+
+
 async def _check(
     title: LibraryTitle, cfg: Config, scope: Scope | None, tmdb_client: TMDBClient, with_guide: bool
 ) -> tuple[Checked, str | None]:
@@ -132,24 +147,26 @@ async def _check(
     else:
         record = await tmdb_client.by_id(title.tmdb_id, MediaType(title.media_type))
         if record.lookup_failed:
-            silent, problem = "TMDB", "TMDB did not answer"
+            silent, problem, record = "TMDB", "TMDB did not answer", None
         elif not record.tmdb_id:
-            problem = f"TMDB has no record with its id, {title.tmdb_id}"
+            problem, record = f"TMDB has no record with its id, {title.tmdb_id}", None
+        elif not _is_the_title(record, title):
+            # Whatever the rules say of that record, they say it of another title.
+            problem = f"its id, {title.tmdb_id}, is {_named(record.title, record.year)} at TMDB"
     if problem:
-        record = None
         signals: dict[str, Any] = {
             name: missing(problem) for name, signal in SIGNALS.items() if signal.group in ("title", "parents_guide")
         }
     else:
         guide_on = cfg.integrations.enabled("imdb_guide")
-        if with_guide:
-            if guide_on and record.imdb_id:
-                guide = await fetch_parents_guide(record.imdb_id)
-                if not guide.fetched and guide.error != _GUIDE_HAS_NONE:
-                    silent = "IMDb"
-            guide_values = gather.guide_signals(guide, record, enabled=guide_on)
-        else:
-            guide_values = {name: missing(_NO_GUIDE) for name in gather.GUIDE_SIGNALS}
+        there = guide_on and record.imdb_id
+        if there and with_guide:
+            guide = await fetch_parents_guide(record.imdb_id)
+            if not guide.fetched and guide.error != _GUIDE_HAS_NONE:
+                silent = "IMDb"
+        guide_values = gather.guide_signals(guide, record, enabled=guide_on)
+        if there and not with_guide:
+            guide_values = dict.fromkeys(gather.GUIDE_SIGNALS, missing(GUIDE_NOT_ASKED))
         year = record.year or title.year
         signals = {
             **gather.title_signals(record, today=now.date()),
@@ -161,10 +178,11 @@ async def _check(
         title.media_type, signals, cfg.policy, scope, now=now,
         default_min_votes=cfg.integrations.imdb_guide.min_votes,
     )
-    if problem and group == UNCHECKED:
+    named = bool(problem) and group == UNCHECKED
+    if named:
         # Every rule lacks its data for this one reason.
         reasons = (Reason(MISSING, None, problem),)
-    return Checked(title, group, reasons, record), silent
+    return Checked(title, group, reasons, record, named), silent
 
 
 # --- the run -----------------------------------------------------------------
@@ -174,21 +192,25 @@ def _reads_guide(rule: Rule) -> bool:
     return any(SIGNALS[leaf.check].group == "parents_guide" for leaf in rule.leaves())
 
 
-def _plan(policy: Policy, scope: Scope | None, media_types: tuple[str, ...], with_guide: bool) -> Report:
+def _plan(cfg: Config, scope: Scope | None, media_types: tuple[str, ...], with_guide: bool) -> Report:
     """The rules this run leaves out, each named once."""
+    guide_on = cfg.integrations.enabled("imdb_guide")
     others: dict[str, str] = {}
     guide_rules: list[str] = []
     for media_type in media_types:
-        checked, left = title_rules(policy, media_type, scope)
+        checked, left = title_rules(cfg.policy, media_type, scope)
         for rule in left:
             reads = ", ".join(dict.fromkeys(leaf.check for leaf in rule.leaves()))
             others[rule.id] = f"{rule.on_hit} on {reads}"
-        guide_rules += [r.id for r in checked if _reads_guide(r) and r.id not in guide_rules]
+        guide_rules += [r.id for r in checked if guide_on and _reads_guide(r) and r.id not in guide_rules]
     return Report(scope, with_guide, others, guide_rules)
 
 
-async def run(cfg: Config, scope: Scope | None, media_types: tuple[str, ...], with_guide: bool) -> Report:
-    report = _plan(cfg.policy, scope, media_types, with_guide)
+async def run(
+    cfg: Config, scope: Scope | None, media_types: tuple[str, ...], with_guide: bool,
+    progress: Callable[[str], None] = lambda text: None,
+) -> Report:
+    report = _plan(cfg, scope, media_types, with_guide)
     # IMDb is asked only about a type whose rules read it.
     guide_types = {t for t in media_types if with_guide and any(map(_reads_guide, title_rules(cfg.policy, t, scope)[0]))}
     block = cfg.integrations.jellyfin
@@ -196,6 +218,7 @@ async def run(cfg: Config, scope: Scope | None, media_types: tuple[str, ...], wi
     tmdb_client = TMDBClient()
     in_a_row = 0
     try:
+        progress("Reading the library from Jellyfin")
         try:
             titles = await jellyfin.library(media_types)
         except LibraryUnread as exc:
@@ -205,6 +228,7 @@ async def run(cfg: Config, scope: Scope | None, media_types: tuple[str, ...], wi
         for title in titles:
             checked, silent = await _check(title, cfg, scope, tmdb_client, title.media_type in guide_types)
             report.checked.append(checked)
+            progress(f"Checked {len(report.checked)} of {report.total}")
             if silent:
                 report.unanswered += 1
                 in_a_row += 1
@@ -236,29 +260,29 @@ def _line(checked: Checked) -> str:
     rating = "no rating in Jellyfin" if checked.unrated else f"{_plain(title.rating or '')} in Jellyfin"
     why = "; ".join(f"{r.rule}: {r.text}" if r.rule else r.text for r in checked.reasons)
     line = f"  {_named(title.title, title.year)} [{_KINDS[title.media_type]}, {rating}] {_plain(why)}"
-    if checked.differs:
-        line += f" [id {title.tmdb_id} is {_named(checked.tmdb.title, checked.tmdb.year)} at TMDB]"
+    if checked.differs and not checked.named:
+        line += f" [{_named(checked.tmdb.title, checked.tmdb.year)} at TMDB]"
     return line
 
 
 def as_text(report: Report) -> str:
     under = f"the scope {report.scope.id}" if report.scope is not None else "the base policy"
-    lines = [f"Checked {len(report.checked)} titles against {under}."]
+    counts = ", ".join(f"{len(report.group(name))} {word}" for name, _, word in _GROUPS)
+    lines = [counts, "", f"Checked {len(report.checked)} titles against {under}."]
     if report.problem:
         lines.append(f"Not complete: {report.problem}.")
     if report.not_checked:
         lines.append("Not checked here: " + ", ".join(f"{rule} ({why})" for rule, why in report.not_checked.items()) + ".")
     if report.guide_rules and not report.with_guide:
         lines.append(f"Parents guide not read, so not checked: {', '.join(report.guide_rules)}. Add --with-guide.")
-    for name, heading in _GROUPS:
+    for name, heading, _ in _GROUPS:
         found = report.group(name)
         lines += ["", f"{heading} ({len(found)})", *map(_line, found)]
-    notes = []
+    lines.append("")
     if unrated := sum(c.unrated for c in report.checked):
-        notes.append(f"No rating in Jellyfin: {unrated}. A rating limit there may not hide them.")
-    if differing := sum(c.differs for c in report.checked):
-        notes.append(f"Another title or year at TMDB: {differing}. A wrong id gives another title's answer.")
-    return "\n".join([*lines, *([""] if notes else []), *notes])
+        lines.append(f"No rating in Jellyfin: {unrated}. A rating limit there may not hide them.")
+    # Again at the end, which is what a terminal shows of a long report.
+    return "\n".join([*lines, counts])
 
 
 def as_json(report: Report) -> str:
@@ -284,7 +308,7 @@ def as_json(report: Report) -> str:
         "checked": len(report.checked),
         "with_guide": report.with_guide,
         "not_checked_here": [{"rule": rule, "why": why} for rule, why in report.not_checked.items()],
-        **{name: [row(c) for c in report.group(name)] for name, _ in _GROUPS},
+        **{name: [row(c) for c in report.group(name)] for name, _, _ in _GROUPS},
     }, indent=2)
 
 
@@ -294,6 +318,11 @@ def as_json(report: Report) -> str:
 def _fail(text: str, code: int) -> int:
     print(f"library-check: {text}", file=sys.stderr)
     return code
+
+
+def _show_progress(text: str) -> None:
+    """One line that the next one overwrites."""
+    print(f"\x1b[K{text}\r", end="", file=sys.stderr, flush=True)
 
 
 def _scope_named(policy: Policy, wanted: str) -> Scope | None:
@@ -329,10 +358,19 @@ def main(argv: list[str] | None = None, load_config: Callable[[], Config] = get_
         if not cfg.integrations.enabled(name):
             return _fail(f"{label} is not configured; it needs integrations.{name} in the config", 1)
 
+    watched = sys.stderr.isatty() and not args.json
+    how = {"progress": _show_progress} if watched else {}
     try:
-        report = asyncio.run(run(cfg, scope, (args.type,) if args.type else VIDEO, args.with_guide))
+        report = asyncio.run(run(cfg, scope, (args.type,) if args.type else VIDEO, args.with_guide, **how))
     except KeyboardInterrupt:
         return _fail("interrupted, so nothing is reported", 130)
-    print(as_json(report) if args.json else as_text(report))
+    if watched:
+        _show_progress("")
+    try:
+        print(as_json(report) if args.json else as_text(report), flush=True)
+    except BrokenPipeError:
+        # The reader left (`| head`). Python flushes stdout once more at exit, so give it somewhere to go.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     # Said last too: the top of a long report has scrolled away.
     return _fail(report.problem, 1) if report.problem else 0

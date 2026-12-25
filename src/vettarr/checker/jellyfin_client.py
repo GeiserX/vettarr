@@ -1,6 +1,6 @@
 """Is a title already in the Jellyfin library? The `in_library` signal.
 
-Also the whole library, page by page, for `vettarr library-check`. Every
+Also the whole library, in one request, for `vettarr library-check`. Every
 request here is a GET.
 
 Jellyfin is asked for items whose name matches the title, with their
@@ -23,9 +23,9 @@ log = logging.getLogger(__name__)
 _TIMEOUT = 10.0
 _LIMIT = 50
 _ITEM_TYPES = {"movie": "Movie", "series": "Series"}
-_PAGE = 200
-# A page of a large library takes Jellyfin longer than one search.
-_PAGE_TIMEOUT = 60.0
+_MEDIA_TYPES = {kind: name for name, kind in _ITEM_TYPES.items()}
+# A whole library takes Jellyfin longer than one search.
+_LIBRARY_TIMEOUT = httpx.Timeout(300.0, connect=_TIMEOUT)
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,8 @@ class LibraryTitle:
 
     media_type: str
     title: str
+    #: The title in its own language, when Jellyfin holds it.
+    original_title: str | None
     year: int | None
     #: Jellyfin's own rating of it, which its parental limits read.
     rating: str | None
@@ -60,16 +62,20 @@ def _tmdb_id_of(item: object) -> str | None:
     return None
 
 
-def _library_title(item: dict[str, Any]) -> LibraryTitle:
-    """Raises on an item that is not a film or a series."""
-    media_type = next(name for name, kind in _ITEM_TYPES.items() if kind == item["Type"])
+def _library_title(item: dict[str, Any]) -> tuple[str, LibraryTitle]:
+    """The item's id and what it is. Raises on one without an id, or that is no film and no series."""
+    item_id = item["Id"]
+    if not isinstance(item_id, str) or not item_id:
+        raise ValueError("an item without an id")
+    media_type = _MEDIA_TYPES[item["Type"]]
     year, tmdb_id = item.get("ProductionYear"), _tmdb_id_of(item) or ""
-    return LibraryTitle(
+    return item_id, LibraryTitle(
         media_type=media_type,
         title=str(item.get("Name") or ""),
+        original_title=str(item.get("OriginalTitle") or "") or None,
         year=year if isinstance(year, int) and year > 0 else None,
         rating=str(item.get("OfficialRating") or "").strip() or None,
-        tmdb_id=int(tmdb_id) if tmdb_id.isascii() and tmdb_id.isdecimal() and int(tmdb_id) > 0 else None,
+        tmdb_id=int(tmdb_id) if tmdb_id.isdecimal() and int(tmdb_id) > 0 else None,
     )
 
 
@@ -83,45 +89,40 @@ class JellyfinClient:
         await self._http.aclose()
 
     async def library(self, media_types: Iterable[str]) -> list[LibraryTitle]:
-        """Every film and series of these types. Raises ``LibraryUnread`` rather than return a part."""
-        found: dict[str, LibraryTitle] = {}
-        start, total = 0, None
-        while total is None or start < total:
-            params = {
-                "IncludeItemTypes": ",".join(_ITEM_TYPES[name] for name in media_types),
-                "Recursive": "true",
-                "Fields": "ProviderIds",
-                # Oldest first, so a title added meanwhile lands at the end and moves no page.
-                "SortBy": "DateCreated,SortName",
-                "SortOrder": "Ascending",
-                "StartIndex": str(start),
-                "Limit": str(_PAGE),
-            }
-            why = None
-            try:
-                resp = await self._http.get(
-                    f"{self._base}/Items", params=params, timeout=_PAGE_TIMEOUT,
-                    headers={"Authorization": f'MediaBrowser Token="{self._key}"'},
-                )
-                if resp.is_success:
-                    page = resp.json()
-                    items, stated = page["Items"], int(page["TotalRecordCount"])
-                    found.update({str(item["Id"]): _library_title(item) for item in items})
-                else:
-                    why = f"HTTP {resp.status_code}"
-            except httpx.HTTPError as exc:
-                why = type(exc).__name__  # its text can carry the address
-            except Exception:
-                why = "its answer was not a list of titles"
-            if why:
-                raise LibraryUnread(f"Jellyfin could not be read ({why})", len(found), total)
-            total = max(total or 0, stated)
-            if not items:
-                break
-            start += len(items)
-        if len(found) < (total or 0):
-            # A title removed while the pages were read moves the next one past us.
-            raise LibraryUnread("Jellyfin listed fewer titles than it counts", len(found), total)
+        """Every film and series of these types. Raises ``LibraryUnread`` rather than return a part.
+
+        One request, not pages: a title removed between two pages would move
+        the next one past us, and the counts could still agree. The answer is
+        some hundred bytes a title.
+        """
+        params = {
+            "IncludeItemTypes": ",".join(_ITEM_TYPES[name] for name in media_types),
+            "Recursive": "true",
+            "Fields": "ProviderIds,OriginalTitle",
+            "EnableImages": "false",
+            "EnableUserData": "false",
+        }
+        try:
+            resp = await self._http.get(
+                f"{self._base}/Items", params=params, timeout=_LIBRARY_TIMEOUT,
+                headers={"Authorization": f'MediaBrowser Token="{self._key}"'},
+            )
+        except Exception as exc:
+            # Never its text, which can carry the address.
+            raise LibraryUnread(f"Jellyfin could not be read ({type(exc).__name__})", 0, None) from None
+        if not resp.is_success:
+            raise LibraryUnread(f"Jellyfin could not be read (HTTP {resp.status_code})", 0, None)
+        try:
+            answer = resp.json()
+            found = dict(_library_title(item) for item in answer["Items"])
+        except Exception:
+            why = "Jellyfin could not be read (its answer was not a list of titles)"
+            raise LibraryUnread(why, 0, None) from None
+        total = answer.get("TotalRecordCount")
+        if not isinstance(total, int) or total < 0:
+            raise LibraryUnread("Jellyfin did not say how many titles it has", len(found), None)
+        if len(found) != total:
+            raise LibraryUnread("Jellyfin listed another number of titles than it counts", len(found), total)
         return list(found.values())
 
     async def has_tmdb_id(

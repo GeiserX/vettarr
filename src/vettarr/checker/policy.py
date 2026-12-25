@@ -806,10 +806,13 @@ def evaluate(
 
 # --- a title already in the library -------------------------------------------
 
-# What the rules say about a title that is already there. ``CLEAR`` is the fourth.
+# What the rules say about a title that is already there. ``CLEAR`` is the fifth.
 REFUSED = "refused"
 ASKED = "asked"
 UNCHECKED = "unchecked"
+CLEAR_WITHOUT_GUIDE = "clear_without_guide"
+#: Why a parents-guide signal is missing when the guide is there to ask and nobody did.
+GUIDE_NOT_ASKED = "parents guide not asked"
 
 
 def title_rules(policy: Policy, media_type: str, scope: Scope | None = None) -> tuple[list[Rule], list[Rule]]:
@@ -827,6 +830,20 @@ def title_rules(policy: Policy, media_type: str, scope: Scope | None = None) -> 
     return checked, others
 
 
+def _open_leaves(
+    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes: int, stops: bool = True
+) -> list[Condition]:
+    """Every leaf whose missing data leaves this condition open; a leaf in a settled part is none of them."""
+    if not cond.is_group:
+        return [cond]
+    inner = stops if cond.not_ is None else not stops
+    return [
+        leaf for child in cond.children
+        if _condition(child, signals, lists, min_votes, inner, silence_clears=False)[0] is None
+        for leaf in _open_leaves(child, signals, lists, min_votes, inner)
+    ]
+
+
 def check_title(
     media_type: str,
     signals: Mapping[str, Any],
@@ -838,10 +855,12 @@ def check_title(
 ) -> tuple[str, tuple[Reason, ...]]:
     """What the rules about the title itself say of one already in the library.
 
-    ``REFUSED``, ``ASKED``, ``UNCHECKED`` or ``CLEAR``, with the reasons. The
-    hits are the ones ``evaluate`` finds. Missing data is read more strictly:
-    here nothing waits and no ``when_missing`` lets a title through, so
-    ``CLEAR`` means every one of these rules had its data and none hit.
+    ``REFUSED``, ``ASKED``, ``UNCHECKED``, ``CLEAR_WITHOUT_GUIDE`` or
+    ``CLEAR``, with the reasons. The hits are the ones ``evaluate`` finds.
+    Missing data is read more strictly: here nothing waits and no
+    ``when_missing`` lets a title through, so ``CLEAR`` means every one of
+    these rules had its data and none hit. ``CLEAR_WITHOUT_GUIDE`` is that,
+    but for the parents guide nobody asked for (``GUIDE_NOT_ASKED``).
     """
     mode = type_policy(policy, media_type, scope).mode
     if mode == "never":
@@ -858,6 +877,7 @@ def check_title(
     signals, _, _ = _votes_that_count(signals, now)
     found: dict[str, list[Reason]] = {REJECT: [], REVIEW: []}
     gaps: list[Reason] = []
+    only_the_guide = True
     for rule in rules:
         hit, text, _ = _condition(rule, signals, policy.lists, min_votes)
         if hit:
@@ -867,10 +887,17 @@ def check_title(
             hit, text, _ = _condition(rule, signals, policy.lists, min_votes, silence_clears=False)
         if hit is None:
             gaps.append(Reason(MISSING, rule.id, text))
+            only_the_guide = only_the_guide and all(
+                signals.get(leaf.check) == missing(GUIDE_NOT_ASKED)
+                for leaf in _open_leaves(rule, signals, policy.lists, min_votes)
+            )
     if found[REJECT]:
         return REFUSED, (*found[REJECT], *found[REVIEW])
     if found[REVIEW]:
         return ASKED, tuple(found[REVIEW])
+    if gaps and only_the_guide:
+        checked = f"{len(rules) - len(gaps)} of {len(rules)} checked"
+        return CLEAR_WITHOUT_GUIDE, (Reason(CLEAR, None, f"no rule hit ({checked})"),)
     if gaps:
         return UNCHECKED, tuple(gaps)
     return CLEAR, (Reason(CLEAR, None, f"no rule hit ({len(rules)} checked)"),)

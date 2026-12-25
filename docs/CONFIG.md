@@ -48,6 +48,10 @@ vettarr config example           # print config.example.yaml
 
 `python -m vettarr.config ...` runs the same commands. Neither needs an environment variable for `example`, nor for `check` unless the file references one.
 
+- `check` exits 0 when valid, 1 when not (errors on stderr, one per line), 2 on bad usage. Warnings are things that are valid but probably unintended: a rule reading TMDB data with `tmdb` off, a type in mode `rules` that no rule applies to, a rule that points at an empty list, a rating or a resolution that can never match, a rule that reviews or rejects placed after an `approve` rule for the same type, a web UI with no auth, a source limited to reviewers with no reviewers, a seerr source that can take no request (`integrations.tmdb` off, or `allowed_senders: reviewers`), a `webhook_secret` with no `web` block to serve the webhook, more than one seerr source, more than one abreq source, a keep-alive whose jitter is not below its interval, an empty `deliver` while the download client, Radarr or Sonarr is on, a `deliver` that leaves media types out, a delivery to Radarr or Sonarr with no `root_folder` or `quality_profile`, `google_books` on without an `api_key`. The two `deliver` warnings are also logged when the app starts.
+- `import-env` reads `TELEGRAM_*`, `TMDB_API_KEY`, `PROWLARR_*`, `QBITTORRENT_*`, `TRACKER_N_*`, `AUTO_APPROVE_*`, `MIN_GUIDE_VOTES`, `GOOGLE_BOOKS_API_KEY`, `WEB_PORT` and `SESSION_DIR`. Secrets become `${VAR}` references, never values; so does a URL that carries a password, a query string or a fragment, since any of those can hold a token. A tracker `username` is written as a value. With `-o` it writes through the writer (refused under `CONFIG_READONLY`, validated first, `.bak` kept); without it, it prints. What lived in code rather than in the environment is not imported, and the file says where it goes: the card format, tracker link patterns, qBittorrent categories and save paths, keyword, genre and subject lists, and the release words, written as their English defaults. Each tracker's `thank` and `keep_alive` are written with `enabled: false` and UNIT3D's path, ready to turn on.
+- The policy `import-env` writes is the public default (the four rules in `config.example.yaml`), with the type modes and thresholds from the environment. Those rules read films and series only, so a book type the environment allowed is written in mode `rules` with no rule that applies to it, and is held for a person until the file gives it one. `integrations.tmdb.language` is written as `es-ES`, the language the app asked TMDB in before the setting existed.
+
 ### `library-check`
 
 ```
@@ -60,27 +64,26 @@ Checks the films and series already in Jellyfin against the [`policy`](#policy),
 |---|---|
 | `--scope NAME` | Checks against this [scope](#scopes), by its `id` or its `name`. Without it, the base policy. |
 | `--type` | Only films (`movie`) or only `series`. |
-| `--with-guide` | Reads the IMDb parents guide too. That takes at least two seconds a title. Without it, a rule on an `imdb.*` signal is not checked, and a title that needs the rule is not clear. |
+| `--with-guide` | Reads the IMDb parents guide too. That takes at least two seconds a title. Without it, a rule on an `imdb.*` signal is not checked, and a title that only lacks the guide is clear so far, not clear. |
 | `--json` | Prints only JSON on stdout. |
 
-Each title is read from TMDB by the id Jellyfin has for it, and lands in one group:
+Each title is read from TMDB by the id Jellyfin has for it, and lands in one group. The number of titles in each is the first line and the last.
 
 1. **Would be refused.** A `reject` rule hits.
 2. **Would be asked about.** A `review` rule hits, the type's mode is `never`, or no rule applies to the type.
-3. **Could not be checked.** Jellyfin has no TMDB id for it, TMDB did not answer, or a rule lacks its data. A type in mode `always` is here too, because no rule is checked for it.
-4. **Clear.** Every rule that can be checked here had its data, and none hit.
+3. **Could not be checked.** Jellyfin has no TMDB id for it, the id is another title's, TMDB did not answer, or a rule lacks its data. A type in mode `always` is here too, because no rule is checked for it.
+4. **Clear so far.** Only the parents guide is missing, and `--with-guide` was not given.
+5. **Clear.** Every rule that can be checked here had its data, and none hit.
 
 Missing data is read more strictly than in a [decision](#how-a-decision-is-made). `when_missing: approve` clears nothing here. Nor does an empty list, or a title with no rating in any country that an `any_of` rule names.
 
 Only `review` and `reject` rules are checked, and only when every condition is a title signal or an `imdb.*` signal. The other rules are named once as "not checked here": size, seeders, sender, `in_library` and so on. `approve` rules are among them, so a title that one of them would let through can still be listed.
 
-A title with no rating in Jellyfin is marked, because a rating limit there may not hide it. When the title or the year differs from TMDB's, both are printed: the id may be wrong, and a wrong id gives another title's answer.
+A title with no rating in Jellyfin is marked, because a rating limit there may not hide it.
 
-The exit code is 0 when every title was looked at, whatever was found. It is 1 when Jellyfin or TMDB is not configured, when a lookup got no answer, or when the run stopped halfway (`stopped after N of M`). Three titles in a row with no answer stop it. If Jellyfin's list cannot be read to its end, no title is checked. It is 2 for an option or a scope that does not exist.
+The id can be wrong, and then TMDB answers for another title. So the title and the year have to match the record, by the same check a post has to pass: titles that are nearly the same, and years at most one apart. Jellyfin's title or its original title may match TMDB's title or its original title, so a translated library is fine. If none matches, set `integrations.tmdb.language` to the language of the library. When a title that matches is written in another way at TMDB, both are printed.
 
-- `check` exits 0 when valid, 1 when not (errors on stderr, one per line), 2 on bad usage. Warnings are things that are valid but probably unintended: a rule reading TMDB data with `tmdb` off, a type in mode `rules` that no rule applies to, a rule that points at an empty list, a rating or a resolution that can never match, a rule that reviews or rejects placed after an `approve` rule for the same type, a web UI with no auth, a source limited to reviewers with no reviewers, a seerr source that can take no request (`integrations.tmdb` off, or `allowed_senders: reviewers`), a `webhook_secret` with no `web` block to serve the webhook, more than one seerr source, more than one abreq source, a keep-alive whose jitter is not below its interval, an empty `deliver` while the download client, Radarr or Sonarr is on, a `deliver` that leaves media types out, a delivery to Radarr or Sonarr with no `root_folder` or `quality_profile`, `google_books` on without an `api_key`. The two `deliver` warnings are also logged when the app starts.
-- `import-env` reads `TELEGRAM_*`, `TMDB_API_KEY`, `PROWLARR_*`, `QBITTORRENT_*`, `TRACKER_N_*`, `AUTO_APPROVE_*`, `MIN_GUIDE_VOTES`, `GOOGLE_BOOKS_API_KEY`, `WEB_PORT` and `SESSION_DIR`. Secrets become `${VAR}` references, never values; so does a URL that carries a password, a query string or a fragment, since any of those can hold a token. A tracker `username` is written as a value. With `-o` it writes through the writer (refused under `CONFIG_READONLY`, validated first, `.bak` kept); without it, it prints. What lived in code rather than in the environment is not imported, and the file says where it goes: the card format, tracker link patterns, qBittorrent categories and save paths, keyword, genre and subject lists, and the release words, written as their English defaults. Each tracker's `thank` and `keep_alive` are written with `enabled: false` and UNIT3D's path, ready to turn on.
-- The policy `import-env` writes is the public default (the four rules in `config.example.yaml`), with the type modes and thresholds from the environment. Those rules read films and series only, so a book type the environment allowed is written in mode `rules` with no rule that applies to it, and is held for a person until the file gives it one. `integrations.tmdb.language` is written as `es-ES`, the language the app asked TMDB in before the setting existed.
+The exit code is 0 when every title was looked at, whatever was found. It is 1 when Jellyfin or TMDB is not configured, when a lookup got no answer, when the run stopped halfway (`stopped after N of M`), or when the output was cut short (`| head`). Three titles in a row with no answer stop it. The library is read in one request. If that fails, or the list is not as long as Jellyfin says, no title is checked. It is 2 for an option or a scope that does not exist.
 
 ## The Python API
 
