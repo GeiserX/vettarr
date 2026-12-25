@@ -43,7 +43,7 @@ from vettarr.models import (
     MediaType,
     Recommendation,
 )
-from vettarr.parser.regex_parser import classify_non_media, parse_message
+from vettarr.parser.regex_parser import classify_non_media, drop_bracketed, parse_message
 from vettarr.searcher.qbittorrent_client import QBittorrentClient, category_for
 
 log = logging.getLogger(__name__)
@@ -64,8 +64,6 @@ RERUN_MAX_LOOPS = 50
 tmdb_client = TMDBClient()
 _qbt = QBittorrentClient()
 
-_PARENS = re.compile(r"\([^)]*\)")
-_BRACKETS = re.compile(r"\[[^\]]*\]")
 _QUOTES = re.compile(r'["""\'«»]')
 _YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 _QUALITY = re.compile(
@@ -75,7 +73,8 @@ _QUALITY = re.compile(
     r"epub|pdf|m4a|m4b|mp3|azw3?|mobi|cbr|cbz|mkv|avi|mp4)\b",
     re.IGNORECASE,
 )
-_AUTHOR_SEP = re.compile(r"\s+[-–—]\s+")
+# Read from the first space of a run: trying each one costs the square of its length.
+_AUTHOR_SEP = re.compile(r"(?<!\s)\s+[-–—]\s+")
 _FILE_EXT = re.compile(r"\.\w{2,4}$")
 
 _MIN_NORM_LEN = 6
@@ -146,8 +145,8 @@ def _without_edition(title: str) -> str:
 def normalize_title(title: str, media_type: MediaType | None = None) -> str:
     """Reduce a title to its core words for duplicate comparison."""
     t = _FILE_EXT.sub("", title)
-    t = _PARENS.sub(" ", t)
-    t = _BRACKETS.sub(" ", t)
+    t = drop_bracketed(t, "()", " ")
+    t = drop_bracketed(t, "[]", " ")
     t = _QUOTES.sub("", t)
     # Only strip at author/group separator for video types;
     # for books/music "Author - Title" is the full meaningful title

@@ -132,8 +132,9 @@ class _Scalars:
 
 
 class _Result:
-    def __init__(self, rows):
+    def __init__(self, rows, rowcount=None):
         self._rows = list(rows)
+        self.rowcount = len(self._rows) if rowcount is None else rowcount
 
     def all(self):
         return list(self._rows)
@@ -216,7 +217,7 @@ class FakeSession:
                 key = column if isinstance(column, str) else column.key
                 setattr(row, key, value.effective_value if isinstance(value, BindParameter) else value)
         if not statement._returning:
-            return _Result([])
+            return _Result([], rowcount=len(hit))
         keys = [c.key for c in statement._returning]
         Row = namedtuple("Row", keys)
         return _Result([Row(*(getattr(r, k) for k in keys)) for r in hit])

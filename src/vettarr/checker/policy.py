@@ -86,7 +86,8 @@ OUTCOMES = (APPROVE, REVIEW, REJECT, WAIT)
 # Reason kinds. `rule` is a rule that hit; `missing` and `unavailable` a rule
 # that could not be checked; `clear` what an approval rested on; `scope` the
 # scope a decision was made under, always the last reason; `legacy` a reason
-# written before reasons were structured.
+# written before reasons were structured; `unread` a .torrent too large to
+# check, found at intake or while deciding.
 RULE = "rule"
 MISSING = "missing"
 UNAVAILABLE = "unavailable"
@@ -100,6 +101,7 @@ EXPIRED = "expired"
 CLEAR = "clear"
 SCOPE = "scope"
 LEGACY = "legacy"
+UNREAD = "unread"
 
 # Reasons a review came from the settings, not from anything found about the
 # item. The backlog re-run re-decides exactly these.
@@ -108,6 +110,8 @@ SETTINGS_KINDS = frozenset({SETTING, SHADOW, TYPE})
 META_DUPLICATE = "_duplicate"
 META_IDENTITY = "_identity"
 META_NO_TITLE = "_no_title"
+#: Why the .torrent this item downloads was not read, when it is over a limit.
+META_UNREAD = "_unread"
 #: The first day anyone could watch the title, ``YYYY-MM-DD`` (TMDB).
 META_RELEASED_ON = "_released_on"
 #: Country -> every distinct rating TMDB lists for it.
@@ -124,7 +128,7 @@ LEGACY_NOT_IN_TYPE_LIST = " is not in the auto-approve list"
 # the matched TMDB record, so a wrong match answers them for another title.
 _TMDB_RECORD_SIGNALS = frozenset({"status", "episode_count", "in_library"})
 # Reasons that say something was found about the item itself.
-_FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY})
+_FINDING_KINDS = frozenset({RULE, DUPLICATE, IDENTITY, UNREAD})
 
 _SEVERITY_RANK = {name: n for n, name in enumerate(SEVERITIES)}
 _RESOLUTION_RANK = {name: n for n, name in enumerate(RESOLUTIONS)}
@@ -194,6 +198,21 @@ def legacy_reasons(reasons: Any, auto_reasons: Iterable[str] | None) -> list[Rea
             kind = LEGACY
         out.append(Reason(kind, None, text))
     return out
+
+
+def unread_reason(why: str) -> Reason:
+    """The reason that keeps an item from the policy from now on (``unread_torrent``)."""
+    return Reason(UNREAD, None, f"The .torrent was not read: {why}. Nothing in it was checked.")
+
+
+def unread_torrent(reasons: Any) -> str | None:
+    """Why the item's ``.torrent`` was not read, when it was not.
+
+    Such an item is a person's alone: what the policy would decide it on is
+    the name its sender gave the file. The reason stays on the row whatever
+    its status and ``error_message`` become.
+    """
+    return next((r.text for r in legacy_reasons(reasons, None) if r.kind == UNREAD), None)
 
 
 def unavailable(integration: str, why: str | None = None) -> dict[str, str]:
@@ -710,6 +729,10 @@ def evaluate(
     if approved_by is not None:
         return done(APPROVE, approved_by, *notes)
     if gaps:
+        if signals.get(META_UNREAD):
+            # Not data that is late or was never there: the file was in hand
+            # and refused, so no `when_missing` speaks for it.
+            return done(REVIEW, unread_reason(str(signals[META_UNREAD])), *gaps, *notes)
         # A review now beats a wait, which ends in review at the latest.
         if "review" in held:
             # The gaps that asked for a person lead, so the card names them.

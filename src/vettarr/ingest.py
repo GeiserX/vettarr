@@ -50,12 +50,13 @@ import httpx
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from vettarr import dryrun, events
+from vettarr import bencode, dryrun, events
 from vettarr.checker.folding import normalise, written_names
+from vettarr.checker.policy import unread_reason
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
-from vettarr.parser.regex_parser import has_release_structure, should_skip_message
+from vettarr.parser.regex_parser import drop_bracketed, has_release_structure, should_skip_message
 
 if TYPE_CHECKING:
     from vettarr.config.schema import Config, Source
@@ -72,6 +73,9 @@ PHOTOS_DIR = Path("/data/photos")
 #: lets a bot fetch. A real one is far smaller; a film renamed ``x.torrent``
 #: is not read into memory.
 MAX_TORRENT_BYTES = 20 * 1024 * 1024
+#: The longest torrent name that is read as one: the length of a Telegram
+#: message, which is what everything after this reads. A file system stops at 255.
+MAX_NAME_CHARS = 4096
 
 _TMDB_BASE = "https://api.themoviedb.org/3"
 
@@ -273,43 +277,21 @@ def source_for(source_key: str | None, chat_id: int, config: Config | None = Non
 # ---------------------------------------------------------------------------
 
 
-def _bdecode(data: bytes, pos: int = 0) -> tuple[Any, int]:
-    token = data[pos:pos + 1]
-    if token == b"i":
-        end = data.index(b"e", pos)
-        return int(data[pos + 1:end]), end + 1
-    if token == b"l":
-        pos += 1
-        out: list = []
-        while data[pos:pos + 1] != b"e":
-            if pos >= len(data):
-                raise ValueError("unterminated list")
-            value, pos = _bdecode(data, pos)
-            out.append(value)
-        return out, pos + 1
-    if token == b"d":
-        pos += 1
-        mapping: dict = {}
-        while data[pos:pos + 1] != b"e":
-            if pos >= len(data):
-                raise ValueError("unterminated dict")
-            key, pos = _bdecode(data, pos)
-            if not isinstance(key, bytes):
-                raise ValueError("a dictionary key that is not a string")
-            mapping[key], pos = _bdecode(data, pos)
-        return mapping, pos + 1
-    if token.isdigit():
-        colon = data.index(b":", pos)
-        start = colon + 1
-        end = start + int(data[pos:colon])
-        if end > len(data):
-            raise ValueError("truncated string")
-        return data[start:end], end
-    raise ValueError("not bencoded")
-
-
-def _text(value: Any) -> str:
-    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+def _read_torrent(data: bytes) -> tuple[str | None, list[str]]:
+    """``torrent_name``, but a torrent over a limit raises ``bencode.TooLarge`` saying which."""
+    try:
+        meta = bencode.decode(data)
+        info = meta.get(b"info") if isinstance(meta, dict) else None
+        name = bencode.torrent_name(info) if isinstance(info, dict) else None
+        if name is None:
+            return None, []
+        if len(name) > MAX_NAME_CHARS:
+            raise bencode.TooLarge(f"its name has {len(name):,} characters, over the {MAX_NAME_CHARS:,} this app reads")
+        return name, bencode.file_names(info, strict=True) or [name]
+    except bencode.TooLarge:
+        raise
+    except ValueError:
+        return None, []
 
 
 def torrent_name(data: bytes) -> tuple[str | None, list[str]]:
@@ -319,25 +301,9 @@ def torrent_name(data: bytes) -> tuple[str | None, list[str]]:
     file that is bencode but not a torrent reads as (None, []), never raises.
     """
     try:
-        meta, _ = _bdecode(data)
-    except (ValueError, IndexError, RecursionError):
+        return _read_torrent(data)
+    except bencode.TooLarge:
         return None, []
-    info = meta.get(b"info") if isinstance(meta, dict) else None
-    if not isinstance(info, dict) or not isinstance(info.get(b"name"), bytes) or not info[b"name"]:
-        return None, []
-    name = _text(info[b"name"])
-    listed = info.get(b"files")
-    if listed is None:
-        return name, [name]
-    if not isinstance(listed, list):
-        return None, []
-    files = []
-    for entry in listed:
-        path = entry.get(b"path") if isinstance(entry, dict) else None
-        if not (isinstance(path, list) and path and isinstance(path[-1], bytes)):
-            return None, []
-        files.append(_text(path[-1]))
-    return name, files or [name]
 
 
 def magnet_name(magnet: str) -> str | None:
@@ -353,7 +319,7 @@ def split_release_name(name: str) -> tuple[str | None, int | None, str | None]:
     ("Some Film", 2024, None); ``Show.S02E01.720p`` as ("Show", None, "S02").
     """
     text = _FILE_EXT.sub("", name.strip())
-    text = re.sub(r"\[[^\]]*\]", " ", text)
+    text = drop_bracketed(text, "[]", " ")
     tokens = re.sub(r"[._]+", " ", text).split()
     year = season = None
     cut = len(tokens)
@@ -544,10 +510,11 @@ async def read(
     """What the message is: (kind, the raw text to store, what intake resolved).
 
     ``source`` is the key of the source the message came from: a post is
-    recognised by that source's formats.
+    recognised by that source's formats. Raises ``bencode.TooLarge`` for a
+    linked torrent over a limit.
     """
     if torrent is not None:
-        name, files = torrent_name(torrent)
+        name, files = await asyncio.to_thread(torrent_name, torrent)
         raw = "\n".join(part for part in (name, text) if part)
         return "torrent", raw, await resolve_name(name, files) if name else None
     if (m := _MAGNET.search(text)) is not None:
@@ -569,7 +536,11 @@ async def read(
             # fetch it (`ingest` records that on the item).
             return "tracker_link", text, None
         data = await _linked_torrent(urls)
-        name, files = torrent_name(data) if data else (None, [])
+        try:
+            name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
+        except bencode.TooLarge as exc:
+            exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
+            raise
         if name:
             return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
         return "post", text, None
@@ -710,37 +681,39 @@ def _has_torrent(message: Incoming) -> bool:
     return message.fetch_document is not None and (message.document_name or "").lower().endswith(".torrent")
 
 
-async def _fetch_torrent(message: Incoming) -> bytes | None:
-    from vettarr.searcher.qbittorrent_client import torrent_info_hash
-
+async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
+    """The message's ``.torrent``, and why it was not read when it is over a limit."""
     if not _has_torrent(message):
-        return None
+        return None, None
     if message.document_size is not None and message.document_size > MAX_TORRENT_BYTES:
         log.warning(
             "Message %d carries a .torrent of %d bytes, over the %d this app downloads; not read",
             message.message_id, message.document_size, MAX_TORRENT_BYTES,
         )
-        return None
+        return None, None
     try:
         data = await message.fetch_document()
     except Exception:
         log.exception("Downloading the .torrent of message %d failed", message.message_id)
-        return None
+        return None, None
     # Whoever posted the file chose every byte of it: anything that is not a
-    # torrent with a name, however it fails to be one, is refused here.
+    # torrent with a name, however it fails to be one, is refused here. In a
+    # thread: the largest takes about a second, and nothing else waits for it.
     try:
         is_torrent = (
             len(data) <= MAX_TORRENT_BYTES
-            and torrent_info_hash(data) is not None
-            and torrent_name(data)[0] is not None
+            and (await asyncio.to_thread(_read_torrent, data))[0] is not None
         )
+    except bencode.TooLarge as exc:
+        log.warning("The .torrent of message %d was not read: %s", message.message_id, exc)
+        return data, str(exc)
     except Exception:
         log.exception("Reading the .torrent of message %d failed", message.message_id)
         is_torrent = False
     if not is_torrent:
         log.warning("Message %d carries a .torrent that is not one", message.message_id)
-        return None
-    return data
+        return None, None
+    return data, None
 
 
 async def ingest(source: Source, message: Incoming) -> IngestResult:
@@ -758,13 +731,26 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
     if existing is not None:
         return IngestResult("duplicate", "post", item_id=existing)
 
-    torrent = await _fetch_torrent(message)
+    torrent, unread = await _fetch_torrent(message)
     if torrent is None and not readable:
         return IngestResult("skipped")
 
-    kind, raw_text, resolved = await read(
-        text, torrent, private=source.kind == "bot" and source.chat == "private", source=source.key,
-    )
+    if unread is not None:
+        # Perhaps an honest torrent, so it is not dropped; named by its file,
+        # it waits for a person and never enters the pipeline.
+        kind: Kind = "torrent"
+        raw_text = "\n".join(part for part in (message.document_name, text) if part)
+        resolved = await resolve_name(message.document_name or "")
+    else:
+        try:
+            kind, raw_text, resolved = await read(
+                text, torrent, private=source.kind == "bot" and source.chat == "private", source=source.key,
+            )
+        except bencode.TooLarge as exc:
+            log.warning("The torrent message %d links was not read: %s", message.message_id, exc)
+            kind, unread = "tracker_link", str(exc)
+            raw_text = "\n".join(part for part in (exc.name, text) if part)
+            resolved = await resolve_name(exc.name) if exc.name else None
     values: dict = {
         "telegram_message_id": message.message_id,
         "telegram_chat_id": message.chat_id,
@@ -779,6 +765,11 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         values.update(title=resolved.title[:500], year=resolved.year, media_type=resolved.media_type)
         if resolved.season:
             values["season"] = resolved.season
+    if unread is not None:
+        values.update(status=ItemStatus.PENDING_REVIEW, reasons=[unread_reason(unread).to_json()])
+        if kind == "tracker_link":
+            # The pipeline would have read it off the text: approving adds this very torrent.
+            values["external_links"] = _URL.findall(text)
     item_id = await _insert(values)
     if item_id is None:
         return IngestResult("duplicate", kind)
@@ -790,7 +781,9 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
     # else's named the item and is not needed again.
     if torrent is not None and direct_adds_allowed(source, message.sender_id):
         _save_torrent(item_id, torrent)
-    if _queue is not None:
+    if unread is not None:
+        await held_for_review(item_id)
+    elif _queue is not None:
         _queue.put_nowait(item_id)
     if source.kind == "bot":
         # What the message was read as and where from; never its text.
