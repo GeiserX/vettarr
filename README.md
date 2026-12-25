@@ -105,7 +105,7 @@ policy:
         - {id: kids-ask, check: certification, at_least: US:PG-13, on_hit: review}   # and TV-14
 ```
 
-1. Put `SEERR_API_KEY` (Seerr: Settings, General), `TMDB_API_KEY`, `JELLYFIN_API_KEY` and `WEB_PASSWORD_HASH` in `.env`. Leave the `jellyfin` line out if you do not use it. Replace the two `http://` addresses with ones the vettarr container can reach, such as `http://192.168.1.10:5055`, and `17, 23` with your kids' user ids: the number at the end of the address of their page in Seerr.
+1. Put `SEERR_API_KEY` (Seerr: Settings, General), `TMDB_API_KEY`, `JELLYFIN_API_KEY` and `WEB_PASSWORD_HASH` in `.env`. Leave the `jellyfin` line out if you do not use it. Replace the two `http://` addresses with ones the vettarr container can reach, such as `http://my-server:5055`, and `17, 23` with your kids' user ids: the number at the end of the address of their page in Seerr.
    `config check` warns that books, comics, magazines and music have no rule. That is expected here: only films and series come from Seerr.
 2. In Seerr, take the Auto-Approve permissions away from the accounts vettarr should decide for. Seerr approves their requests at once otherwise, and vettarr never sees them.
 3. Read the decisions for a few days. Then change `shadow` to `on`.
