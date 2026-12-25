@@ -54,11 +54,28 @@
         <h2 id="verdict-title" class="section-title">Verdict</h2>
         {% if card.verdict %}
         <p><span class="badge badge-{{ card.verdict[1] }}">{{ card.verdict[0] }}</span>
-            <span class="text-sm text-muted">{% if d.decided %}decided {{ d.decided }}{% endif %}{% if item.policy_version %} · policy {{ item.policy_version }}{% endif %}</span></p>
+            <span class="text-sm text-muted">{% if d.decided %}decided {{ d.decided }}{% endif %}{% if item.policy_version %} · policy {{ item.policy_version }}{% endif %}{% if d.explanation and d.explanation.scope %} · scope {{ d.explanation.scope.name or d.explanation.scope.id }}{% endif %}</span></p>
         {% else %}
         <p class="text-muted">The policy has not decided this item.</p>
         {% endif %}
-        {% if card.reasons %}
+        {% if d.rules_changed %}
+        <p class="notice notice-warn mt-2">The rules have changed since this decision. Showing the stored reasons only.</p>
+        {% endif %}
+        {% if d.explanation and d.explanation.rules %}
+        {% if d.other_reasons %}
+        <ul class="reasons">
+            {% for line in d.other_reasons %}<li>{{ bits.reason(line) }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+        <ul class="rule-checks">
+            {% for check in d.explanation.rules %}
+            <li class="rule-check rule-check-{{ check.outcome }}{% if check.outcome == 'hit' %} rule-check-hit-{{ check.on_hit }}{% endif %}">
+                <span class="rule-check-text"><strong>{{ check.title }}:</strong> {{ check.expects }}.{% if check.found %} {{ check.found }}.{% endif %}</span>
+                <span class="badge badge-{{ check.tone }}">{{ check.verdict }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        {% elif card.reasons %}
         <ul class="reasons">
             {% for line in card.reasons %}<li>{{ bits.reason(line) }}</li>{% endfor %}
         </ul>

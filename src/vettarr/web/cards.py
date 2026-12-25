@@ -28,6 +28,8 @@ from sqlalchemy import Select, and_, func, or_, select
 
 from vettarr import actions, delivery, dryrun, events, ingest
 from vettarr.checker import policy
+from vettarr.config.runtime import get_config
+from vettarr.config.schema import Policy
 from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
 from vettarr.searcher import search_service
@@ -298,6 +300,8 @@ class Card:
     #: False when nothing is set up to search with: no Prowlarr, and no
     #: provider with a search of its own.
     searchable: bool = True
+    #: The running policy, when available, so rule names and explanations can be shown.
+    policy: Policy | None = None
 
     @property
     def id(self) -> int:
@@ -419,15 +423,28 @@ class Card:
     def verdict(self) -> tuple[str, str] | None:
         return _VERDICT.get(self.outcome or "")
 
+    def _rule_names(self) -> dict[str, str]:
+        """Rule id -> rule name, only when the running policy is the one that decided."""
+        if self.policy is None or self.item.policy_version != policy.policy_version(self.policy):
+            return {}
+        signals = self.item.signals if isinstance(self.item.signals, Mapping) else {}
+        scope = policy.applying_scope(self.policy, signals)
+        names = {r.id: r.name for r in self.policy.rules if r.name}
+        if scope is not None:
+            names.update({r.id: r.name for r in scope.rules if r.name})
+        return names
+
     @property
     def reasons(self) -> list[ReasonLine]:
         """The decision's reasons in words. Shadow mode's line goes last: it says
         what the settings did, and the rest says what the policy found."""
+        rule_names = self._rule_names()
         lines = []
         for reason in policy.legacy_reasons(self.item.reasons, self.item.auto_reasons):
             if not reason.text or (reason.kind == policy.UNREAD and self.failed):
                 continue
-            text = words.reason(reason.text)
+            rule_name = rule_names.get(reason.rule) if reason.rule else None
+            text = words.reason(reason.text, rule_name=rule_name)
             note = reason.kind if reason.rule and reason.kind != policy.RULE else ""
             lines.append(ReasonLine(
                 tag=reason.rule or reason.kind,
@@ -750,6 +767,49 @@ class Detail:
     post_link: str | None = None
     #: Where the item went, or where approving sends it; None for the download client.
     delivery: str | None = None
+    policy: Policy | None = None
+    default_min_votes: int = 20
+
+    @property
+    def rules_changed(self) -> bool:
+        """True when the item was decided under a different policy than today's."""
+        if self.policy is None or self.card.verdict is None:
+            return False
+        return self.card.item.policy_version != policy.policy_version(self.policy)
+
+    @functools.cached_property
+    def explanation(self) -> policy.Explanation | None:
+        """Rule-by-rule explanation from the stored snapshot, only when today's rules decided it."""
+        if self.policy is None or self.card.verdict is None or self.rules_changed:
+            return None
+        signals = self.card.item.signals
+        if not isinstance(signals, Mapping):
+            return None
+        return policy.explain(
+            self.card.item,
+            signals,
+            self.policy,
+            now=self.card.item.auto_decided_at,
+            default_min_votes=self.default_min_votes,
+        )
+
+    @property
+    def other_reasons(self) -> list[ReasonLine]:
+        """Non-rule stored reasons (shadow mode, expiry, setting) shown beside the rule list."""
+        skip = {policy.RULE, policy.MISSING, policy.UNAVAILABLE, policy.NOTIFY, policy.CLEAR, policy.SCOPE}
+        rule_names = self.card._rule_names()
+        lines = []
+        for reason in policy.legacy_reasons(self.card.item.reasons, self.card.item.auto_reasons):
+            if not reason.text or reason.kind in skip or (reason.kind == policy.UNREAD and self.card.failed):
+                continue
+            rule_name = rule_names.get(reason.rule) if reason.rule else None
+            lines.append(ReasonLine(
+                tag=reason.rule or reason.kind,
+                note="",
+                text=words.reason(reason.text, rule_name=rule_name),
+                finding=reason.kind in _FINDINGS,
+            ))
+        return sorted(lines, key=lambda line: line.tag == policy.SHADOW)
 
     @property
     def read(self) -> list[tuple[str, str]]:
@@ -826,15 +886,17 @@ def detail_of(
     to_client: bool = True,
     delivery: str | None = None,
     searchable: bool = True,
+    policy: Policy | None = None,
+    default_min_votes: int = 20,
 ) -> Detail:
     """The whole item from its rows. ``searches`` newest first."""
     card = Card(
         item, check, search_summary(searches[0]) if searches else None, download, direct_add,
-        getattr(source, "on_reject", "none"), to_client, searchable,
+        getattr(source, "on_reject", "none"), to_client, searchable, policy,
     )
     return Detail(
         card, list(searches), guide_bars(item, check), history(item, rows, download), post_link(item, source),
-        delivery,
+        delivery, policy, default_min_votes,
     )
 
 
@@ -996,8 +1058,12 @@ async def _cards(session, items: Sequence[MediaItem]) -> list[Card]:
         )).scalars()
     }
     searchable = search_service.has_search()
+    current_policy = get_config().policy
     return [
-        Card(item, checks.get(item.id), searches.get(item.id), downloads.get(item.id), *_handed(item), searchable)
+        Card(
+            item, checks.get(item.id), searches.get(item.id), downloads.get(item.id),
+            *_handed(item), searchable, current_policy,
+        )
         for item in items
     ]
 
@@ -1053,11 +1119,13 @@ async def load_detail(item_id: int) -> Detail | None:
             select(Event).where(Event.item_id == item_id).order_by(Event.at.asc(), Event.id.asc())
         )).scalars().all()
     direct_add, _on_reject, to_client = _handed(item)
+    cfg = get_config()
     return detail_of(
         item, check=check, searches=searches, download=download, rows=rows,
         source=ingest.source_for(item.source_key, item.telegram_chat_id),
         direct_add=direct_add, to_client=to_client, delivery=delivery.where(item, download),
         searchable=search_service.has_search(),
+        policy=cfg.policy, default_min_votes=cfg.integrations.imdb_guide.min_votes,
     )
 
 

@@ -165,3 +165,28 @@ def certification_rank(country: str, rating: str) -> int | None:
     """Where a rating stands on its country's scale, 0 the mildest; None when it cannot be ordered."""
     scale = [name.upper() for name in CERTIFICATION_SCALES.get(country.upper(), ())]
     return scale.index(rating.upper()) if rating.upper() in scale else None
+
+
+# A signal name that reads wrong when its underscores become spaces.
+_SIGNAL_LABELS: dict[str, str] = {
+    "hdr": "HDR",
+    "size_gb": "Size (GB)",
+    "disk_free_gb": "Free disk (GB)",
+    "runtime_minutes": "Runtime (minutes)",
+    "rating": "Rating (TMDB)",
+    "vote_count": "Votes (TMDB)",
+    "per_sender_per_week": "Posts per sender per week",
+    "post_age_hours": "Post age (hours)",
+    "max_active_downloads": "Active downloads",
+    "in_download_client": "Already in the download client",
+    "issue_newer_than_owned": "Issue newer than the one owned",
+}
+
+
+def signal_label(name: str) -> str:
+    """``imdb.violence`` is ``Violence (IMDb)``, ``original_language`` is ``Original language``."""
+    if name in _SIGNAL_LABELS:
+        return _SIGNAL_LABELS[name]
+    if name.startswith("imdb."):
+        return f"{name[5:].replace('_', ' ').capitalize()} (IMDb)"
+    return name.replace("_", " ").capitalize()

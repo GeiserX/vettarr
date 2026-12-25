@@ -1176,6 +1176,31 @@
     border-left: 2px solid var(--line);
   }
   .reasons .tag { margin-right: 0.25rem; }
+  .rule-checks {
+    display: grid;
+    gap: 0.5rem;
+    margin-top: 0.75rem;
+    font-size: 0.9375rem;
+    line-height: 1.45;
+  }
+  .rule-check {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.25rem 0.75rem;
+    padding-left: 0.75rem;
+    border-left: 2px solid var(--line);
+  }
+  .rule-check-hit-reject { border-left-color: var(--danger); }
+  .rule-check-hit-review { border-left-color: var(--warn); }
+  .rule-check-hit-approve { border-left-color: var(--ok); }
+  .rule-check-text {
+    min-width: 0;
+    flex: 1 1 16rem;
+    overflow-wrap: anywhere;
+  }
+  .rule-check .badge { flex-shrink: 0; }
   .release {
     margin-top: 0.75rem;
     font-size: 0.8125rem;
