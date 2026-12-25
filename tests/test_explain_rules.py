@@ -227,6 +227,12 @@ class EveryConditionKindTests(unittest.TestCase):
         self.assertEqual(explained2.rules[0].found, "Found US:R")
         self.assertEqual(explained2.rules[1].verdict, "Clear")
 
+    def test_an_empty_list_of_resolutions_is_said(self) -> None:
+        policy = make_policy(
+            {"id": "res", "check": "resolution", "any_of": "none-yet", "on_hit": "review"}, lists={"none-yet": []})
+        [rule] = pol.explain(make_item(), {"resolution": "1080p"}, policy, now=NOW).rules
+        self.assertEqual(rule.found, "The list in this rule is empty")
+
     def test_resolution_number_bool_time_and_terms(self) -> None:
         policy = make_policy(
             {"id": "res-hi", "check": "resolution", "at_least": "2160p", "on_hit": "review"},

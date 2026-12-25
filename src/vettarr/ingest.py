@@ -575,12 +575,17 @@ async def film_of(title: str | None, media_type: MediaType, text: str | None) ->
     return None
 
 
+# What a link cannot hold, so the address before it has ended there: "<https://a>", "[IMDb](https://b".
+_ADDRESS_ENDS = re.compile(r"""[<>"|]|\]\(""")
+
+
 def _links(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
-    """Every link of one site in a text, but none that is only part of another address."""
+    """Every link of one site in a text, but none that is only part of another address, whole or not."""
     for m in pattern.finditer(text):
         before = text[:m.start()]
         run = "" if not before or before[-1].isspace() else before.rsplit(None, 1)[-1]
-        if run.endswith("://") or not ("/" in run or "?" in run):
+        lead = re.sub(r"https?://$", "", _ADDRESS_ENDS.split(run)[-1], flags=re.IGNORECASE)
+        if not ("://" in lead or "?" in lead or "#" in lead or "/" in lead.partition(".")[2]):
             yield m
 
 

@@ -522,6 +522,7 @@ def store_search(session, item_id: int, result: SearchResult, best: TorrentResul
 
     ``best`` is `first_that_fits`: with none, ``best_match_*`` stays empty and
     nothing is offered as the best one, while the list is there to pick from.
+    The columns have a limit and the list has none, so what does not fit is cut there.
     """
     ts = TorrentSearch(
         media_item_id=item_id,
@@ -529,11 +530,12 @@ def store_search(session, item_id: int, result: SearchResult, best: TorrentResul
         result_count=len(result.results),
     )
     if best is not None:
-        ts.best_match_guid = best.guid
-        ts.best_match_title = best.title
+        ts.best_match_guid = (best.guid or "")[:500] or None
+        ts.best_match_title = (best.title or "")[:500] or None
         ts.best_match_size = best.size
         ts.best_match_seeders = best.seeders
-        ts.best_match_url = best.download_url or best.magnet_url
+        url = best.download_url or best.magnet_url
+        ts.best_match_url = url if len(url or "") <= 1000 else None  # Half a link is none.
     session.add(ts)
     return ts
 

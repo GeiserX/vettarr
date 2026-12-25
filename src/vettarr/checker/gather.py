@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 
 from vettarr import bencode, dryrun
-from vettarr.checker.book_client import BookVerdict
+from vettarr.checker.book_client import BookVerdict, _word_source
 from vettarr.checker.content_rules import (
     NAMED_BY_ID,
     SET_BY_A_PERSON,
@@ -268,13 +268,6 @@ def _tokens(table, text: str) -> list[str]:
 #
 # The words come from the `release_words` block of config.yaml; the schema's
 # defaults are English. Nothing of any group's wording is written here.
-
-
-def _word_source(word: str) -> str:
-    """One word as regex source: ``/regex/`` as written, anything else literal."""
-    if len(word) > 2 and word.startswith("/") and word.endswith("/"):
-        return word[1:-1]
-    return r"\s+".join(re.escape(part) for part in word.split())
 
 
 def _any_word(words: Iterable[str]) -> str | None:

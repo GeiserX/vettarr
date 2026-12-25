@@ -264,6 +264,7 @@ OTHER = [
     (item(E, "Dune - Frank Herbert"), "Dune Messiah - Frank Herbert [EPUB]"),
     (item(E, "Dune - Frank Herbert"), "Frank.Herbert.Dune.Messiah.EPUB"),
     (item(E, "The Quiet Pier"), "The Quiet Pier - The Return [EPUB]"),
+    (item(E, "Copper Hill"), "Copper Hill - Box Set"),
     (item(E, "Harbour Cycle"), "Harbour Cycle (Book 2) - Jane Example.epub"),
     (item(A, "The Quiet Pier - Jane Example"), "The Loud Pier - Jane Example [M4B]"),
     (item(A, "The Quiet Pier"), "The Quiet Pier Read by Candle Light [M4B]"),
@@ -437,6 +438,9 @@ class FitsTable(unittest.TestCase):
         for wanted, name in FITS:
             with self.subTest(wanted=wanted.title, season=wanted.episode or wanted.season, name=name):
                 self.assertEqual(fits(name, wanted), (True, ""))
+
+    def test_a_box_set_that_was_asked_for_fits(self) -> None:
+        self.assertEqual(fits("Copper Hill - Box Set", item(E, "Copper Hill - Box Set")), (True, ""))
 
     def test_a_release_of_anything_else_does_not_and_says_why(self) -> None:
         for wanted, name in OTHER:

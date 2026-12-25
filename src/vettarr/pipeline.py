@@ -15,7 +15,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from vettarr import delivery, dryrun, events, ingest, language
 from vettarr.checker.book_client import BookVerdict, check_book
 from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
-from vettarr.checker.folding import fold, normalise, only_scripts_of, written_names
+from vettarr.checker.folding import by_script, fold, normalise, only_scripts_of, written_names
 from vettarr.checker.gather import (
     context_signals,
     gather_signals,
@@ -120,6 +120,8 @@ _UNCLEAR_SEASONS = re.compile(
     rf"|(?<!\w)(?:{releases._WHOLE_SERIES.pattern}|(?:integral|collection|coleccion)(?!\w))")
 # "T01" is a season in Spanish.
 _SEASON_T = re.compile(r"(?<![^\W\d_])t(?=\d{1,2}(?!\d))", re.IGNORECASE)
+# "Name (other name)".
+_SECOND_NAME = re.compile(r"([^()\[\]]*[^()\[\]\s])\s*[(\[]([^()\[\]]+)[)\]]\s*")
 _NUMBER_MARKERS = frozenset("part parte vol volume volumen tomo book libro chapter capitulo no".split())
 # A month in a film or series title is part of its name, not an edition.
 _NO_EDITIONS = {MediaType.MOVIE, MediaType.SERIES}
@@ -287,6 +289,13 @@ class Work:
         return [self, replace(self, title=f"{author} - {title}")] if author else [self]
 
     @functools.cached_property
+    def either_name(self) -> list[Work]:
+        """The two names in "Up (架空の灯台)", each in its own script: a release carries one of them."""
+        names = m.groups() if (m := _SECOND_NAME.fullmatch(self.title)) else ()
+        scripts = [set(by_script(normalise(name))) for name in names]
+        return [replace(self, title=name) for name in names] if names and all(scripts) and not scripts[0] & scripts[1] else []
+
+    @functools.cached_property
     def telling_words(self) -> list[list[str]]:
         """For each name it has, the words no spelling changes: every release of it has them all."""
         if self.media_type in _BOOK_TYPES:
@@ -391,9 +400,14 @@ def _named_alike(ours: Work, theirs: Work) -> bool:
     # "Lumo" and "Lumo (架空の灯台)": what one says in a script the other does not use is no difference.
     a, b = ours.spelled_out, theirs.spelled_out
     if not (a.isascii() and b.isascii()) and (shared := only_scripts_of(a, [b])) and shared == only_scripts_of(b, [a]):
-        return True
+        # When each says more in a script of its own, a number or an article is not a name they share.
+        if shared in (a, b) or any(sum(map(str.isalpha, w)) > 1 for w in shared.split() if w not in _STOPWORDS):
+            return True
     # Either book may be the one that leaves out its author.
-    return _reads_as(theirs, ours) or (ours.media_type in _BOOK_TYPES and _reads_as(ours, theirs))
+    return (
+        _reads_as(theirs, ours) or (ours.media_type in _BOOK_TYPES and _reads_as(ours, theirs))
+        or (theirs.from_client and any(_reads_as(theirs, name) for name in ours.either_name))
+    )
 
 
 def _reads_as(name: Work, title: Work) -> bool:
@@ -448,7 +462,7 @@ async def _matching_torrent(item: MediaItem, *, tmdb: TMDBResult | None = None) 
 
 
 _qbt_name_cache: list[tuple[str, str]] = []
-_qbt_cache_ts: float = 0
+_qbt_cache_ts: float = float("-inf")  # Never read. An empty client is an answer too.
 _qbt_cache_lock = asyncio.Lock()
 
 
@@ -464,7 +478,7 @@ async def _get_qbt_names(category: str | None = None) -> list[str]:
     # without the lock each of them fetched the whole list when the cache aged.
     async with _qbt_cache_lock:
         now = time.monotonic()
-        if now - _qbt_cache_ts > 300 or not _qbt_name_cache:
+        if now - _qbt_cache_ts > 300:
             try:
                 _qbt_name_cache = await _qbt.list_all_names()
                 _qbt_cache_ts = now
@@ -869,12 +883,13 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
         # A post is read with the formats of the source it came from.
         source = _source_key(item)
         if link_again:
-            for column, value in (await read_link_again(item.raw_text, source=source)).items():
-                setattr(item, column, value)
-            if item.status != ItemStatus.PENDING_PARSE:
-                await session.commit()
-                if item.status == ItemStatus.PENDING_REVIEW:
-                    await held_for_review(item.id)
+            linked = await read_link_again(item.raw_text, source=source)
+            if linked and not await _write_if_still(session, item, ItemStatus.PENDING_PARSE, linked):
+                log.info("Item %d is another run's already; leaving it alone", item_id)
+                return
+            if (status := linked.get("status")) is not None:
+                if status == ItemStatus.PENDING_REVIEW:
+                    await held_for_review(item_id)
                 return
         parsed = parse_message(item.raw_text, source=source)
         if item.title and item.media_type != MediaType.UNKNOWN:
@@ -1376,6 +1391,7 @@ async def recheck_waiting_items(
 
     count = 0
     for item_id in ids:
+        item = None
         try:
             async with async_session() as session:
                 item = await _claim_waiting_item(session, item_id)
@@ -1416,6 +1432,10 @@ async def recheck_waiting_items(
             await _give_back(item_id)
             if missed is not None:
                 missed.append(item_id)
+        except asyncio.CancelledError:
+            if item is not None:
+                await asyncio.shield(_give_back(item_id))
+            raise
         except Exception:
             log.exception("Re-check failed for waiting item %d", item_id)
             await _give_back(item_id)

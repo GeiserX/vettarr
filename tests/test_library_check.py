@@ -326,6 +326,27 @@ class RulesCheckedTests(LibraryCase):
         _, report = self.report("--type", "series", cfg=self.config({**RULES[0], "types": ["movie"]}))
         self.assertEqual(self.why(report, "asked"), ["no rule applies to series, so nothing was checked"])
 
+    def test_tmdb_is_not_asked_when_no_rule_reads_it(self) -> None:
+        """Its silence hid why nothing was checked, and stopped the run."""
+        self.server.records = {path: 503 for path in self.server.records}
+        for policy, group, why in (
+            ({"types": {"movie": {"mode": "always"}}}, "unchecked", "movie is always approved, so no rule was checked"),
+            ({"types": {"movie": {"mode": "never"}}}, "asked", "movie is always reviewed by hand"),
+        ):
+            with self.subTest(policy=policy):
+                self.server.seen.clear()
+                code, report = self.report("--type", "movie", cfg=self.config(**policy))
+                self.assertEqual((code, self.why(report, group)), (0, [why] * 5))
+                self.assertFalse([path for _, path, _ in self.server.seen if path.startswith("/3/")])
+
+    def test_a_title_no_rule_asks_about_does_not_end_a_silence(self) -> None:
+        self.server.library = [
+            in_jellyfin(1, "Film 1", 1), in_jellyfin(2, "Film 2", 2), in_jellyfin(3, "Show", 3, kind="Series"),
+            in_jellyfin(4, "Film 4", 4), in_jellyfin(5, "Film 5", 5)]
+        self.server.records = {f"/movie/{n}": 503 for n in (1, 2, 4, 5)}
+        code, report = self.report(cfg=self.config(types={"series": {"mode": "never"}}))
+        self.assertEqual((code, report["checked"]), (1, 4))
+
     def test_a_scope_brings_its_rules_and_skips(self) -> None:
         cfg = self.config(scopes=[{
             "id": "kids", "name": "The small ones", "when": {"check": "sender", "any_of": [17]}, "skip": ["too-old"],
@@ -344,7 +365,9 @@ class RulesCheckedTests(LibraryCase):
     def test_a_name_two_scopes_share_picks_neither(self) -> None:
         when = {"check": "sender", "any_of": [17]}
         cfg = self.config(scopes=[{"id": n, "name": "The small ones", "when": when} for n in ("kids", "babies")])
-        self.assertEqual(self.command("--scope", "The small ones", cfg=cfg)[0], 2)
+        code, _, err = self.command("--scope", "The small ones", cfg=cfg)
+        self.assertEqual(code, 2)
+        self.assertIn("more than one scope is called 'The small ones', so use its id; scopes: kids (The small ones), babies", err)
         self.assertEqual(self.command("--scope", "babies", cfg=cfg)[0], 0)
 
 

@@ -397,9 +397,9 @@ def _near(years: list[int], wanted: int | None) -> bool:
 
 def _own_names(item: Any) -> list[str]:
     title = item.title or ""
-    names = [title, re.sub(r"\s*\((?:19|20)\d{2}\)\s*$", "", title)]
+    names = [title, re.sub(r"(?<!\s)\s*\((?:19|20)\d{2}\)\s*$", "", title)]
     if item.media_type == MediaType.SERIES:
-        names.append(re.sub(rf"[\s\-–:,(]+(?:(?:{_SEASON_WORDS})\s?\d{{1,2}}|S\d{{1,2}}|(?:19|20)\d\d(?:[-. ]\d\d){{2}})\)?\s*$", "", title, flags=re.IGNORECASE))
+        names.append(re.sub(rf"(?<![\s\-–:,(])[\s\-–:,(]+(?:(?:{_SEASON_WORDS})\s?\d{{1,2}}|S\d{{1,2}}|(?:19|20)\d\d(?:[-. ]\d\d){{2}})\)?\s*$", "", title, flags=re.IGNORECASE))
     return [n for n in dict.fromkeys(map(_prepared, names)) if fold(n)]
 
 

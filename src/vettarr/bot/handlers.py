@@ -570,7 +570,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "confirm_reject":
         await _handle_confirm_reject(query, int(parts[1]))
     elif action == "cancel_reject":
-        await _handle_cancel_reject(query, int(parts[1]))
+        await _handle_cancel(query, int(parts[1]))
     elif action == "skip":
         await _handle_skip(query, int(parts[1]))
     elif action == "details":
@@ -588,7 +588,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "research":
         await _handle_research(query, int(parts[1]))
     elif action == "cancel_search":
-        await _handle_cancel_search(query, int(parts[1]))
+        await _handle_cancel(query, int(parts[1]))
 
 
 async def _handle_approve(query, item_id: int, card: str = "") -> None:
@@ -627,7 +627,7 @@ async def _handle_confirm_reject(query, item_id: int) -> None:
         await _send_next(query.message.chat_id)
 
 
-async def _handle_cancel_reject(query, item_id: int) -> None:
+async def _handle_cancel(query, item_id: int) -> None:
     async with async_session() as session:
         item = await session.get(MediaItem, item_id)
     if not item:
@@ -786,20 +786,6 @@ async def _handle_research(query, item_id: int) -> None:
         f"Select torrent for <b>{_h(result.title or 'this item')}</b>:",
         torrent_keyboard(item_id, result.releases, result.search_id),
     )
-
-
-async def _handle_cancel_search(query, item_id: int) -> None:
-    async with async_session() as session:
-        item = await session.get(MediaItem, item_id)
-    if not item:
-        return
-
-    chat_id = query.message.chat_id
-    try:
-        await query.message.delete()
-    except Exception:
-        pass
-    await _send_review(chat_id, item)
 
 
 # ---------------------------------------------------------------------------
