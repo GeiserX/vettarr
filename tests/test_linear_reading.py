@@ -13,6 +13,7 @@ from vettarr import ingest, pipeline
 from vettarr.checker import gather
 from vettarr.config.schema import FormatProfile
 from vettarr.parser import formats, regex_parser
+from vettarr.release_name import one_episode
 
 _TESTS = pathlib.Path(__file__).parent
 _DEMO = _TESTS.parent / "src" / "vettarr" / "demo.py"
@@ -38,6 +39,24 @@ class GrowthTests(unittest.TestCase):
 
     CASES = {
         "split_release_name, [": (ingest.split_release_name, lambda n: "[" * 10 * n),
+        "split_release_name, a video's [": (ingest.split_release_name, lambda n: "a 1080p " + "[" * 10 * n),
+        "split_release_name, years": (ingest.split_release_name, lambda n: "a " + "2019 " * n + "1080p"),
+        "split_release_name, Season then spaces": (
+            ingest.split_release_name, lambda n: "a " + "Season" + " " * 10 * n + "x 1080p"),
+        "split_release_name, years then a shape": (
+            ingest.split_release_name, lambda n: "a " + "2019 " * n + "04x03 1080p"),
+        "split_release_name, (": (ingest.split_release_name, lambda n: "[a] b 1080p " + "( 1" * 10 * n),
+        "one_episode, lines": (lambda t: one_episode("b", t), lambda n: "[a] b - 05 x 1080p\n" * n),
+        "parse_message, questions": (_parse, lambda n: "a 1080p " + "?" * 10 * n + "x"),
+        "parse_message, words then a question": (_parse, lambda n: "a? " * 5 * n + "1080p x"),
+        "parse_message, 2x05 then spaces": (_parse, lambda n: "a 2x05" + " " * 10 * n + "x"),
+        "split_release_name, underscores": (ingest.split_release_name, lambda n: "a 1080p " + "_" * 10 * n + "x"),
+        "split_release_name, days": (ingest.split_release_name, lambda n: "a " + "2024 03 15 " * n + "1080p"),
+        "split_release_name, tags in capitals": (ingest.split_release_name, lambda n: "a " + "PROPER " * n + "1080p"),
+        "split_release_name, Second then spaces": (
+            ingest.split_release_name, lambda n: "a " + "Second" + " " * 10 * n + "x 1080p"),
+        "split_release_name, dashes": (ingest.split_release_name, lambda n: "[a] b" + " -" * 10 * n + " x 1080p"),
+        "parse_message, short lines": (_parse, lambda n: "a\n" * n + "1080p"),
         "normalize_title, (": (pipeline.normalize_title, lambda n: "(" * 10 * n),
         "normalize_title, [": (pipeline.normalize_title, lambda n: "[" * 10 * n),
         "normalize_title, spaces": (pipeline.normalize_title, lambda n: "a" + " " * n + "b"),
@@ -126,7 +145,6 @@ class SameResultTests(unittest.TestCase):
             (r"(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB)\b", gather._SIZE, size),
             (r"(\d+(?:[.,]\d+)?\s*(?:GiB|GB|MiB|MB|TiB|TB))", regex_parser._SIZE_RE, size),
             (r"(\d+)\s*%\s*free|\bfree-?leech\b", gather._FREELEECH, free),
-            (r"(\d+)%\s*Free", regex_parser._FREELEECH_RE, free),
         ):
             with self.subTest(old=old):
                 self.compare(self.first(re.compile(old, re.IGNORECASE)), self.first(new), pieces)
@@ -141,7 +159,7 @@ class SameResultTests(unittest.TestCase):
     def test_what_is_trimmed_off_a_title(self) -> None:
         pieces = ["a", " ", "(", "[", "-", "–", "\n", "("]
         for old, new in (
-            (r"[\s(]+$", regex_parser._OPEN_PAREN_END), (r"[\s(\[]+$", regex_parser._OPEN_END),
+            (r"[\s(]+$", regex_parser._OPEN_PAREN_END),
             (r"\s*[-–]+\s*$", regex_parser._DASH_END),
             (r"\s*(?<![-–])[-–]+\s*$", regex_parser._DASH_END),
         ):

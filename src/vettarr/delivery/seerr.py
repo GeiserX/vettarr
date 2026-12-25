@@ -13,12 +13,12 @@ manage-requests permission, which the key's own user (the admin) has.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal
 
 import httpx
 
-from vettarr.delivery.http import Api, DeliveryError
+from vettarr.delivery.http import Api, DeliveryError, dated
 
 Kind = Literal["movie", "tv"]
 
@@ -79,11 +79,7 @@ def request_of(origin_key: str | None) -> tuple[str, int] | None:
 
 def created_at(request: dict[str, Any]) -> datetime | None:
     """When a request was made, as Seerr dates it (``createdAt``)."""
-    try:
-        made = datetime.fromisoformat(str(request.get("createdAt") or "").replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return made if made.tzinfo is not None else made.replace(tzinfo=timezone.utc)
+    return dated(request.get("createdAt"))
 
 
 class SeerrClient:
@@ -196,7 +192,7 @@ class SeerrClient:
         if not isinstance(about, dict) or not about.get("version"):
             raise DeliveryError(
                 f"Seerr answered 404 for request {request_id} and then did not answer as Seerr ({said}); "
-                "the request is not taken as removed"
+                "the request is not taken as removed", unanswered=True,
             )
         return await self._api.request("GET", path, missing_ok=True)
 
@@ -229,6 +225,14 @@ class SeerrClient:
     async def decline(self, request_id: int | str) -> None:
         """Decline a pending request, as the admin. 409 for one that is no longer pending, 404 for one that is gone."""
         await self._write("POST", f"/api/v1/request/{request_id}/decline")
+
+    async def retry(self, request_id: int | str) -> None:
+        """Have Seerr hand a FAILED request on again, as the admin. 409 for one that is not failed."""
+        await self._write("POST", f"/api/v1/request/{request_id}/retry")
+
+    async def remove(self, request_id: int | str) -> None:
+        """Delete a request, as the admin: only the admin may once it is approved."""
+        await self._write("DELETE", f"/api/v1/request/{request_id}", missing_ok=True)
 
     async def withdraw(self, request_id: int | str) -> None:
         """Delete a request, as the user who made it. Seerr allows that only while it is pending."""

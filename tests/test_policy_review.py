@@ -42,8 +42,8 @@ from vettarr import __main__ as cli
 from vettarr import actions, events, ingest, notify, pipeline, review
 from vettarr.checker import gather, tmdb_client
 from vettarr.checker import policy as engine
-from vettarr.checker.policy import APPROVE, REJECT, REVIEW, WAIT, Decision, Reason
-from vettarr.checker.tmdb_client import MATCH_WITH_YEAR, TMDBResult
+from vettarr.checker.policy import APPROVE, REVIEW, WAIT, Decision, Reason
+from vettarr.checker.tmdb_client import TMDBResult
 from vettarr.config import runtime
 from vettarr.config import schema as config_schema
 from vettarr.config.schema import Policy, Rule, Source
@@ -407,6 +407,7 @@ class EventsSurviveTests(unittest.TestCase):
             mock.patch.object(cli, "init_db", mock.AsyncMock()),
             mock.patch("vettarr.search_jobs.run_search_jobs", boom),
             mock.patch("vettarr.pipeline.process_queue", idle),
+            mock.patch("vettarr.pipeline.requeue_unfinished", mock.AsyncMock(return_value=0)),
             mock.patch("vettarr.scheduler.Scheduler", mock.Mock()),
             mock.patch("vettarr.searcher.search_service.init_trackers", mock.Mock()),
             mock.patch.object(events, "flush_all", flushed, create=True),
@@ -565,16 +566,16 @@ class SameSearchAsTheDownloadTests(GatherCase):
                         mock.AsyncMock(return_value=fetched)):
             out = costly({"file_count", "file_extensions"}, cfg=cfg,
                          item=stored_item(external_links=["https://x/details.php?id=1"]))
-        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"]})
+        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"], "_torrent_hash": mock.ANY})
 
     def test_seeders_come_from_the_search_the_download_uses(self) -> None:
         """Prowlarr, then each provider's own search: a setup with no Prowlarr has seeders too."""
         from vettarr.searcher import search_service
 
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=7, size=3 * 1024 ** 3)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.2024.1080p", seeders=7, size=3 * 1024 ** 3)])
         search = mock.AsyncMock(return_value=found)
         cfg = without(policy_fixture.config(), "prowlarr")
-        tmdb = TMDBResult(tmdb_id=99, imdb_id="tt99", title="Una Pelicula")
+        tmdb = TMDBResult(tmdb_id=99, imdb_id="tt99", title="Una Pelicula", original_title="Some Film", year=2024)
         with mock.patch.object(search_service, "search_for", search):
             out = costly({"seeders", "size_gb"}, cfg=cfg, tmdb=tmdb, size_known=False)
         self.assertEqual(out, {"seeders": 7, "size_gb": 3.0})
@@ -645,7 +646,7 @@ class KeptAnswersTests(GatherCase):
         from vettarr.searcher import search_service
 
         clock = [100.0]
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=3, size=0)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.1080p", seeders=3, size=0)])
         search = mock.AsyncMock(return_value=found)
         with (
             mock.patch.object(search_service, "find_releases", search),

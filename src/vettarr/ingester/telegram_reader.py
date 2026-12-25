@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from collections import deque
 from pathlib import Path
@@ -8,6 +9,8 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from telethon import TelegramClient, events, utils
+from telethon.extensions import markdown
+from telethon.helpers import add_surrogate
 from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 
 from vettarr import ingest as intake
@@ -60,8 +63,7 @@ class TelegramIngester:
 
     async def start(self) -> None:
         await self.client.start(phone=settings.telegram_phone)
-        me = await self.client.get_me()
-        log.info("Telethon connected as %s (id=%d)", me.first_name, me.id)
+        log.info("Telethon connected")
         await self.resolve_chats()
 
     async def resolve_chats(self) -> None:
@@ -233,9 +235,41 @@ def incoming(message, client) -> intake.Incoming:
     )
 
 
+def _text_of(message) -> str:
+    """The message as Telethon renders it, in Markdown, with each magnet as it was sent.
+
+    A delimiter around a magnet would be read as its last characters, so the
+    formatting stops where a magnet starts and goes on after it. A magnet hidden
+    behind a word is left out, for `_build_full_text` to add on its own line.
+    """
+    raw = getattr(message, "raw_text", None) or ""
+    # Telegram counts an entity's place in UTF-16 units.
+    magnets = [m.span() for m in intake._MAGNET.finditer(add_surrogate(raw))]
+    shown = [
+        e for e in message.entities or []
+        if not (isinstance(e, MessageEntityTextUrl) and intake._MAGNET.match(e.url))
+    ]
+    if not magnets and len(shown) == len(message.entities or []):
+        return message.text or ""
+    entities = []
+    for entity in shown:
+        spans = [(entity.offset, entity.offset + entity.length)]
+        for start, end in magnets:
+            # One further than the magnet: a delimiter right after it would join it.
+            spans = [
+                (a, b) for first, last in spans
+                for a, b in ((first, min(last, start)), (max(first, end + 1), last)) if a < b
+            ]
+        for first, last in spans:
+            part = copy.copy(entity)
+            part.offset, part.length = first, last - first
+            entities.append(part)
+    return markdown.unparse(raw, entities)
+
+
 def _build_full_text(message) -> str:
     """Build full text including entity URLs that aren't visible in plain text."""
-    text = message.text or ""
+    text = _text_of(message)
     entity_urls = []
     for entity in message.entities or []:
         if isinstance(entity, MessageEntityTextUrl):

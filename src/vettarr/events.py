@@ -26,6 +26,8 @@ Kinds:
 - ``delivery_failed``: the target would not take the item, or lost it
 - ``declined``: a Seerr request was declined or removed there, or an
   AudioBookRequest request was removed there
+- ``match_set``: a person set the TMDB title of an item (payload: tmdb_id and
+  old_tmdb_id, title and year, old_title, post_title); its ``decision`` follows
 - ``webhook_test``: Seerr's or AudioBookRequest's test notification reached a
   ``seerr`` or ``abreq`` source's webhook (payload: source, and app for
   AudioBookRequest)
@@ -41,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import queue
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -56,16 +59,34 @@ DELIVERED = "delivered"
 COMPLETED = "completed"
 DELIVERY_FAILED = "delivery_failed"
 DECLINED = "declined"
+MATCH_SET = "match_set"
 WEBHOOK_TEST = "webhook_test"
 BOT_CHAT = "bot_chat"
 KINDS = (
     DECISION, WOULD_HAVE, NEEDS_YOU, GUARD, COOKIE_EXPIRED, BOT_ADDED,
-    DELIVERED, COMPLETED, DELIVERY_FAILED, DECLINED, WEBHOOK_TEST, BOT_CHAT,
+    DELIVERED, COMPLETED, DELIVERY_FAILED, DECLINED, MATCH_SET, WEBHOOK_TEST, BOT_CHAT,
 )
 
 # Bounded: a database that is down for a day must not grow this without end.
 _MAX_PENDING = 10_000
 _pending: queue.Queue[tuple[datetime, str, int | None, dict[str, Any]]] = queue.Queue(_MAX_PENDING)
+
+
+#: Handed the item's id and the payload of each approved title that failed for good.
+#: It takes them and returns: a flush does not wait for a message to be sent.
+FailurePusher = Callable[[int | None, dict[str, Any]], None]
+_failure_pusher: FailurePusher | None = None
+
+
+def set_failure_pusher(pusher: FailurePusher | None) -> None:
+    """How a failed delivery reaches the reviewers: the bot's message. It never raises."""
+    global _failure_pusher
+    _failure_pusher = pusher
+
+
+def _failed_for_good(kind: str, payload: dict[str, Any]) -> bool:
+    """A ``delivery_failed`` that is not tried again, and not a rejection its target did not hear of."""
+    return kind == DELIVERY_FAILED and not payload.get("retrying") and not payload.get("rejected")
 
 
 def emit(kind: str, item_id: int | None = None, **payload: Any) -> None:
@@ -130,6 +151,10 @@ async def flush(limit: int = 500) -> int:
             len(rows), type(exc).__name__,
         )
         return 0
+    # Before the notifier, which the last flush of a stop may not get through.
+    for row in rows:
+        if _failure_pusher is not None and _failed_for_good(row.kind, row.payload or {}):
+            _failure_pusher(row.item_id, row.payload or {})
     for row in rows:
         await send(row_json(row))
     return len(rows)

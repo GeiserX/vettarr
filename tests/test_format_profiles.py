@@ -149,9 +149,10 @@ class DottedReleaseNameTests(unittest.TestCase):
         self.assertEqual(self.read("Sky.High.2005.1080p.BluRay.x264-GROUP"), ("Sky High", 2005, None))
         self.assertEqual(self.read("Sky.High.2005.BluRay.x264-GROUP"), ("Sky High", 2005, None))
 
-    def test_a_name_with_spaces_is_read_as_before(self) -> None:
+    def test_a_name_with_spaces_is_read_the_same(self) -> None:
+        """Its bare year is the year too; it used to stay in the title."""
         self.assertEqual(self.read("Mr. Nobody (2009) 1080p BluRay x264-GROUP"), ("Mr. Nobody", 2009, None))
-        self.assertEqual(self.read(RELEASE), ("An Invented Film 2024", None, None))
+        self.assertEqual(self.read(RELEASE), ("An Invented Film", 2024, None))
 
     def test_a_dotted_line_with_no_release_tag_is_not_a_release_name(self) -> None:
         item = parse_message("www.example.org", ())
@@ -197,14 +198,14 @@ class HeaderLineTests(unittest.TestCase):
         for item in (below, above):
             self.assertEqual(
                 (item.media_type, item.title, item.quality, item.source),
-                (MediaType.MOVIE, "An Invented Film 2024", "1080P", "WEB-DL"),
+                (MediaType.MOVIE, "An Invented Film", "1080P", "WEB-DL"),
             )
 
     def test_an_emoji_marker_reads_the_same(self) -> None:
         marker = "\U0001f39e"
         fmt = compile_format(FormatProfile(key="emoji", header_markers=[marker], category_words=CATEGORIES))
         item = parse_message(f"{marker} Movies → WEB-DL\n{RELEASE}\n8.4 GiB", (fmt,))
-        self.assertEqual((item.title, item.quality), ("An Invented Film 2024", "1080P"))
+        self.assertEqual((item.title, item.quality), ("An Invented Film", "1080P"))
 
     def test_what_follows_the_arrow_is_the_source_never_the_title(self) -> None:
         item = parse_message("Category: Movies -> Some Film\n8.4 GiB", (HEADER,))
@@ -233,7 +234,7 @@ class HeaderLineTests(unittest.TestCase):
             f"{RELEASE}\n"
             "Category: Movies → WEB-DL\n8.4 GiB"
         )
-        self.assertEqual(parse_message(text, (fmt,)).title, "An Invented Film 2024")
+        self.assertEqual(parse_message(text, (fmt,)).title, "An Invented Film")
 
 
 class OrderTests(unittest.TestCase):

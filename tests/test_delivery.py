@@ -39,10 +39,10 @@ import httpx
 
 import delivery_fakes as fakes
 from delivery_fakes import API_KEY, TVDB_ID, FakeRadarr, FakeSeerr, FakeSonarr
-from test_actions import Store, make_item
+from test_actions import T0, Store, make_item
 from test_wiring import _throwaway_postgres
 
-from vettarr import actions, delivery, events, ingest, review, scheduler, search_jobs
+from vettarr import actions, delivery, events, ingest, retry, review, scheduler, search_jobs
 from vettarr.checker import gather
 from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
 from vettarr.config import settings
@@ -68,6 +68,7 @@ from vettarr.models import (
 from vettarr.searcher import search_service
 from vettarr.searcher.qbittorrent_client import AddOutcome
 from vettarr.searcher.search_service import ItemRef
+from vettarr.web import cards
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 TMDB_ID = 603
@@ -147,6 +148,9 @@ class DeliveryCase(unittest.TestCase):
             mock.patch.object(search_service, "qbittorrent", self.qbt),
             mock.patch.object(ingest, "TORRENTS_DIR", self.torrents),
             mock.patch.dict(scheduler._unanswered, clear=True),
+            mock.patch.dict(scheduler._missing, clear=True),
+            mock.patch.dict(retry._down, clear=True),
+            mock.patch.object(retry, "uniform", lambda low, _high: low),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -198,6 +202,9 @@ class DeliveryCase(unittest.TestCase):
 
     def poll(self) -> None:
         run(scheduler._check_downloads(self.posts))
+
+    #: The retry count of an item that has one try left: an outage now ends in an error.
+    LAST_TRY = retry.TRIES - 1
 
     def approve_again(self, item: MediaItem) -> None:
         """A person approves the item, and the worker claims it."""
@@ -651,7 +658,14 @@ class DownloadClientPathTests(DeliveryCase):
     DELIVER = {"movie": "qbittorrent"}
 
     def test_the_post_s_own_torrent_is_tried_then_the_search(self) -> None:
-        _item, ref = self.claimed()
+        item, ref = self.claimed()
+
+        async def added(_ref):
+            item.status = ItemStatus.DOWNLOADING
+            self.store.put(Download(media_item_id=item.id, qbittorrent_hash="abc", status=DownloadStatus.DOWNLOADING))
+            return "downloading"
+
+        self.search_and_download.side_effect = added
         self.work(ref)
         self.add_direct.assert_awaited_once_with(ref)
         self.search_and_download.assert_awaited_once_with(ref)
@@ -693,8 +707,24 @@ class DownloadClientPathTests(DeliveryCase):
         self.work(ref)
         self.assertEqual(
             [(kind, payload["target"]) for kind, _id, payload in drain()],
-            [(events.DELIVERED, "qbittorrent"), (events.DELIVERY_FAILED, "qbittorrent")],
+            [
+                (events.DELIVERED, "qbittorrent"),
+                (events.DELIVERY_FAILED, "qbittorrent"), (events.NEEDS_YOU, "qbittorrent"),
+            ],
         )
+
+
+    def test_a_failure_the_item_no_longer_waits_for_is_told_to_nobody(self) -> None:
+        """A person rejected it while qBittorrent was asked: the rejection stands, and no "failed" is sent."""
+        item, ref = self.claimed()
+
+        async def rejected_meanwhile(_ref):
+            item.status, item.error_message = ItemStatus.REJECTED, None
+            raise retry.HandoverError("no room", again=False)
+
+        self.search_and_download.side_effect = rejected_meanwhile
+        self.work(ref)
+        self.assertEqual((item.status, item.error_message, drain()), (ItemStatus.REJECTED, None, []))
 
 
 class NotDeliveredTests(DeliveryCase):
@@ -882,7 +912,7 @@ class RadarrDeliveryTests(DeliveryCase):
 
     def test_a_timeout_needs_a_person(self) -> None:
         self.radarr.down = httpx.ReadTimeout
-        item, ref = self.claimed()
+        item, ref = self.claimed(retry_count=self.LAST_TRY)
         self.work(ref)
         self._assert_needs_a_person(item, "did not answer in time")
 
@@ -969,11 +999,11 @@ class RadarrDeliveryTests(DeliveryCase):
 
     def test_an_item_that_failed_can_be_delivered_again(self) -> None:
         self.radarr.down = httpx.ReadTimeout
-        item, ref = self.claimed()
+        item, ref = self.claimed(retry_count=self.LAST_TRY)
         self.work(ref)
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.radarr.down = None
-        item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+        self.approve_again(item)
         self.work(ref)
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
 
@@ -1157,7 +1187,7 @@ class SonarrDeliveryTests(DeliveryCase):
         ):
             with self.subTest(name):
                 breakage()
-                item, ref = self.series("S02")
+                item, ref = self.series("S02", retry_count=self.LAST_TRY)
                 self.work(ref)
                 self.assertEqual(item.status, ItemStatus.ERROR)
                 self.assertIn(fragment, item.error_message)
@@ -1167,6 +1197,57 @@ class SonarrDeliveryTests(DeliveryCase):
 # ---------------------------------------------------------------------------
 # Seerr
 # ---------------------------------------------------------------------------
+
+
+class OneEpisodeDeliveryTests(DeliveryCase):
+    """Sonarr and Seerr take seasons: one episode of an unknown one would order the whole series."""
+
+    POST = "[Group] Some Show - 05 [1080p]"
+    SONARR, SEERR = {"series": "sonarr"}, {"series": "seerr"}
+
+    def ordered(self) -> int:
+        return len(self.sonarr.sent("POST", "/api/v3/series")) + len(self.seerr.sent("POST", "/api/v1/request"))
+
+    def test_the_policy_s_own_approval_orders_nothing(self) -> None:
+        for deliver in (self.SONARR, self.SEERR):
+            for post in (self.POST, "Some.Show.2024.03.15.1080p.WEB-DL.x264-GRP"):
+                self.setUp()
+                with self.subTest(deliver=deliver, post=post), mock.patch.object(settings, "_config", config(deliver)):
+                    item, ref = self.series(
+                        season=None, raw_text=post, auto_decision=AutoDecision.AUTO_APPROVE, auto_decided_at=T0, reviewed_at=T0)
+                    self.work(ref)
+                    self.assertEqual(self.ordered(), 0)
+                    self.assertEqual(item.status, ItemStatus.ERROR)
+                    self.assertIn("of an unknown season", item.error_message)
+
+    def test_a_person_who_was_told_gets_it_and_the_item_says_so(self) -> None:
+        item, ref = self.series(season=None, raw_text=self.POST, signals={"_episode": "it orders the whole series"})
+        self.work(ref)
+        self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
+        self.assertIn("sent on a person's approval: it is one episode (E05)", self.reasons(item)[0])
+
+    def test_a_person_whose_card_did_not_say_it_is_told_before_anything_is_ordered(self) -> None:
+        """A card from before the check, or from before `deliver` was changed to Sonarr."""
+        item, ref = self.series(season=None, raw_text=self.POST, signals={"year": 1990})
+        self.work(ref)
+        self.assertEqual((self.ordered(), item.status), (0, ItemStatus.ERROR))
+        self.assertIn("approving it orders the whole series", item.error_message)
+        self.assertEqual(item.signals["year"], 1990)
+        self.assertIn("orders the whole series", cards.Card(item).whole_series)
+        item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+        self.work(ref)
+        self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
+
+    def test_a_known_season_and_a_whole_series_are_ordered_as_before(self) -> None:
+        approved = dict(auto_decision=AutoDecision.AUTO_APPROVE, auto_decided_at=T0, reviewed_at=T0)
+        for season, post in (("S02", "[Group] Some Show S2 - 05 [1080p]"), (None, "Some.Show.COMPLETE.1080p.WEB-DL.x264-GRP")):
+            self.setUp()
+            with self.subTest(post=post):
+                item, ref = self.series(season=season, raw_text=post, **approved)
+                self.work(ref)
+                self.assertEqual((self.ordered(), item.status), (1, ItemStatus.DOWNLOADING))
+                said = "it is one episode (S02E05), and Sonarr was asked for its whole season"
+                self.assertEqual(said in self.reasons(item), season is not None)
 
 
 class SeerrDeliveryTests(DeliveryCase):
@@ -1286,7 +1367,7 @@ class SeerrDeliveryTests(DeliveryCase):
         ):
             with self.subTest(fragment):
                 breakage()
-                item, ref = self.claimed()
+                item, ref = self.claimed(retry_count=self.LAST_TRY)
                 self.work(ref)
                 self.assertEqual(item.status, ItemStatus.ERROR)
                 self.assertIn(fragment, item.error_message)
@@ -1399,6 +1480,7 @@ class RadarrCompletionTests(CompletionCase):
         item, ref, dl = self.unmonitored()
         self.cfg.deliver = deliver
         self.approve_again(item)
+        item.retry_count = self.LAST_TRY
         self.work(ref)
         error = item.error_message
         self.assertTrue(error.startswith(starts), error)
@@ -1445,7 +1527,7 @@ class RadarrCompletionTests(CompletionCase):
     def test_a_failure_that_lands_while_the_target_is_asked_is_kept(self) -> None:
         item, _ref, dl = self.unmonitored()
 
-        async def failed_again(_dl):
+        async def failed_again(_dl, about=None):
             item.error_message = "The search failed: no answer"
             return delivery.RemoteState(done=True)
 
@@ -1461,7 +1543,7 @@ class RadarrCompletionTests(CompletionCase):
         for done in (False, True):
             dl.status = DownloadStatus.ERROR
 
-            async def taken(_dl):
+            async def taken(_dl, about=None):
                 dl.status = DownloadStatus.CANCELLED
                 return delivery.RemoteState(done=done)
 
@@ -1480,7 +1562,7 @@ class RadarrCompletionTests(CompletionCase):
                 status=DownloadStatus.ERROR,
             )
 
-            async def moved(_dl):
+            async def moved(_dl, about=None):
                 self.store.put(now)
                 return delivery.RemoteState(done=done)
 
@@ -1678,7 +1760,7 @@ class RadarrCompletionTests(CompletionCase):
         self.radarr.movies[11]["hasFile"] = True
         asked = delivery.poll
 
-        async def rejected_meanwhile(download, config=None):
+        async def rejected_meanwhile(download, config=None, about=None):
             state = await asked(download, config)
             self.radarr.down = httpx.ReadTimeout
             self.assertTrue((await actions.reject(1, None)).ok)
@@ -1785,7 +1867,7 @@ class RecoveryAgainstPostgresTests(unittest.TestCase):
                 session.add(item)
                 await session.commit()
 
-            async def there(dl):
+            async def there(dl, about=None):
                 if taken:
                     async with self.session() as session:
                         (await session.get(Download, dl.id)).status = DownloadStatus.CANCELLED
@@ -1793,7 +1875,7 @@ class RecoveryAgainstPostgresTests(unittest.TestCase):
                 return delivery.RemoteState(done=True)
 
             with mock.patch.object(delivery, "poll", there):
-                await scheduler._recover_remote(None, set(), {})
+                await scheduler._recover(None, set(), {})
             async with self.session() as session:
                 stored = await session.get(MediaItem, item.id)
                 row = await session.get(Download, item.download.id)
@@ -1912,6 +1994,11 @@ class SonarrCompletionTests(CompletionCase):
 class SeerrCompletionTests(CompletionCase):
     DELIVER = {"movie": "seerr", "series": "seerr"}
 
+    def seerr_gives_up(self, item: MediaItem) -> None:
+        """Seerr failed the request, was asked again as often as it is, and failed it each time."""
+        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        item.retry_count, item.retry_after = len(delivery._SEERR_WAITS), None
+
     def test_the_item_completes_when_seerr_calls_the_media_available(self) -> None:
         item, ref = self.claimed()
         dl = self.delivered(ref)
@@ -1959,7 +2046,7 @@ class SeerrCompletionTests(CompletionCase):
     def test_a_request_seerr_could_not_pass_on_is_a_failure(self) -> None:
         item, ref = self.claimed()
         self.delivered(ref)
-        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.seerr_gives_up(item)
         self.poll()
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assertEqual(drain()[0][0], events.DELIVERY_FAILED)
@@ -1969,7 +2056,7 @@ class SeerrCompletionTests(CompletionCase):
         # then found the files; the item stayed an error for days.
         item, ref = self.claimed()
         dl = self.delivered(ref)
-        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.seerr_gives_up(item)
         self.poll()
         self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
         drain()
@@ -1985,7 +2072,7 @@ class SeerrCompletionTests(CompletionCase):
     def test_an_error_a_person_moved_on_is_left_alone(self) -> None:
         item, ref = self.claimed()
         dl = self.delivered(ref)
-        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.seerr_gives_up(item)
         self.poll()
         item.status = ItemStatus.REJECTED
         drain()
@@ -1997,7 +2084,7 @@ class SeerrCompletionTests(CompletionCase):
     def test_a_request_back_at_work_resumes_without_another_notification(self) -> None:
         item, ref = self.claimed()
         dl = self.delivered(ref)
-        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.seerr_gives_up(item)
         self.poll()
         self.assertEqual(item.status, ItemStatus.ERROR)
         drain()
@@ -2023,7 +2110,7 @@ class SeerrCompletionTests(CompletionCase):
     def test_recovery_skips_items_already_moved_on(self) -> None:
         item, ref = self.claimed()
         self.delivered(ref)
-        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.seerr_gives_up(item)
         self.poll()
         asked = len(self.seerr.calls)
         for status in (ItemStatus.REJECTED, ItemStatus.APPROVED):
@@ -2034,13 +2121,13 @@ class SeerrCompletionTests(CompletionCase):
     def test_a_decision_during_recovery_wins_over_resuming_or_completing(self) -> None:
         item, ref = self.claimed()
         dl = self.delivered(ref)
-        self.seerr.set_request(31, fakes.REQUEST_FAILED)
+        self.seerr_gives_up(item)
         self.poll()
         drain()
         for done in (False, True):
             item.status = ItemStatus.ERROR
 
-            async def moved(_dl):
+            async def moved(_dl, about=None):
                 item.status = ItemStatus.REJECTED
                 return delivery.RemoteState(done=done)
 
@@ -2075,8 +2162,9 @@ class RejectTests(CompletionCase):
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.REJECTED)
         self.assertEqual(dl.status, DownloadStatus.CANCELLED)
-        get, put = self.radarr.calls[before:]
+        get, put, queue = self.radarr.calls[before:]
         self.assertEqual((get.method, put.method, put.path), ("GET", "PUT", "/api/v3/movie/11"))
+        self.assertEqual((queue.method, queue.path), ("GET", "/api/v3/queue/details"))
         self.assertIs(put.body["monitored"], False)
         self.assertEqual(self.radarr.sent("DELETE"), [])
         self.assertIn(11, self.radarr.movies)
@@ -2661,7 +2749,7 @@ class DeliveryMigrationTests(unittest.TestCase):
         cfg = AlembicConfig()
         cfg.set_main_option("script_location", str(_ROOT / "alembic"))
         scripts = ScriptDirectory.from_config(cfg)
-        self.assertEqual(scripts.get_heads(), ["0005_delivery_targets"])
+        self.assertEqual(scripts.get_heads(), ["0006_retries_and_named_title"])
 
 
 if __name__ == "__main__":

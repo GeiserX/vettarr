@@ -35,7 +35,7 @@ The screenshots show the demo data `vettarr demo-seed` writes.
 - **Reads posts by word lists, not code.** A group's card format is a list of words in `config.yaml`; scene release names are read out of the box.
 - **Decides by rules you write.** One signal, one operator, one value per rule: certification by country, IMDb parents-guide severity, TMDB genre and keyword, size, resolution, source, seeders, release group, book subject, whether it is already in your library, and more. Each rule says what a hit does: approve, hold for review, or reject.
 - **Shows its reasons.** Every decision is stored with the rules that made it. Shadow mode decides and records without acting, so you can watch it before trusting it, and the Policy page previews what a change would do to the last 200 items before you save.
-- **Delivers.** An approved item goes to qBittorrent (the exact torrent a post linked, or the best search result through Prowlarr or a tracker's own search), to Radarr or Sonarr, back to Seerr as an approval, or back to AudioBookRequest, which downloads the approved audiobook.
+- **Delivers.** An approved item goes to qBittorrent (the exact torrent a post linked, or the first search result that is the title it checked, through Prowlarr or a tracker's own search), to Radarr or Sonarr, back to Seerr as an approval, or back to AudioBookRequest, which downloads the approved audiobook.
 - **Works from a phone.** The web UI has an Inbox, a one-at-a-time Review with keys and swipes, an item page, Policy, Setup and Stats, in light and dark. The Telegram bot pushes each item that needs you, with the same actions.
 
 ## Quick start
@@ -49,7 +49,7 @@ printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
 docker compose up -d
 ```
 
-Open http://localhost:4850. The example config starts the web UI and the policy in shadow mode, and nothing else: no source reads anything and nothing downloads until you turn it on. The database starts empty; the app creates its schema on the first start.
+Open http://localhost:4850. The example config starts the web UI, the policy in shadow mode, and the IMDb guide (asked only once `tmdb` is on), and nothing else: no source reads anything and nothing downloads until you turn it on. The database starts empty; the app creates its schema on the first start.
 
 Then edit `data/config.yaml`:
 
@@ -71,7 +71,7 @@ The IMDb signals (`imdb.violence`, `imdb.nudity`, `imdb.profanity`, `imdb.fright
 ## What it does not do
 
 - **No download client but qBittorrent.** For Transmission, Deluge or anything else, deliver through Radarr, Sonarr or Seerr and let them hand the download over.
-- **No writes to a Jellyfin or Plex library.** Jellyfin is read only, to tell whether you already have a title.
+- **No writes to a Jellyfin or Plex library.** Jellyfin is read only, to tell whether you already have a title and to check the ones you have.
 - **No public tracker presets.** The example config has commented templates per tracker software (xbtit, NexusPHP, UNIT3D), never per tracker. Some trackers forbid automation, including thanking uploaders and keeping a session alive; both are off unless you turn them on. Read your tracker's rules first.
 - **No Telegram account management.** A userbot source logs in as your account. Telegram may limit accounts that automate too much.
 
@@ -85,8 +85,11 @@ vettarr config example           print config.example.yaml
 vettarr web hash-password        print the line for web.auth.password_hash
 vettarr web serve                run the web UI alone
 vettarr rerun                    re-decide what the policy held only for a setting
+vettarr library-check            print which titles already in Jellyfin your rules would stop
 vettarr demo-seed                fill an empty database with fake items
 ```
+
+Your rules guard the door, but the library was filled before you wrote them. `vettarr library-check --scope kids` checks the films and series already in Jellyfin against the rules for the kids. It prints what they would refuse, what they would ask you about, what nobody could check, and what is clear. It changes nothing. [What it checks](https://github.com/GeiserX/vettarr/blob/main/docs/CONFIG.md#library-check).
 
 `media-triage`, the command's old name, still runs the same program and says it has been renamed.
 

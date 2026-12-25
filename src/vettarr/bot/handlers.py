@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
+import time
+from collections import deque
 from html import escape as _h
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import func, select
 from telegram import ChatMember, Message, MessageOriginChannel, Update
 from telegram.constants import ChatType
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -20,13 +23,13 @@ from telegram.ext import (
     filters,
 )
 
-from vettarr import actions, delivery, ingest
+from vettarr import actions, delivery, dryrun, events, ingest
 from vettarr.bot.keyboards import (
     confirm_reject_keyboard,
     review_keyboard,
     torrent_keyboard,
 )
-from vettarr.checker.policy import unread_torrent
+from vettarr.checker.policy import legacy_reasons, unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
@@ -40,6 +43,7 @@ from vettarr.models import (
     SeverityRating,
 )
 from vettarr.telegram_writes import GuardedBotRequest
+from vettarr.web import cards, words
 
 if TYPE_CHECKING:
     from vettarr.ingest import PostActions
@@ -129,15 +133,25 @@ _AUTO_LABELS = {
 def _auto_decision_line(item: MediaItem) -> str | None:
     """One line saying what the policy decided about this item, and why.
 
-    Or that nothing did, because its .torrent was not read.
+    Or that nothing did, because its .torrent was not read. What held the item
+    at the download came after the decision, and is what a person now answers.
     """
+    held = [
+        r.text for r in legacy_reasons(item.reasons, None)
+        if r.kind == delivery.REASON_KIND and item.status is ItemStatus.PENDING_REVIEW
+    ]
     unread = unread_torrent(item.reasons)
     if unread:
-        return f"\n\u26a0\ufe0f {_h(unread)}"
-    if item.auto_decision is None:
+        more = "; ".join(held) if actions.approvable(item) else actions.NO_TITLE_UNREAD
+        return f"\n\u26a0\ufe0f {_h(f'{unread} {more}'.strip())}"
+    decision, reasons = item.auto_decision, item.auto_reasons or []
+    if held:
+        reasons = held if decision in (None, AutoDecision.AUTO_APPROVE) else [*reasons, *held]
+        decision = AutoDecision.NEEDS_REVIEW
+    if decision is None:
         return None
-    label = _AUTO_LABELS.get(item.auto_decision, item.auto_decision.value)
-    reasons = "; ".join(item.auto_reasons or [])
+    label = _AUTO_LABELS.get(decision, decision.value)
+    reasons = "; ".join(words.reason(r) for r in reasons)
     return f"\n{label}" + (f"\n{_h(reasons)}" if reasons else "")
 
 
@@ -150,6 +164,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         "music": "\U0001f3b5",
     }.get(item.media_type.value, "\U0001f4e6")
 
+    about = cards.Card(item)
     parts = [f"<b>{_h(item.title or 'Unknown')}</b>"]
 
     meta = []
@@ -157,12 +172,12 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         meta.append(str(item.year))
     meta.append(f"{type_emoji} {item.media_type.value.title()}")
     if item.season:
-        meta.append(item.season)
+        meta.append(_h(item.season))
     if meta:
         parts.append(" \u00b7 ".join(meta))
 
     if item.quality or item.source:
-        parts.append(" ".join(filter(None, [item.quality, item.source])))
+        parts.append(_h(" ".join(filter(None, [item.quality, item.source]))))
     if item.size_text:
         parts.append(f"\U0001f4be {_h(item.size_text)}")
 
@@ -196,7 +211,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
                 if country in check.certifications:
                     certs.append(f"{country}:{check.certifications[country]}")
         if certs:
-            parts.append(f"\U0001f4cb {', '.join(certs)}")
+            parts.append(f"\U0001f4cb {_h(', '.join(certs))}")
 
         links = []
         if check.tmdb_id:
@@ -210,22 +225,28 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
             links.append("IMDb: —")
         parts.append(" | ".join(links))
 
+    if about.match_set:
+        parts.append(f"\n\U0001f517 {_h(about.match_set)}")
+
     auto_line = _auto_decision_line(item)
     if auto_line:
         parts.append(auto_line)
 
+    if about.whole_series:
+        parts.append(f"\n\u26a0\ufe0f {_h(about.whole_series)}")
+
     # A duplicate's reason is already the decision line above; say it once.
     if is_flagged and item.error_message and item.error_message not in (item.auto_reasons or []):
-        parts.append(f"\n\u26a0\ufe0f <b>Flagged:</b> {_h(item.error_message)}")
+        parts.append(f"\n\u26a0\ufe0f <b>Flagged:</b> {_h(words.reason(item.error_message))}")
 
-    # Where approving sends it, when that is not the download client.
+    # Where approving sends it, when that is not the download client. What held it is said above.
     going = delivery.where(item)
-    if going:
+    if going and _h(going) not in (auto_line or ""):
         parts.append(f"\n\U0001f4e6 <b>Delivery:</b> {_h(going)}")
 
     # Approving a direct add downloads what the post carried, not a search
-    # result, and the title above is only the name its sender gave it. Only
-    # the download client takes a torrent as it is.
+    # result, and the title above is only somebody's word for it. Only the
+    # download client takes a torrent as it is.
     carried = (
         ingest.direct_add_of(item)
         if delivery.target_for(item.media_type) == delivery.QBITTORRENT else None
@@ -233,7 +254,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
     if carried:
         parts.append(
             f"\n\U0001f9f2 <b>Direct add:</b> approving downloads the {carried} this post "
-            "carries, as it is. Nothing is searched, and the title is the name its sender gave it."
+            f"carries, as it is. Nothing is searched, and {about.title_from}."
         )
 
     url = item_url(item.id)
@@ -241,7 +262,7 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         parts.append(f'\n<a href="{_h(url)}">Open in vettarr</a>')
 
     text = "\n".join(parts)
-    keyboard = review_keyboard(item.id, is_flagged, button_url(url))
+    keyboard = review_keyboard(item.id, is_flagged, button_url(url), actions.seen(item, check))
 
     poster = check.poster_url if check else None
     if poster:
@@ -281,8 +302,105 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
         log.warning("Telegram refused a review card with a link button to web.base_url; sent without the button")
         await _bot_app.bot.send_message(
             chat_id=chat_id, text=text, parse_mode="HTML",
-            reply_markup=review_keyboard(item.id, is_flagged),
+            reply_markup=review_keyboard(item.id, is_flagged, seen=actions.seen(item, check)),
         )
+
+
+#: The most of a reason a message carries: Telegram takes 4096 characters.
+_REASON_MAX = 500
+
+#: The failures no reviewer was told of yet, oldest first, and the one task that tells them.
+_failures: deque[tuple[int | None, dict[str, Any]]] = deque()
+_FAILURES_MAX = 100
+_teller: asyncio.Task[None] | None = None
+#: How long no failure is sent after Telegram did not answer, and until when (monotonic).
+_PUSH_PAUSE_SECONDS = 300
+_silent_until = 0.0
+
+
+def _failure_to_tell(item_id: int | None, payload: dict[str, Any]) -> None:
+    """Take a failure from the event flush, which does not wait for Telegram."""
+    global _teller
+    if _bot_app is None:
+        return
+    if len(_failures) >= _FAILURES_MAX:
+        _not_told(item_id)
+        return
+    _failures.append((item_id, payload))
+    if _teller is None or _teller.done():
+        _teller = asyncio.create_task(_tell_failures())
+
+
+async def _tell_failures() -> None:
+    while _failures:
+        await _push_failure(*_failures[0])
+        _failures.popleft()
+
+
+def _not_told(item_id: int | None, payload: dict[str, Any] | None = None) -> None:
+    log.warning("Not every reviewer was told that item %s failed", item_id)
+
+
+async def stop_telling(timeout: float = 3.0) -> None:
+    """Before the bot closes: a moment for what is being sent, and a log line for each failure left."""
+    events.set_failure_pusher(_not_told)
+    if _teller is not None and not _teller.done():
+        await asyncio.wait({_teller}, timeout=timeout)
+        _teller.cancel()
+    while _failures:
+        _not_told(*_failures.popleft())
+
+
+async def _tell(reviewer: int, text: str) -> None:
+    """One reviewer's line. A flood limit is waited out once; after no answer nothing is sent for a while."""
+    global _silent_until
+    await asyncio.sleep(max(0.0, _silent_until - time.monotonic()))
+    try:
+        try:
+            await _bot_app.bot.send_message(chat_id=reviewer, text=text, parse_mode="HTML")
+        except Exception as exc:
+            wait = ingest._retry_after(exc)
+            if wait is None:
+                raise
+            await asyncio.sleep(wait)
+            await _bot_app.bot.send_message(chat_id=reviewer, text=text, parse_mode="HTML")
+    except Exception as exc:
+        # A BadRequest is an answer, though the library files it under the network's errors.
+        unanswered = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+        if unanswered or ingest._retry_after(exc) is not None:
+            _silent_until = time.monotonic() + _PUSH_PAUSE_SECONDS
+        raise
+
+
+@dryrun.about_item("item_id")
+async def _push_failure(item_id: int | None, payload: dict[str, Any]) -> None:
+    """Tell every reviewer, in one line, that an approved title did not arrive.
+
+    Never raises. Each reviewer is tried on their own, as
+    ``ingest.held_for_review`` does for a review card.
+    """
+    try:
+        if not payload.get("reason") and item_id is not None:
+            async with async_session() as session:
+                item = await session.get(MediaItem, item_id)
+            payload = {**payload, "reason": cards.Card(item).failed if item is not None else None}
+        said = " ".join(cards.delivery_line(events.DELIVERY_FAILED, payload).split())
+        if len(said) > _REASON_MAX:
+            said = f"{said[:_REASON_MAX]}\u2026"
+        text = f"\u26a0\ufe0f <b>{_h(str(payload.get('title') or 'An approved item'))}</b>: {_h(said)}."
+        url = item_url(item_id) if item_id is not None else None
+        if url:
+            text += f' <a href="{_h(url)}">Open in vettarr</a>'
+        everyone = ingest.reviewers()
+    except Exception:
+        log.exception("Could not tell the reviewers that item %s failed", item_id)
+        return
+    for reviewer in everyone:
+        try:
+            await _tell(reviewer, text)
+        except Exception as exc:
+            # Not the reviewer's id: a log line names no person.
+            log.warning("Could not tell one reviewer that item %s failed: %s", item_id, type(exc).__name__)
 
 
 async def _send_next(chat_id: int) -> None:
@@ -318,6 +436,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ItemStatus.AWAITING_DATA,
             ItemStatus.NO_MATCH,
             ItemStatus.PARSE_FAILED,
+            ItemStatus.ERROR,
             ItemStatus.IGNORED,
             ItemStatus.DOWNLOADING,
             ItemStatus.COMPLETED,
@@ -333,6 +452,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"  Waiting for content data: {counts.get('awaiting_data', 0)}",
         f"  No match: {counts.get('no_match', 0)}",
         f"  Parse failed: {counts.get('parse_failed', 0)}",
+        f"  Failed: {counts.get('error', 0)}",
         f"  Ignored (not media): {counts.get('ignored', 0)}",
         f"  Downloading: {counts.get('downloading', 0)}",
         f"  Completed: {counts.get('completed', 0)}",
@@ -381,16 +501,23 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_rescan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async with async_session() as session:
         result = await session.execute(
-            select(MediaItem.id)
+            select(MediaItem.id, MediaItem.origin_key)
             .where(MediaItem.status == ItemStatus.NO_MATCH)
         )
-        item_ids = result.scalars().all()
+        rows = result.all()
 
-    if not item_ids:
+    if not rows:
         await update.message.reply_text("No items with no-match status.")
         return
 
-    await update.message.reply_text(f"Re-searching {len(item_ids)} items...")
+    # Seerr and AudioBookRequest search for their own requests.
+    item_ids = [item_id for item_id, origin_key in rows if delivery.request_kind(origin_key) is None]
+    left_out = len(rows) - len(item_ids)
+    note = (
+        f" Left out {left_out} that Seerr or AudioBookRequest searches for: each is a request there."
+        if left_out else ""
+    )
+    await update.message.reply_text(f"Re-searching {len(item_ids)} items...{note}")
     found = 0
     processed = 0
     for item_id in item_ids:
@@ -437,13 +564,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     action = parts[0]
 
     if action == "approve":
-        await _handle_approve(query, int(parts[1]))
+        await _handle_approve(query, int(parts[1]), parts[2] if len(parts) > 2 else "")
     elif action == "reject":
         await _handle_reject(query, int(parts[1]))
     elif action == "confirm_reject":
         await _handle_confirm_reject(query, int(parts[1]))
     elif action == "cancel_reject":
-        await _handle_cancel_reject(query, int(parts[1]))
+        await _handle_cancel(query, int(parts[1]))
     elif action == "skip":
         await _handle_skip(query, int(parts[1]))
     elif action == "details":
@@ -461,30 +588,36 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "research":
         await _handle_research(query, int(parts[1]))
     elif action == "cancel_search":
-        await _handle_cancel_search(query, int(parts[1]))
+        await _handle_cancel(query, int(parts[1]))
 
 
-async def _handle_approve(query, item_id: int) -> None:
-    result = await actions.approve(item_id)
+async def _handle_approve(query, item_id: int, card: str = "") -> None:
+    """``card`` is the stamp of what the card said (``actions.seen``). One from before cards had it is sent again."""
+    chat_id = query.message.chat_id
+    result = await actions.approve(item_id, card=card)
     if not result.ok:
         await _respond(query, text=_h(result.message))
+        if result.message == actions.CARD_CHANGED:
+            async with async_session() as session:
+                item = await session.get(MediaItem, item_id)
+            if item is not None:
+                await _send_review(chat_id, item)
         return
     await _respond(query, text=_h(result.message))
     await _send_next(query.message.chat_id)
 
 
-# What the reviewer is asked before a rejection, by what it will do to the post.
-_REJECT_PROMPTS = {
-    "delete": "Reject this item? Its post will be deleted.",
-    "react": "Reject this item? Its post will get a reaction.",
-    "none": "Reject this item? Its post stays where it is.",
-}
-
-
 async def _handle_reject(query, item_id: int) -> None:
-    keyboard = confirm_reject_keyboard(item_id)
-    effect = await ingest.reject_effect(item_id)
-    await _respond(query, text=_REJECT_PROMPTS[effect], reply_markup=keyboard)
+    """Ask first, with the title and the words the web's dialog uses for what a rejection does."""
+    detail = await cards.load_detail(item_id)
+    if detail is None:
+        await _respond(query, text=actions.NOT_FOUND_MESSAGE)
+        return
+    card = detail.card
+    await _respond(
+        query, text=f"{card.reject_label} <b>{_h(card.title)}</b>? {_h(card.reject_confirm)}",
+        reply_markup=confirm_reject_keyboard(item_id),
+    )
 
 
 async def _handle_confirm_reject(query, item_id: int) -> None:
@@ -494,7 +627,7 @@ async def _handle_confirm_reject(query, item_id: int) -> None:
         await _send_next(query.message.chat_id)
 
 
-async def _handle_cancel_reject(query, item_id: int) -> None:
+async def _handle_cancel(query, item_id: int) -> None:
     async with async_session() as session:
         item = await session.get(MediaItem, item_id)
     if not item:
@@ -569,9 +702,13 @@ async def _handle_details(query, item_id: int) -> None:
             links.append("IMDb: —")
         lines.append(" | ".join(links))
 
+    if said := cards.Card(item).match_set:
+        lines.append(f"\n\U0001f517 {_h(said)}")
     auto_line = _auto_decision_line(item)
     if auto_line:
         lines.append(auto_line)
+    if said := cards.Card(item).whole_series:
+        lines.append(f"\n\u26a0\ufe0f {_h(said)}")
 
     lines.append(f"\n<b>Raw message:</b>\n<pre>{_h(item.raw_text[:800])}</pre>")
 
@@ -579,6 +716,7 @@ async def _handle_details(query, item_id: int) -> None:
         item_id,
         item.auto_recommendation == Recommendation.REJECT,
         button_url(item_url(item_id)),
+        actions.seen(item, check),
     )
     await _respond(query, text="\n".join(lines), reply_markup=keyboard)
 
@@ -650,20 +788,6 @@ async def _handle_research(query, item_id: int) -> None:
     )
 
 
-async def _handle_cancel_search(query, item_id: int) -> None:
-    async with async_session() as session:
-        item = await session.get(MediaItem, item_id)
-    if not item:
-        return
-
-    chat_id = query.message.chat_id
-    try:
-        await query.message.delete()
-    except Exception:
-        pass
-    await _send_review(chat_id, item)
-
-
 # ---------------------------------------------------------------------------
 # Intake: messages sent to the bot in a bot source's chat
 # ---------------------------------------------------------------------------
@@ -731,11 +855,20 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if source is None:
         return
     user = update.effective_user
-    result = await ingest.ingest(source, incoming_from_bot(message, user.id if user else None))
+    incoming = incoming_from_bot(message, user.id if user else None)
+    try:
+        result = await ingest.ingest(source, incoming)
+    except ingest.TransferFailed as exc:
+        log.warning("Source %s: message %d was not read: %s", source.key, message.message_id, exc)
+        if chat.type == ChatType.PRIVATE:
+            await message.reply_text("Telegram did not hand over that file, so nothing was added. Please send it again.")
+        return
     if result.outcome == "added" and result.item_id is not None and getattr(message, "photo", None):
         await _keep_photo(message, result.item_id)
     reply = result.reply()
     if chat.type == ChatType.PRIVATE and reply:
+        if result.outcome == "added" and ingest.names_several(incoming.text):
+            reply += "\nOnly one item was made of this message. Send the others one at a time."
         await message.reply_text(reply)
 
 
@@ -796,4 +929,5 @@ def create_bot_app(ingester: PostActions | None) -> Application:
     app.add_handler(MessageHandler(INTAKE_FILTER, on_message))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     ingest.set_review_pusher(_send_review)
+    events.set_failure_pusher(_failure_to_tell)
     return app

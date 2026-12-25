@@ -69,6 +69,10 @@ class _Result:
     def __init__(self, value):
         self._value = value
 
+    def all(self):
+        """No other item has the torrent."""
+        return []
+
     def scalars(self):
         return _Scalars(self._value)
 

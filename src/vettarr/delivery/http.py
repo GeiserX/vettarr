@@ -7,26 +7,35 @@ what it answered and the service's own short message; never a header.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from vettarr import dryrun
+from vettarr.retry import HandoverError, failure_of, is_down, may_have_happened, parse_retry_after, temporary
 
 TIMEOUT_SECONDS = 15.0
 _MESSAGE_LIMIT = 200
 
 
-class DeliveryError(Exception):
+class DeliveryError(HandoverError):
     """A delivery target said no, or could not be asked.
 
     ``status`` is the HTTP status, or None when there was no answer at all (a
-    timeout, a refused connection) or nothing was sent. ``str()`` is one line
-    a person reads.
+    timeout, a refused connection) or nothing was sent. ``unanswered`` tells
+    those two apart: only the first is worth asking again. ``str()`` is one
+    line a person reads.
     """
 
-    def __init__(self, message: str, status: int | None = None) -> None:
-        super().__init__(message)
+    def __init__(
+        self, message: str, status: int | None = None, *,
+        unanswered: bool = False, retry_after: float | None = None, maybe: bool = False, down: str | None = None,
+    ) -> None:
+        super().__init__(
+            message, again=unanswered or (status is not None and temporary(status)), retry_after=retry_after,
+            maybe=maybe or (status is not None and may_have_happened(status)), down=down,
+        )
         self.status = status
 
 
@@ -95,10 +104,11 @@ class Api:
                 headers={**self._headers, **(headers or {})},
                 **({"timeout": timeout} if timeout is not None else {}),
             )
-        except httpx.TimeoutException:
-            raise DeliveryError(f"{self.name} did not answer in time") from None
         except httpx.HTTPError as exc:
-            raise DeliveryError(f"{self.name} could not be reached ({type(exc).__name__})") from None
+            failure = failure_of(self.name, exc)
+            raise DeliveryError(
+                str(failure), unanswered=failure.again, maybe=failure.maybe, down=failure.down,
+            ) from None
         if resp.status_code == 404 and missing_ok:
             return None
         if resp.status_code == 401:
@@ -107,7 +117,8 @@ class Api:
             said = _upstream_message(resp)
             raise DeliveryError(
                 f"{self.name} answered HTTP {resp.status_code}" + (f": {said}" if said else ""),
-                resp.status_code,
+                resp.status_code, retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+                down=self.name if is_down(resp.status_code) else None,
             )
         if not resp.content:
             return None
@@ -139,6 +150,32 @@ async def arr_profile_id(api: Api, wanted: str | int | None) -> int:
         return int(name)
     known = ", ".join(sorted(str(p.get("name")) for p in profiles)) or "none"
     raise DeliveryError(f"{api.name} has no quality profile named {name!r}; it has: {known[:_MESSAGE_LIMIT]}")
+
+
+async def arr_queue(api: Api, field: str, entry_id: int | str) -> list[dict[str, Any]]:
+    """What Radarr or Sonarr is downloading for one entry. ``field`` is ``movieId`` or ``seriesId``."""
+    rows = await api.request("GET", "/api/v3/queue/details", params={field: entry_id}) or []
+    return [row for row in rows if isinstance(row, dict) and row.get("id") is not None]
+
+
+async def arr_cancel(api: Api, rows: list[dict[str, Any]]) -> None:
+    """Cancel downloads of the queue, in the download client too, with no search for another release.
+
+    The rows of one download leave together, so one that is gone already is no error.
+    """
+    for row in rows:
+        await api.request("DELETE", f"/api/v3/queue/{row['id']}", missing_ok=True, params={
+            "removeFromClient": "true", "blocklist": "false", "skipRedownload": "true",
+        })
+
+
+def dated(value: Any) -> datetime | None:
+    """A moment as a target writes it, or None when it wrote none."""
+    try:
+        moment = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
 async def arr_version(api: Api) -> str:

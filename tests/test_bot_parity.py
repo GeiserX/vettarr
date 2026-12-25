@@ -19,7 +19,7 @@ from vettarr import actions, ingest
 from vettarr.bot import handlers
 from vettarr.bot.keyboards import review_keyboard
 from vettarr.config.schema import Web
-from vettarr.models import AutoDecision, ItemStatus, MediaItem, MediaType, Recommendation
+from vettarr.models import AutoDecision, ContentCheck, ItemStatus, MediaItem, MediaType, Recommendation
 
 BASE = "https://vettarr.example"
 
@@ -51,11 +51,12 @@ class BotCase(unittest.TestCase):
         )
 
     def held(self, item_id: int = 7, **fields) -> MediaItem:
-        return make_item(
-            self.store, item_id, title="The Lantern Keeper", media_type=MediaType.MOVIE,
+        values = dict(
+            title="The Lantern Keeper", media_type=MediaType.MOVIE,
             auto_recommendation=Recommendation.NEUTRAL, auto_decision=AutoDecision.NEEDS_REVIEW,
-            auto_reasons=["imdb.violence: severe"], external_links=[], **fields,
+            auto_reasons=["imdb.violence: severe"], external_links=[],
         )
+        return make_item(self.store, item_id, **{**values, **fields})
 
     def card(self, item: MediaItem):
         """Send the item's review card; return its text and its buttons."""
@@ -67,6 +68,105 @@ class BotCase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # The reason a card is held
 # ---------------------------------------------------------------------------
+
+
+class HeldAtTheDownloadTests(BotCase):
+    """The policy approved it, and then what would be downloaded was not the title."""
+
+    HELD = "held: the linked torrent is Some.Other.Film.2019.1080p <x>, and it is another title."
+
+    def test_the_card_says_why_and_not_that_it_was_approved(self) -> None:
+        for decision, reasons in ((AutoDecision.AUTO_APPROVE, ["all rules passed"]), (None, None)):
+            with self.subTest(decision=decision):
+                text, _ = self.card(self.held(
+                    7, auto_decision=decision, auto_reasons=reasons,
+                    reasons=[{"kind": "delivery", "rule": None, "text": self.HELD}],
+                ))
+                self.assertNotIn("Auto-approved", text)
+                self.assertNotIn("all rules passed", text)
+                self.assertIn("Needs your decision", text)
+                self.assertEqual(text.count("Some.Other.Film.2019.1080p &lt;x&gt;, and it is another title."), 1)
+
+    def test_what_the_policy_asked_stays_beside_it(self) -> None:
+        text, _ = self.card(self.held(
+            7, auto_decision=AutoDecision.NEEDS_REVIEW, auto_reasons=["the rating is unknown"],
+            reasons=[{"kind": "delivery", "rule": None, "text": self.HELD}],
+        ))
+        self.assertIn("the rating is unknown", text)
+        self.assertIn("it is another title", text)
+
+    def test_an_item_that_is_not_waiting_keeps_its_decision(self) -> None:
+        text, _ = self.card(self.held(
+            7, status=ItemStatus.REJECTED, auto_decision=AutoDecision.AUTO_APPROVE, auto_reasons=["all rules passed"],
+            reasons=[{"kind": "delivery", "rule": None, "text": "rejected: somebody declined it"}],
+        ))
+        self.assertIn("Auto-approved", text)
+
+
+class MatchSetTests(BotCase):
+    """A title a person set is said on the card, and approved only from a card that showed it."""
+
+    SET = {
+        "title": "Copper Moon", "year": 2019, "named_tmdb_id": 22,
+        "signals": {"_match_set": {
+            "id": 22, "title": "Copper Moon", "year": 2019, "was": 11, "post_title": "The <Lantern> Keeper", "post_year": 2024,
+        }},
+    }
+
+    def test_the_card_says_who_set_it_and_how_the_post_was_read(self) -> None:
+        text, keys = self.card(self.held(7, **self.SET))
+        self.assertIn("A person set the TMDB match to \u201cCopper Moon\u201d (2019), TMDB 22", text)
+        self.assertIn("The post was read as \u201cThe &lt;Lantern&gt; Keeper\u201d (2024).", text)
+        self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], [f"approve:7:{actions.seen(self.store.rows[MediaItem][7], self.store.rows[ContentCheck].get(7))}"])
+
+    def test_the_card_says_when_one_episode_orders_its_whole_series(self) -> None:
+        text, _ = self.card(self.held(7, signals={"_episode": "it is one episode, and approving it orders the whole series"}))
+        self.assertIn("It is one episode, and approving it orders the whole series.", text)
+
+    def test_nothing_a_post_says_is_markup(self) -> None:
+        link = '<a href="https://evil.example">Tap</a>'
+        self.store.put(ContentCheck(id=7, media_item_id=7, certifications={"US": link}))
+        text, _ = self.card(self.held(7, quality=link, source="WEB <3", season=link, size_text=link))
+        self.assertNotIn("evil.example\">", text)
+        self.assertNotIn("<3", text)
+        self.assertEqual(text.count("&lt;a href"), 4)
+
+    def test_the_title_is_not_said_to_be_the_sender_s(self) -> None:
+        with (
+            mock.patch.object(ingest, "direct_add_of", return_value="magnet"),
+            mock.patch.object(handlers.delivery, "target_for", return_value="qbittorrent"),
+        ):
+            theirs, _ = self.card(self.held(7))
+            ours, _ = self.card(self.held(8, **self.SET))
+        self.assertIn("the title is the name its sender gave it", theirs)
+        self.assertNotIn("its sender gave", ours)
+        self.assertIn("the title is the one a person set", ours)
+
+    def test_the_details_say_it_too(self) -> None:
+        self.held(7, **self.SET)
+        with mock.patch.object(handlers, "_respond", mock.AsyncMock()) as respond:
+            asyncio.run(handlers._handle_details(self.query, 7))
+        said = respond.await_args.kwargs
+        self.assertIn("A person set the TMDB match", said["text"])
+        self.assertIn(f"approve:7:{actions.seen(self.store.rows[MediaItem][7], self.store.rows[ContentCheck].get(7))}", [b.callback_data for b in buttons(said["reply_markup"])])
+
+    def test_an_old_card_is_answered_with_the_new_one(self) -> None:
+        item = self.held(7, **self.SET)
+        changed = actions.ActionResult(7, actions.Status.BUSY, actions.CARD_CHANGED)
+        for data, mark in (("approve:7", ""), ("approve:7:0e2513baa3fb", "0e2513baa3fb")):
+            with (
+                self.subTest(data=data),
+                mock.patch.object(actions, "approve", mock.AsyncMock(return_value=changed)) as approve,
+                mock.patch.object(handlers, "_respond", mock.AsyncMock()) as respond,
+                mock.patch.object(handlers, "_send_review", mock.AsyncMock()) as send,
+                mock.patch.object(ingest, "reviewers", return_value=[1]),
+            ):
+                self.query.data = data
+                asyncio.run(handlers.on_callback(
+                    SimpleNamespace(effective_user=SimpleNamespace(id=1), callback_query=self.query), None))
+                approve.assert_awaited_once_with(7, card=mark)
+                self.assertEqual(respond.await_args.kwargs["text"], actions.CARD_CHANGED)
+                send.assert_awaited_once_with(77, item)
 
 
 class DuplicateReasonTests(BotCase):
@@ -263,7 +363,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(labels["rerun:9"], "Rerun policy")
 
     def test_every_button_s_data_fits_telegram_s_64_bytes(self) -> None:
-        for b in buttons(review_keyboard(2_147_483_647, True, f"{BASE}/item/2147483647")):
+        for b in buttons(review_keyboard(2_147_483_647, True, f"{BASE}/item/2147483647", "0e2513baa3fb")):
             if b.callback_data:
                 self.assertLessEqual(len(b.callback_data.encode()), 64)
 
@@ -289,6 +389,7 @@ class RoutingTests(BotCase):
             ("rerun:7", "rerun", actions.ActionResult(7, actions.Status.OK, "The policy approved it. It is queued for download."), (7,)),
         )
         for data, name, result, args in cases:
+            shown = {"card": ""} if name == "approve" else {}
             with self.subTest(button=data):
                 action = mock.AsyncMock(return_value=result)
                 with (
@@ -300,7 +401,7 @@ class RoutingTests(BotCase):
                     mock.patch.object(handlers, "_ingester", None),
                 ):
                     self.press(data)
-                action.assert_awaited_once_with(*args)
+                action.assert_awaited_once_with(*args, **shown)
 
     def test_releases_reads_the_stored_search_through_the_actions(self) -> None:
         latest = mock.AsyncMock(return_value=SimpleNamespace(prowlarr_results=[{"title": "R"}], id=4))

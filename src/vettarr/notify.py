@@ -45,6 +45,7 @@ _TITLES = {
     "declined": "Declined at the target",
     "webhook_test": "A webhook test arrived",
     "bot_chat": "The bot joined or left a chat",
+    "match_set": "TMDB match set",
 }
 _WARNINGS = frozenset({"needs_you", "cookie_expired", "guard", "delivery_failed", "declined"})
 
@@ -65,12 +66,28 @@ def _url() -> str | None:
     return block.url.get_secret_value()
 
 
+def _match_body(payload: dict[str, Any]) -> str:
+    """The title a person set, and the one it was matched to before, or how the post was read when there was none."""
+    new, old = payload.get("tmdb_id"), payload.get("old_tmdb_id")
+    year = f" ({payload['year']})" if payload.get("year") else ""
+    said = f"{payload.get('title')}{year}, TMDB {new}"
+    if old == new:
+        return f"{said}, which TMDB had found too"
+    if old:
+        return f"{said}, instead of {payload.get('old_title') or 'a title with no name'}, TMDB {old}"
+    return f"{said}, for a post read as {payload.get('post_title')}"
+
+
 def _body(event: dict[str, Any]) -> str:
     payload = event.get("payload") or {}
+    if event.get("kind") == "match_set":
+        return _match_body(payload)
     parts = [str(payload[key]) for key in ("title", "provider", "target", "outcome", "state") if payload.get(key)]
     reasons = payload.get("reasons")
     if isinstance(reasons, list) and reasons:
         parts.append("; ".join(str(r) for r in reasons[:3]))
+    elif payload.get("reason"):
+        parts.append(str(payload["reason"]))
     return " - ".join(parts) or event.get("kind", "")
 
 

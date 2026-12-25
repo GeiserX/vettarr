@@ -36,7 +36,9 @@ for name, value in {
     os.environ.setdefault(name, value)
 
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.dml import Update
+from sqlalchemy.sql.operators import json_getitem_op
+from sqlalchemy.sql.selectable import Exists
+from sqlalchemy.sql.dml import Delete, Update
 from sqlalchemy.sql.elements import (
     BinaryExpression,
     BindParameter,
@@ -47,7 +49,7 @@ from sqlalchemy.sql.elements import (
 )
 from sqlalchemy.sql.schema import Column
 
-from vettarr import actions, review
+from vettarr import actions, pipeline, review
 from vettarr.config import runtime
 from vettarr.config.schema import Config
 from vettarr.models import (
@@ -92,6 +94,8 @@ def _value(expr, row):
         if isinstance(row, dict):
             row = row[expr.table.name]
         return getattr(row, expr.key)
+    if isinstance(expr, BinaryExpression) and expr.operator is json_getitem_op:
+        return (_value(expr.left, row) or {}).get(_value(expr.right, row))
     raise NotImplementedError(f"cannot evaluate {type(expr).__name__}: {expr}")
 
 
@@ -101,6 +105,8 @@ def _matches(criterion, row) -> bool:
     if isinstance(criterion, BooleanClauseList):
         results = [_matches(c, row) for c in criterion.clauses]
         return all(results) if criterion.operator is operators.and_ else any(results)
+    if isinstance(criterion, Exists):
+        return True  # The rows it asks about are in the store, which has one of each.
     if isinstance(criterion, BinaryExpression):
         left = _value(criterion.left, row)
         right = _value(criterion.right, row)
@@ -139,6 +145,9 @@ class _Result:
     def __init__(self, rows, rowcount=None):
         self._rows = list(rows)
         self.rowcount = len(self._rows) if rowcount is None else rowcount
+
+    def __iter__(self):
+        return iter(self._rows)
 
     def all(self):
         return list(self._rows)
@@ -215,6 +224,11 @@ class FakeSession:
         self.store.statements.append(statement)
         if isinstance(statement, Update):
             return self._update(statement)
+        if isinstance(statement, Delete):
+            rows = self.store.rows[_MODELS[statement.table.name]]
+            for key in [k for k, row in rows.items() if _matches(statement.whereclause, row)]:
+                del rows[key]
+            return _Result([])
         return self._select(statement)
 
     def _update(self, statement):
@@ -236,7 +250,9 @@ class FakeSession:
 
     def _select(self, statement):
         described = statement.column_descriptions
-        entity = described[0]["entity"]
+        entity = described[0].get("entity")
+        if entity is None:
+            return _Result([])  # A function, not a table: an advisory lock.
         if entity is Download and statement._setup_joins:
             # Recovery checks both status columns, even though they have the same name.
             [(target, on, _, _)] = statement._setup_joins
@@ -255,6 +271,17 @@ class FakeSession:
             row for row in self.store.rows[entity].values()
             if statement.whereclause is None or _matches(statement.whereclause, row)
         ]
+        if entity is MediaItem and statement._setup_joins:
+            # The duplicate check: each item beside its content check, if it has one.
+            [(target, _, _, how)] = statement._setup_joins
+            assert target.name == ContentCheck.__tablename__ and how["isouter"]
+            checks = {c.media_item_id: c for c in self.store.all(ContentCheck)}
+            return _Result([
+                (*(getattr(checks.get(r.id), d["name"], None) if d["entity"] is ContentCheck else getattr(r, d["name"])
+                   for d in described[:-1]),
+                 ((r.signals or {}).get("_identity") or {}).get("ok"))
+                for r in rows
+            ])
         for clause in reversed(statement._order_by_clauses):
             descending = False
             if isinstance(clause, UnaryExpression):
@@ -491,7 +518,7 @@ class SearchTests(ActionTestCase):
         self.prowlarr.build_query.assert_called_once_with("Un Titulo - Nombre Ejemplo", None, None)
 
     def test_found_releases_are_stored_and_the_item_waits_for_a_pick(self) -> None:
-        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
@@ -503,9 +530,9 @@ class SearchTests(ActionTestCase):
         self.assertEqual(ts.best_match_guid, "guid-1")
         self.assertEqual(result.message, "Found 2 releases.")
 
-    def test_nothing_found_is_no_match(self) -> None:
+    def test_nothing_found_for_an_approved_item_is_no_match(self) -> None:
         self.prowlarr.search.return_value = SearchResult(results=[])
-        item = make_item(self.store, 1)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.NO_MATCH)
@@ -522,13 +549,55 @@ class SearchTests(ActionTestCase):
         self.assertEqual([r["guid"] for r in result.releases], ["guid-3"])
         self.assertEqual(self.prowlarr.search.await_count, 2)
 
-    def test_prowlarr_down_is_an_error_the_item_shows(self) -> None:
+    def test_prowlarr_down_is_an_error_an_approved_item_shows(self) -> None:
         self.prowlarr.search.return_value = SearchResult(error="ConnectError")
-        item = make_item(self.store, 1)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         result = self.run_(actions.search(1))
         self.assertEqual(result.status, actions.Status.FAILED)
         self.assertEqual(item.status, ItemStatus.ERROR)
         self.assertEqual(item.error_message, "Prowlarr search unavailable")
+
+    def test_a_long_address_is_stored_whole_in_the_list_and_not_as_the_best_one(self) -> None:
+        """Its column takes 1000 characters. The write failed and the item stayed "searching" until a restart."""
+        long = release(1)
+        long.download_url, long.guid = "http://indexer.invalid/" + "a" * 1003, "g" * 600
+        self.prowlarr.search.return_value = SearchResult(results=[long])
+        make_item(self.store, 1)
+        result = self.run_(actions.search(1))
+        self.assertTrue(result.ok)
+        [ts] = self.store.all(TorrentSearch)
+        self.assertEqual((ts.best_match_url, len(ts.best_match_guid)), (None, 500))
+        self.assertEqual(ts.prowlarr_results[0]["download_url"], long.download_url)
+
+    def test_a_search_that_breaks_off_leaves_the_item_as_it_was(self) -> None:
+        for broken, target in (
+            (ValueError("no room"), "store_search"), (asyncio.CancelledError(), "store_search"),
+            (asyncio.CancelledError(), "search_for"),
+        ):
+            with self.subTest(broken=broken, target=target):
+                item = make_item(self.store, 1, status=ItemStatus.ERROR, error_message="as before", reviewed_at=T0)
+                with mock.patch.object(search_service, target, mock.Mock(side_effect=broken)):
+                    if isinstance(broken, ValueError):
+                        result = self.run_(actions.search(1))
+                        self.assertEqual((result.status, result.message), (actions.Status.FAILED, actions.SEARCH_NOT_STORED))
+                    else:
+                        with self.assertRaises(asyncio.CancelledError):
+                            self.run_(actions.search(1))
+                self.assertEqual((item.status, item.error_message), (ItemStatus.ERROR, "as before"))
+
+    def test_one_that_cannot_be_put_back_is_by_the_next_recheck(self) -> None:
+        """The database went away with it: the error of the way back hid the first one, and the item stayed "searching"."""
+        item = make_item(self.store, 1, status=ItemStatus.ERROR, error_message="as before", reviewed_at=T0)
+        with (
+            mock.patch.object(search_service, "store_search", mock.Mock(side_effect=ValueError("no room"))),
+            mock.patch.object(actions, "_put_back", mock.AsyncMock(side_effect=ConnectionError("away"))),
+        ):
+            result = self.run_(actions.search(1))
+        self.assertEqual((result.status, result.message), (actions.Status.FAILED, actions.SEARCH_NOT_STORED))
+        self.assertEqual(item.status, ItemStatus.SEARCHING)
+        with mock.patch.object(pipeline, "async_session", self.store.session):
+            self.run_(pipeline._give_back(*pipeline._unreleased))
+        self.assertEqual((item.status, item.error_message, pipeline._unreleased), (ItemStatus.ERROR, "as before", {}))
 
     def test_a_search_that_did_not_complete_stores_nothing(self) -> None:
         """An empty row stored for an outage became the item's latest search:
@@ -577,7 +646,7 @@ class SearchTests(ActionTestCase):
         """The worker's ItemRef carries the ids; a person's search asked by name alone,
         so the two could list different films of the same name."""
         self.prowlarr.search.return_value = SearchResult(results=[])
-        make_item(self.store, 1)
+        make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         self.store.put(ContentCheck(id=1, media_item_id=1, tmdb_id=603, imdb_id="tt0133093"))
         client, result = self.search_with_a_direct_provider(([], None))
         client.search_with_status.assert_called_once_with(
@@ -593,7 +662,7 @@ class SearchTests(ActionTestCase):
 
     def test_every_search_down_reads_as_it_does_for_the_worker(self) -> None:
         self.prowlarr.search.return_value = SearchResult(error="ConnectError")
-        item = make_item(self.store, 1)
+        item = make_item(self.store, 1, status=ItemStatus.NO_MATCH, reviewed_at=T0)
         _, result = self.search_with_a_direct_provider(([], "session expired"))
         self.assertEqual(result.status, actions.Status.FAILED)
         self.assertEqual(item.status, ItemStatus.ERROR)
@@ -666,6 +735,15 @@ class GrabTests(ActionTestCase):
             self.run_(actions.grab(1, 50, 0))
         [dl] = self.store.all(Download)
         self.assertEqual(dl.category, "tv-shows")
+
+    def test_a_cancelled_grab_says_that_nobody_knows_whether_it_was_added(self) -> None:
+        item, _ts = self._searched()
+        with (
+            mock.patch.object(search_service, "add_release", mock.AsyncMock(side_effect=asyncio.CancelledError)),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            self.run_(actions.grab(1, 50, 0))
+        self.assertEqual((item.status, item.error_message), (ItemStatus.ERROR, actions.PICK_UNKNOWN))
 
     def test_qbittorrent_refusing_is_a_failure_the_item_shows(self) -> None:
         self.qbittorrent.add_torrent.return_value = None

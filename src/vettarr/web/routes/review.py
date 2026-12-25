@@ -9,7 +9,7 @@ does, the confirm dialog included.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
 
 from vettarr import actions
@@ -30,7 +30,7 @@ KEYS = (
     ("?", "Show or hide this list"),
 )
 ALONE = "This is the only item waiting for you."
-NOTHING_STORED = "No release is stored for this item. Search first."
+NOTHING_STORED = "No stored release is this title. Search, or open the item to pick one."
 
 
 def _card(review: cards.Review, headers: dict[str, str] | None = None) -> HTMLResponse:
@@ -50,14 +50,13 @@ async def review_page(
 
 
 @router.post("/review/{item_id}/{action}", response_class=HTMLResponse)
-async def act(request: Request, item_id: ItemId, action: str):
+async def act(request: Request, item_id: ItemId, action: str, card: str | None = Form(None)):
     if action == "grab":
-        stored = await actions.latest_search(item_id)
-        if stored is None or not stored.prowlarr_results:
+        result = await actions.grab_best(item_id)
+        if result is None:
             return HTMLResponse(NOTHING_STORED, status_code=422)
-        result = await actions.grab(item_id, stored.id, 0)
     else:
-        result = await cards.act(action, item_id, request.app.state.posts)
+        result = await cards.act(action, item_id, request.app.state.posts, card)
     if result is None:
         return HTMLResponse("Not found", status_code=404)
     refusal = cards.refusal(result)

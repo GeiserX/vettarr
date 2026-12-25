@@ -11,7 +11,6 @@ import logging
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest import mock
 
 from sqlalchemy.sql import Update
@@ -850,7 +849,7 @@ def _throwaway_postgres() -> str | None:
         return None
     import psycopg
 
-    with psycopg.connect(dsn, connect_timeout=3):
+    with psycopg.connect(dsn, connect_timeout=15):
         return dsn
 
 
@@ -885,7 +884,7 @@ class ConditionalWriteAgainstPostgresTests(unittest.TestCase):
         return conn
 
     def _closing_update(self, cur, item_id: int, status: str) -> int:
-        """What `_write_checked_result` emits, in the words PostgreSQL takes."""
+        """What `_write_if_still` emits, in the words PostgreSQL takes."""
         cur.execute(
             "UPDATE media_items SET status = %s, auto_decision = %s "
             "WHERE id = %s AND status = 'CHECKING' RETURNING id",
@@ -1016,13 +1015,26 @@ class QbtNameCacheTests(unittest.TestCase):
             return await asyncio.gather(*(pipeline._get_qbt_names() for _ in range(3)))
 
         with mock.patch.object(pipeline, "_qbt_name_cache", []), \
-                mock.patch.object(pipeline, "_qbt_cache_ts", 0), \
+                mock.patch.object(pipeline, "_qbt_cache_ts", float("-inf")), \
                 mock.patch.object(pipeline, "_qbt_cache_lock", asyncio.Lock()), \
                 mock.patch.object(pipeline._qbt, "list_all_names", _list_all_names):
             results = asyncio.run(_three_at_once())
 
         self.assertEqual(calls, 1)
         self.assertEqual(results, [["Some Torrent"]] * 3)
+
+    def test_an_empty_client_is_asked_once_and_one_that_fails_is_asked_again(self) -> None:
+        async def _three_in_a_row() -> list[list[str]]:
+            return [await pipeline._get_qbt_names() for _ in range(3)]
+
+        for answer, calls in (({"return_value": []}, 1), ({"side_effect": ConnectionError}, 3)):
+            with self.subTest(answer=answer), \
+                    mock.patch.object(pipeline, "_qbt_name_cache", []), \
+                    mock.patch.object(pipeline, "_qbt_cache_ts", float("-inf")), \
+                    mock.patch.object(pipeline, "_qbt_cache_lock", asyncio.Lock()), \
+                    mock.patch.object(pipeline._qbt, "list_all_names", mock.AsyncMock(**answer)) as asked:
+                self.assertEqual(asyncio.run(_three_in_a_row()), [[]] * 3)
+                self.assertEqual(asked.await_count, calls)
 
 
 class ScopeLookupTests(unittest.TestCase):

@@ -7,17 +7,23 @@ def review_keyboard(
     item_id: int,
     is_flagged: bool = False,
     url: str | None = None,
+    seen: str = "",
 ) -> InlineKeyboardMarkup:
-    """The buttons under a review card. ``url`` is the item's page in the web UI."""
+    """The buttons under a review card. ``url`` is the item's page in the web UI.
+
+    ``seen`` is the item's stamp (``actions.seen``): Approve carries it, so
+    the card approves what it says and nothing the item became since.
+    """
+    approve = f"approve:{item_id}:{seen}" if seen else f"approve:{item_id}"
     rows = []
     if is_flagged:
         rows.append([
-            InlineKeyboardButton("Override & Approve", callback_data=f"approve:{item_id}"),
+            InlineKeyboardButton("Override & Approve", callback_data=approve),
             InlineKeyboardButton("Reject", callback_data=f"reject:{item_id}"),
         ])
     else:
         rows.append([
-            InlineKeyboardButton("Approve", callback_data=f"approve:{item_id}"),
+            InlineKeyboardButton("Approve", callback_data=approve),
             InlineKeyboardButton("Reject", callback_data=f"reject:{item_id}"),
         ])
     rows.append([

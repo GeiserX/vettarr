@@ -7,7 +7,6 @@ and the webhook receiver are faked or local.
 """
 
 import asyncio
-import contextlib
 import http.server
 import json
 import logging
@@ -37,7 +36,7 @@ for name, value in {
 import httpx
 
 import policy_fixture
-from vettarr import events, notify, pipeline
+from vettarr import events, ingest, notify, pipeline
 from vettarr.checker import gather, imdb_client
 from vettarr.checker.book_client import BookVerdict
 from vettarr.checker.imdb_client import ParentsGuide
@@ -69,7 +68,7 @@ from vettarr.checker.policy import (
     worth_rerunning,
 )
 from vettarr.checker.tmdb_client import MATCH_WITH_YEAR, TMDBResult
-from vettarr.config.schema import Config, Policy, Rule, Scope, TypePolicy
+from vettarr.config.schema import Policy, Rule, Scope, TypePolicy
 from vettarr.config.signals import SIGNALS
 from vettarr.models import (
     ItemStatus,
@@ -95,6 +94,10 @@ def policy(*rules, lists=None, types=None, **fields) -> Policy:
     return Policy.model_validate({
         "auto_approve": "on", "rules": list(rules), "lists": lists or {}, "types": types or {}, **fields,
     })
+
+
+def files_of(data: bytes) -> list[str] | None:
+    return ingest.torrent_name(data)[1] or None
 
 
 def movie(**fields):
@@ -1118,25 +1121,32 @@ class TorrentFileTests(unittest.TestCase):
         ]}})
 
     def test_a_multi_file_torrent(self) -> None:
-        names = gather.torrent_files(self.multi())
+        names = files_of(self.multi())
         self.assertEqual(names, ["a.mkv", "b.MKV", "setup.exe"])
         self.assertEqual(gather.file_signals(names), {"file_count": 3, "file_extensions": ["exe", "mkv"]})
 
     def test_a_single_file_torrent(self) -> None:
         single = self._bencode({"info": {"name": "Book.epub", "length": 5}})
-        self.assertEqual(gather.torrent_files(single), ["Book.epub"])
+        self.assertEqual(files_of(single), ["Book.epub"])
 
     def test_garbage_is_unreadable(self) -> None:
-        self.assertIsNone(gather.torrent_files(b"not a torrent"))
-        self.assertIsNone(gather.torrent_files(b"d4:infod4:name5:xe"))
+        self.assertIsNone(files_of(b"not a torrent"))
+        self.assertIsNone(files_of(b"d4:infod4:name5:xe"))
 
     def test_bencode_that_is_no_torrent_is_unreadable_not_an_error(self) -> None:
         """The file can be one a stranger posted; no shape of it may raise."""
         deep = b"d4:info" + b"l" * 200_000 + b"e" * 200_000 + b"e"
-        self.assertIsNone(gather.torrent_files(deep))
-        self.assertIsNone(gather.torrent_files(b"d4:infoi5ee"))
-        self.assertIsNone(gather.torrent_files(b"d4:infodl1:ae1:b4:name1:xee"))
-        self.assertEqual(gather.torrent_files(b"d4:infod5:filesld4:pathli5eeeeee"), [])
+        self.assertIsNone(files_of(deep))
+        self.assertIsNone(files_of(b"d4:infoi5ee"))
+        self.assertIsNone(files_of(b"d4:infodl1:ae1:b4:name1:xee"))
+        self.assertIsNone(files_of(b"d4:infod5:filesld4:pathli5eeeeee"))
+
+    def test_a_file_it_cannot_name_makes_the_list_unknown_not_shorter(self) -> None:
+        """A rule on extensions would be told of the film alone, and never of the file beside it."""
+        info = {"name": "Pack", "files": [{"length": 1, "path": ["a.mkv"]}, {"length": 1, "path": [5]}]}
+        found = asyncio.run(gather._listed(self._bencode({"info": info}), "the torrent"))
+        self.assertEqual(set(found["file_count"]), {"missing"})
+        self.assertEqual(set(found["file_extensions"]), {"missing"})
 
 
 class _Rows:
@@ -1245,13 +1255,16 @@ class ContextAndSearchSignalTests(unittest.TestCase):
         self.assertEqual(out["post_age_hours"], 30.0)
 
     def test_seeders_from_a_stored_search(self) -> None:
-        stored = TorrentSearch(best_match_title="x", best_match_seeders=12, best_match_size=2 * 1024 ** 3)
+        stored = TorrentSearch(
+            best_match_title="Some.Film.1080p", best_match_seeders=12, best_match_size=2 * 1024 ** 3,
+            searched_at=datetime.now(timezone.utc),
+        )
         out = _costly({"seeders", "size_gb"}, session=_Session(_Rows(first=stored)), size_known=False)
         self.assertEqual(out["seeders"], 12)
         self.assertEqual(out["size_gb"], 2.0)
 
     def test_seeders_from_a_fresh_search(self) -> None:
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=3, size=0)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.1080p", seeders=3, size=0)])
         with mock.patch("vettarr.searcher.search_service.find_releases",
                         mock.AsyncMock(return_value=found)):
             self.assertEqual(_costly({"seeders"})["seeders"], 3)
@@ -1264,7 +1277,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
         with mock.patch("vettarr.searcher.search_service.fetch_linked_torrent",
                         mock.AsyncMock(return_value=fetched)):
             out = _costly({"file_count", "file_extensions"}, item=_item(external_links=["https://x/details.php?id=1"]))
-        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"]})
+        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"], "_torrent_hash": mock.ANY})
 
     def _own_torrent_config(self):
         from vettarr.config.schema import Source
@@ -1286,7 +1299,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
                 mock.patch("vettarr.searcher.search_service.fetch_linked_torrent", linked):
             (pathlib.Path(tmp) / "7.torrent").write_bytes(TorrentFileTests().multi())
             out = _costly({"file_count", "file_extensions"}, cfg=self._own_torrent_config())
-        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"]})
+        self.assertEqual(out, {"file_count": 3, "file_extensions": ["exe", "mkv"], "_torrent_hash": mock.ANY})
         linked.assert_not_awaited()
 
     def test_a_magnet_direct_add_has_no_file_list(self) -> None:
@@ -1362,7 +1375,7 @@ class ContextAndSearchSignalTests(unittest.TestCase):
                 return _Rows([("Other Thing Entirely",)], scalar=4)
 
         resp = mock.Mock(json=lambda: {"server_state": {"free_space_on_disk": 2 * 1024 ** 3}})
-        found = SimpleNamespace(error=None, results=[SimpleNamespace(seeders=3, size=1024 ** 3)])
+        found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Show.S01.1080p", seeders=3, size=1024 ** 3)])
         jellyfin = mock.Mock(has_tmdb_id=mock.AsyncMock(return_value=False))
         fetched = LinkedFetch(TorrentFileTests().multi(), "u", provider=None, torrent_id="1")
         with (

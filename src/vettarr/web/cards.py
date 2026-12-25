@@ -12,7 +12,9 @@ decides, and answers 409 when the item has moved since the page was drawn.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,10 +28,14 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import Select, and_, func, or_, select
 
 from vettarr import actions, delivery, dryrun, events, ingest
-from vettarr.checker import policy
+from vettarr.checker import gather, policy
+from vettarr.config.runtime import get_config
+from vettarr.config.schema import Policy
 from vettarr.database import async_session
 from vettarr.delivery import seerr as seerr_api
 from vettarr.searcher import search_service
+
+log = logging.getLogger(__name__)
 from vettarr.models import (
     DELETABLE_ON_REJECT,
     REJECTABLE_STATUSES,
@@ -211,7 +217,7 @@ _VERDICT = {
     policy.REJECT: ("Policy: reject", "flag"),
     policy.WAIT: ("Policy: wait", "muted"),
 }
-_FINDINGS = frozenset({policy.RULE, policy.DUPLICATE, policy.IDENTITY})
+_FINDINGS = frozenset({policy.RULE, policy.DUPLICATE, policy.IDENTITY, policy.EPISODE})
 
 # What a rejection does to the post, in the words the bot asks with.
 REJECT_POST = {
@@ -233,6 +239,10 @@ REJECT_BULK_POSTS = {
     "none": "Every post stays where it is.",
 }
 REJECT_BULK_MIXED = "Each post is deleted, gets a reaction or stays, as its source's on_reject says."
+
+
+def _titled(title: Any, year: Any) -> str:
+    return f"\u201c{title}\u201d ({year})" if year else f"\u201c{title}\u201d"
 
 
 def _value(enum_or_none: Any) -> Any:
@@ -257,12 +267,16 @@ def ago(moment: Any, now: datetime | None = None) -> str:
     return "just now"
 
 
+def local(at: datetime) -> datetime:
+    """A time on the server's clock (``TZ``), which is the operator's."""
+    return _utc(at).astimezone()
+
+
 def stamp(moment: Any) -> str:
-    at = _utc(moment)
-    if at is None:
+    if _utc(moment) is None:
         return ""
-    at = at.astimezone(timezone.utc)
-    return f"{at.day} {at:%b %Y, %H:%M} UTC"
+    at = local(moment)
+    return f"{at.day} {at:%b %Y, %H:%M}"
 
 
 @dataclass(frozen=True)
@@ -280,7 +294,7 @@ class Card:
     item: MediaItem
     check: ContentCheck | None = None
     #: The latest stored search: ``search_id``, ``found``, and its best release's
-    #: ``title``, ``size`` and ``seeders`` when it found one.
+    #: ``title``, ``size`` and ``seeders`` when one of them is the item's title.
     search: dict[str, Any] | None = None
     download: Download | None = None
     #: "torrent file" or "magnet" when approving adds what the post carried.
@@ -293,6 +307,10 @@ class Card:
     #: False when nothing is set up to search with: no Prowlarr, and no
     #: provider with a search of its own.
     searchable: bool = True
+    #: The running policy, when available, so rule names and explanations can be shown.
+    policy: Policy | None = None
+    #: Precomputed ``policy_version(policy)`` to avoid rehashing per card.
+    policy_version: str | None = None
 
     @property
     def id(self) -> int:
@@ -322,6 +340,65 @@ class Card:
     def rejected_by_policy(self) -> bool:
         item = self.item
         return item.status is _S.REJECTED and item.reviewed_at is None and item.policy_outcome == policy.REJECT
+
+    @property
+    def held(self) -> str:
+        """Why approving it with others asks first: reject (the policy said so), episode, wait, or nothing."""
+        if self.rejected_by_policy:
+            return "reject"
+        return "episode" if self.whole_series else "wait" if self.item.status is _S.AWAITING_DATA else ""
+
+    @property
+    def whole_series(self) -> str | None:
+        """What approving this one episode orders, when that is the whole series. Delivery sends it only if this was said."""
+        why = (self.item.signals or {}).get(policy.META_EPISODE)
+        return f"{why[0].upper()}{why[1:]}." if why and self.can_approve else None
+
+    @property
+    def doubted_match(self) -> str | None:
+        """One line when the policy doubts the TMDB match the poster, plot and ratings come from."""
+        identity = (self.item.signals or {}).get(policy.META_IDENTITY)
+        if self.check is None or not isinstance(identity, Mapping) or identity.get("ok") is not False:
+            return None
+        if self.match_set:
+            return None  # That line says whose word it is, and the reasons say what is wrong with it.
+        name = self.check.tmdb_title or self.check.tmdb_original_title or "a title with no name"
+        why = f" ({identity['text']})" if identity.get("text") else ""
+        return f"TMDB matched this post to \u201c{name}\u201d, which may be another title{why}. The poster, plot and ratings are from that match."
+
+    @property
+    def seen(self) -> str:
+        """The stamp Approve carries, so it approves what the page says of the item (``actions.seen``)."""
+        return actions.seen(self.item, self.check)
+
+    @property
+    def match_set(self) -> str | None:
+        """Who says which title this is, when a person did: to what, from what, and what the post calls it."""
+        chosen = gather.match_set(self.item)
+        if chosen is None:
+            return None
+        before = f"instead of TMDB {chosen['was']}" if chosen.get("was") else "where TMDB had found none"
+        if chosen.get("was") == chosen["id"]:
+            before = "which TMDB had found too"
+        return (
+            f"A person set the TMDB match to {_titled(chosen.get('title'), chosen.get('year'))}, TMDB {chosen['id']}, "
+            f"{before}. The post was read as {_titled(chosen.get('post_title'), chosen.get('post_year'))}."
+        )
+
+    @property
+    def title_from(self) -> str:
+        """Whose word the title is, beside a torrent the post carried and approving adds as it is."""
+        if self.match_set:
+            return "the title is the one a person set, not what the post calls it"
+        return "the title is the name its sender gave it"
+
+    @property
+    def can_set_match(self) -> bool:
+        return self.can_rerun and actions.match_refusal(self.item) is None
+
+    @property
+    def match_placeholder(self) -> str:
+        return f"https://www.themoviedb.org/{'tv' if self.media_type == 'series' else 'movie'}/..."
 
     @property
     def seerr_request(self) -> bool:
@@ -362,7 +439,8 @@ class Card:
     def status(self) -> tuple[str, str]:
         label, tone = _STATUS.get(self.item.status, ("Being read", "muted"))
         if self.item.status is _S.REJECTED:
-            label = "Rejected by the policy" if self.rejected_by_policy else "Rejected by a person"
+            there = delivery.declined_there(self.item)
+            label = f"Declined in {there}" if there else "Rejected by the policy" if self.rejected_by_policy else "Rejected by a person"
         elif self.downloading:
             label = "Downloading" if self.progress is None else f"Downloading {self.progress}%"
         return label, tone
@@ -384,7 +462,16 @@ class Card:
         unread = policy.unread_torrent(self.item.reasons)
         if unread and unread not in said and self.item.status in REVIEWABLE_STATUSES:
             said.insert(0, unread)
+            if not actions.approvable(self.item):
+                said.append(actions.NO_TITLE_UNREAD)
         return " ".join(said) or None
+
+    @property
+    def delayed(self) -> str | None:
+        """Why an approved item is not handed over yet, while the app tries again by itself."""
+        message = str(self.item.error_message or "")
+        waits = self.item.status is _S.APPROVED and self.item.retry_after is not None
+        return message if waits and message and not message.startswith("operation:") else None
 
     @property
     def outcome(self) -> str | None:
@@ -397,15 +484,34 @@ class Card:
     def verdict(self) -> tuple[str, str] | None:
         return _VERDICT.get(self.outcome or "")
 
-    @property
-    def reasons(self) -> list[ReasonLine]:
-        """The decision's reasons in words. Shadow mode's line goes last: it says
-        what the settings did, and the rest says what the policy found."""
+    def _policy_version(self) -> str | None:
+        if self.policy is None:
+            return None
+        if self.policy_version is None:
+            self.policy_version = policy.policy_version(self.policy)
+        return self.policy_version
+
+    def _rule_names(self) -> dict[str, str]:
+        """Rule id -> rule name, only when the running policy is the one that decided."""
+        if self.policy is None or self.item.policy_version != self._policy_version():
+            return {}
+        signals = self.item.signals if isinstance(self.item.signals, Mapping) else {}
+        scope = policy.applying_scope(self.policy, signals)
+        names = {r.id: r.name for r in self.policy.rules if r.name}
+        if scope is not None:
+            names.update({r.id: r.name for r in scope.rules if r.name})
+        return names
+
+    def _format_reasons(self, *, exclude_kinds: frozenset[str] = frozenset()) -> list[ReasonLine]:
+        """Stored reasons in words, optionally excluding kinds already shown elsewhere."""
+        rule_names = self._rule_names()
         lines = []
         for reason in policy.legacy_reasons(self.item.reasons, self.item.auto_reasons):
-            if not reason.text or (reason.kind == policy.UNREAD and self.failed):
+            if not reason.text or reason.kind in exclude_kinds or (reason.kind == policy.UNREAD and self.failed):
                 continue
-            text = words.reason(reason.text)
+            # Only a rule that actually hit uses its own name; a missing-data reason must not state the hit as fact.
+            rule_name = rule_names.get(reason.rule) if reason.rule and reason.kind in (policy.RULE, policy.NOTIFY) else None
+            text = words.reason(reason.text, rule_name=rule_name)
             note = reason.kind if reason.rule and reason.kind != policy.RULE else ""
             lines.append(ReasonLine(
                 tag=reason.rule or reason.kind,
@@ -415,6 +521,12 @@ class Card:
                 finding=reason.kind in _FINDINGS,
             ))
         return sorted(lines, key=lambda line: line.tag == policy.SHADOW)
+
+    @property
+    def reasons(self) -> list[ReasonLine]:
+        """The decision's reasons in words. Shadow mode's line goes last: it says
+        what the settings did, and the rest says what the policy found."""
+        return self._format_reasons()
 
     @property
     def row_reasons(self) -> list[ReasonLine]:
@@ -448,9 +560,11 @@ class Card:
     def guide_expected(self) -> bool:
         return self.media_type in (MediaType.MOVIE.value, MediaType.SERIES.value) and self.check is not None
 
-    @property
+    @functools.cached_property
     def best(self) -> dict[str, Any] | None:
-        return self.search if self.search and self.search.get("title") else None
+        found = self.search or {}
+        ours = search_service.still_best(found.get("title"), found.get("size"), self.item, self.check)
+        return self.search if ours else None
 
     # What the item offers. `actions` holds the same conditions and is the judge.
 
@@ -464,8 +578,9 @@ class Card:
     def approve_label(self) -> str:
         if self.rejected_by_policy:
             return "Approve anyway"
-        # The policy already let it through, and the way out failed: approving tries it again.
-        return "Retry" if self.item.status is _S.ERROR else "Approve"
+        # Approved before, and the way out failed or found nothing: approving tries it again.
+        again = {_S.ERROR: "Retry", _S.NO_MATCH: "Search again"} if self.item.reviewed_at else {}
+        return again.get(self.item.status, "Approve")
 
     @property
     def unreadable(self) -> bool:
@@ -486,7 +601,7 @@ class Card:
         """For an item nothing more is done with, a line saying so; empty otherwise."""
         status = self.item.status
         if status is _S.REJECTED and not self.rejected_by_policy:
-            return "Rejected by a person. Nothing more to do."
+            return f"{self.status[0]}. Nothing more to do."
         if status is _S.COMPLETED:
             return f"{_finished(self.download) if self.download_done else 'Completed'}. Nothing more to do."
         if status is _S.IGNORED:
@@ -580,18 +695,28 @@ def guide_bars(item: MediaItem, check: ContentCheck | None) -> list[GuideBar]:
         signal = signals.get(signal_name)
         if isinstance(signal, Mapping):
             if "severity" in signal:
-                severity = signal.get("severity") or severity
-                votes = signal.get("votes", votes)
-                breakdown = signal.get("breakdown") or {}
+                raw_sev = signal.get("severity")
+                if isinstance(raw_sev, str) and raw_sev:
+                    severity = raw_sev
+                raw_votes = signal.get("votes")
+                if isinstance(raw_votes, int) and not isinstance(raw_votes, bool):
+                    votes = raw_votes
+                raw_breakdown = signal.get("breakdown")
+                breakdown = raw_breakdown if isinstance(raw_breakdown, Mapping) else {}
             elif signal.get("missing"):
                 note = str(signal["missing"])
             elif signal.get("unavailable"):
                 note = f"{signal['unavailable']} is switched off"
-        counts = [(name, int(breakdown.get(name) or 0)) for name in SEVERITIES]
+        counts = [
+            (name, v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0)
+            for name in SEVERITIES
+            for v in (breakdown.get(name),)
+        ]
         total = sum(count for _, count in counts)
         segments = tuple((name, count, round(100 * count / total, 1)) for name, count in counts) if total else ()
+        safe_votes = votes if isinstance(votes, int) and not isinstance(votes, bool) else None
         if severity or segments or note:
-            bars.append(GuideBar(label, severity, int(votes) if votes is not None else None, segments, note))
+            bars.append(GuideBar(label, severity if isinstance(severity, str) else None, safe_votes, segments, note))
     return bars
 
 
@@ -622,6 +747,50 @@ def dryrun_line(payload: Mapping[str, Any]) -> str:
     return f"Dry run: {target}: {payload.get('action') or 'a write'}, not sent"
 
 
+def delivery_line(kind: str, payload: Mapping[str, Any]) -> str | None:
+    """What a delivery event says, for an item's History, Activity and the bot. None for another kind."""
+    target = str(payload.get("target") or "")
+    where = delivery.LABELS.get(target, target)
+    note = str(payload.get("note") or "").rstrip(".")
+    failed = str(payload.get("reason") or "").rstrip(".")
+    why = f": {failed}" if failed else ""
+    if kind == events.DELIVERED:
+        return f"Handed to {where or 'its target'}"
+    if kind == events.COMPLETED:
+        if not where or target == delivery.NONE:
+            return f"Done: {note}" if note else "Done"
+        if target == delivery.ABREQ:
+            return f"{where} handed it to its download client"
+        if note.startswith("assumed complete"):
+            return note.capitalize()
+        return f"{where} has it: {note}" if note else f"{where} has it"
+    if kind == events.DELIVERY_FAILED:
+        if payload.get("rejected") and failed:
+            # A rejection the target could not be told of: the reason is the whole sentence.
+            return failed
+        if payload.get("no_release") and failed:
+            # Every service answered, and none has it: nobody refused anything.
+            return failed[0].upper() + failed[1:]
+        if payload.get("retrying"):
+            return f"{where or 'The target'} could not be asked{why}. It is tried again"
+        if not where or target == delivery.NONE:
+            return f"It could not be delivered{why}"
+        return f"{where} did not take it{why}"
+    if kind == events.DECLINED:
+        return failed or "Its Seerr request was declined"
+    return None
+
+
+def match_line(payload: Mapping[str, Any]) -> str:
+    """A ``match_set`` event as one line, with the old title and id and the new ones."""
+    old, old_title = payload.get("old_tmdb_id"), payload.get("old_title")
+    before = f"{_titled(old_title, None)}, TMDB {old}" if old_title else f"TMDB {old}"
+    return (
+        f"A person set the TMDB match to {_titled(payload.get('title') or 'a title', payload.get('year'))}, "
+        f"TMDB {payload.get('tmdb_id')}; before, {before if old else 'none'}"
+    )
+
+
 def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
     """An event as one line of an item's history."""
     payload = payload or {}
@@ -640,7 +809,9 @@ def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
         return "Sent to the review queue"
     if kind == events.BOT_ADDED:
         return "Sent to the bot"
-    return kind.replace("_", " ").capitalize()
+    if kind == events.MATCH_SET:
+        return match_line(payload)
+    return delivery_line(kind, payload) or kind.replace("_", " ").capitalize()
 
 
 def _finished(download: Download) -> str:
@@ -662,7 +833,9 @@ def history(item: MediaItem, rows: Iterable[Any], download: Download | None) -> 
     # An approval the policy made is stamped with the decision's own time.
     reviewed, decided = _utc(item.reviewed_at), _utc(item.auto_decided_at)
     if reviewed is not None and reviewed != decided:
-        moments.append((reviewed, "Rejected by a person" if item.status is _S.REJECTED else "Approved by a person"))
+        there = delivery.declined_there(item)
+        by = f"Declined in {there}" if there else "Rejected by a person" if item.status is _S.REJECTED else "Approved by a person"
+        moments.append((reviewed, by))
     if download is not None:
         moments.append((_utc(download.started_at), "Download started"))
         moments.append((_utc(download.completed_at), _finished(download)))
@@ -684,6 +857,11 @@ def post_link(item: MediaItem, source: Any | None) -> str | None:
     return None
 
 
+_NOT_AS_THEY_WERE = "The rules cannot be shown as they were when this item was decided. Showing the stored reasons only."
+_NON_DECISION_KINDS = frozenset({policy.SETTING, policy.SHADOW, delivery.REASON_KIND})
+_RULE_LIST_SKIP = frozenset({policy.RULE, policy.MISSING, policy.UNAVAILABLE, policy.NOTIFY, policy.CLEAR, policy.SCOPE})
+
+
 @dataclass
 class Detail:
     card: Card
@@ -694,6 +872,66 @@ class Detail:
     post_link: str | None = None
     #: Where the item went, or where approving sends it; None for the download client.
     delivery: str | None = None
+    policy: Policy | None = None
+
+    @functools.cached_property
+    def _verdict_state(self) -> tuple[policy.Explanation | None, str | None]:
+        """``(explanation, notice)`` for the item page.
+
+        Replays ``policy.evaluate`` on the stored snapshot and shows the rule
+        list only when its outcome and decision reasons match the stored ones
+        (leaving out setting, shadow and delivery reasons).
+        """
+        if self.policy is None or self.card.verdict is None:
+            return None, None
+        item = self.card.item
+        if not item.policy_version:
+            return None, "Decided before rule versions were recorded. Showing the stored reasons only."
+        ver = self.card._policy_version()
+        if item.policy_version != ver:
+            return None, "The rules have changed since this decision. Showing the stored reasons only."
+        signals = item.signals
+        if not isinstance(signals, Mapping):
+            return None, _NOT_AS_THEY_WERE
+        stored_min = signals.get(policy.META_MIN_VOTES)
+        # An older row has none, and a hit stores no word about the rules that
+        # lacked votes: no replay can vouch for what those said.
+        recorded = isinstance(stored_min, int) and not isinstance(stored_min, bool) and stored_min >= 0
+        min_votes = stored_min if recorded else 0
+        try:
+            replayed = policy.evaluate(
+                item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes,
+            )
+            stored_policy = tuple(
+                r for r in policy.legacy_reasons(item.reasons, item.auto_reasons)
+                if r.kind not in _NON_DECISION_KINDS
+            )
+            if replayed.outcome != self.card.outcome or replayed.reasons != stored_policy:
+                return None, _NOT_AS_THEY_WERE
+            explained = policy.explain(
+                item, signals, self.policy, now=item.auto_decided_at, default_min_votes=min_votes, version=ver,
+            )
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            log.warning("Could not explain item %s from stored signals: %s", item.id, exc, exc_info=True)
+            return None, _NOT_AS_THEY_WERE
+        if explained.rules_not_reached:
+            return explained, "No rule was checked, for this reason:"
+        if not recorded:
+            return None, _NOT_AS_THEY_WERE
+        return explained, None
+
+    @property
+    def explanation(self) -> policy.Explanation | None:
+        return self._verdict_state[0]
+
+    @property
+    def rules_notice(self) -> str | None:
+        return self._verdict_state[1]
+
+    @property
+    def other_reasons(self) -> list[ReasonLine]:
+        """Non-rule stored reasons (shadow mode, expiry, setting, delivery) shown beside the rule list."""
+        return self.card._format_reasons(exclude_kinds=_RULE_LIST_SKIP)
 
     @property
     def read(self) -> list[tuple[str, str]]:
@@ -770,15 +1008,17 @@ def detail_of(
     to_client: bool = True,
     delivery: str | None = None,
     searchable: bool = True,
+    policy: Policy | None = None,
+    policy_version: str | None = None,
 ) -> Detail:
     """The whole item from its rows. ``searches`` newest first."""
     card = Card(
         item, check, search_summary(searches[0]) if searches else None, download, direct_add,
-        getattr(source, "on_reject", "none"), to_client, searchable,
+        getattr(source, "on_reject", "none"), to_client, searchable, policy, policy_version,
     )
     return Detail(
         card, list(searches), guide_bars(item, check), history(item, rows, download), post_link(item, source),
-        delivery,
+        delivery, policy,
     )
 
 
@@ -829,19 +1069,25 @@ class Review:
 _INLINE = ("approve", "reject", "search")
 
 
-async def act(action: str, item_id: int, posts: Any) -> actions.ActionResult | None:
+async def act(action: str, item_id: int, posts: Any, card: str | None = None) -> actions.ActionResult | None:
     """Run approve, reject or search. None for any other word."""
     if action not in _INLINE:
         return None
     if action == "reject":
         return await actions.reject(item_id, posts)
-    return await getattr(actions, action)(item_id)
+    if action == "approve":
+        # A page from before the stamps, or a bare request, says nothing of what was looked at.
+        return await actions.approve(item_id, card=card or "")
+    return await actions.search(item_id)
 
 
 def refusal(result: actions.ActionResult) -> HTMLResponse | None:
     """The 409, 404 or 422 for an action that did not run; its body is the toast."""
     refused = ui.refused(result)
     if refused is not None:
+        if result.message == actions.CARD_CHANGED:
+            # The card, the row and the panel read the item again, so the next click is about what it is now.
+            refused.headers["HX-Trigger"] = json.dumps({f"item-{result.item_id}": True, f"over-{result.item_id}": True})
         return refused
     if isinstance(result, actions.SearchOutcome) and result.status is actions.Status.FAILED and not result.ran:
         # The search never ran: no title to search for, or nothing set up to search with.
@@ -940,8 +1186,13 @@ async def _cards(session, items: Sequence[MediaItem]) -> list[Card]:
         )).scalars()
     }
     searchable = search_service.has_search()
+    current_policy = get_config().policy
+    ver = policy.policy_version(current_policy)
     return [
-        Card(item, checks.get(item.id), searches.get(item.id), downloads.get(item.id), *_handed(item), searchable)
+        Card(
+            item, checks.get(item.id), searches.get(item.id), downloads.get(item.id),
+            *_handed(item), searchable, current_policy, ver,
+        )
         for item in items
     ]
 
@@ -997,11 +1248,14 @@ async def load_detail(item_id: int) -> Detail | None:
             select(Event).where(Event.item_id == item_id).order_by(Event.at.asc(), Event.id.asc())
         )).scalars().all()
     direct_add, _on_reject, to_client = _handed(item)
+    cfg = get_config()
     return detail_of(
         item, check=check, searches=searches, download=download, rows=rows,
         source=ingest.source_for(item.source_key, item.telegram_chat_id),
         direct_add=direct_add, to_client=to_client, delivery=delivery.where(item, download),
         searchable=search_service.has_search(),
+        policy=cfg.policy,
+        policy_version=policy.policy_version(cfg.policy),
     )
 
 

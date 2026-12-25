@@ -11,6 +11,8 @@ import httpx
 from vettarr.config import settings
 from vettarr.config.schema import Provider
 from vettarr.models import MediaType
+from vettarr.retry import failure_of
+from vettarr.searcher.fits import too_small
 from vettarr.searcher.providers import on_provider
 
 log = logging.getLogger(__name__)
@@ -62,6 +64,12 @@ class SearchResult:
     results: list[TorrentResult] = field(default_factory=list)
     query: str = ""
     error: str | None = None
+    #: What failed, in words, when `error` is set.
+    problem: str | None = None
+    #: Whether the same search may work later (`retry.HandoverError`), and the
+    #: seconds the service asked to be left alone.
+    again: bool = False
+    retry_after: float | None = None
 
 
 _UNWANTED_QUALITY_RE = re.compile(
@@ -166,11 +174,15 @@ class ProwlarrClient:
             data = resp.json()
         except Exception as exc:
             log.exception("Prowlarr search failed for '%s'", query)
-            return SearchResult(query=query, error=type(exc).__name__)
+            failure = failure_of("Prowlarr", exc)
+            return SearchResult(
+                query=query, error=type(exc).__name__, problem=str(failure),
+                again=failure.again, retry_after=failure.retry_after,
+            )
 
         results = []
         for item in data:
-            title = item.get("title", "")
+            title = item.get("title", "").replace("\0", " ")  # Postgres stores no NUL.
             if _UNWANTED_QUALITY_RE.search(title):
                 continue
             results.append(
@@ -188,8 +200,10 @@ class ProwlarrClient:
             )
 
         results = [r for r in results if r.seeders > 0]
-        # Sort: non-remux first (by size), then remux (by size)
+        # Sort: non-remux first (by size), then remux (by size), then what is
+        # too small to be real
         results.sort(key=lambda r: (
+            too_small(r.size, media_type),
             1 if _REMUX_RE.search(r.title) else 0,
             r.size if r.size > 0 else float("inf"),
         ))
@@ -204,6 +218,7 @@ class ProwlarrClient:
         parts = [clean_title(title)]
         if year:
             parts.append(str(year))
-        if season:
+        # No release is named "S01-S03 S05": several seasons are looked for by the title.
+        if season and len(re.findall(r"S\d", season, re.IGNORECASE)) == 1:
             parts.append(season)
         return " ".join(parts)

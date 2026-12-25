@@ -39,12 +39,11 @@ import asyncio
 import logging
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, urlparse
 
 import httpx
 from sqlalchemy import and_, or_, select, update
@@ -56,7 +55,20 @@ from vettarr.checker.policy import unread_reason
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
-from vettarr.parser.regex_parser import drop_bracketed, has_release_structure, should_skip_message
+from vettarr.parser.regex_parser import has_release_structure, should_skip_message
+from vettarr.release_name import MAGNET as _MAGNET
+from vettarr.release_name import (
+    BOOK_FORMATS,
+    BOOK_TAG,
+    EDITION_WORDS,
+    FILE_EXT,
+    TAGS,
+    VIDEO_WORDS,
+    drop_bracketed,
+    magnet_name,
+    names_in,
+    read_release_name,
+)
 
 if TYPE_CHECKING:
     from vettarr.config.schema import Config, Source
@@ -82,29 +94,23 @@ _TMDB_BASE = "https://api.themoviedb.org/3"
 # Reactions Telegram accepts on any chat with default reactions.
 REACTIONS = {"download": "\U0001f44d", "reject": "\U0001f44e"}
 
-_MAGNET = re.compile(r"magnet:\?[^\s<>\"']+", re.IGNORECASE)
 _URL = re.compile(r"https?://\S+")
-_IMDB = re.compile(r"imdb\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?title/(tt\d{5,})", re.IGNORECASE)
-_TMDB = re.compile(r"themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
+# The whole host, with its www or m: one that only ends in it is somebody else's. `_links` drops
+# what stands inside another address.
+_HOST = r"(?:(?<![\w.@/-])|(?<=://))(?:[a-z]{1,6}\.)?"
+_IMDB = re.compile(_HOST + r"imdb\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?title/(tt\d{5,})", re.IGNORECASE)
+_TMDB = re.compile(_HOST + r"themoviedb\.org/(movie|tv)/(\d+)", re.IGNORECASE)
 _TVDB_ID = re.compile(
-    r"thetvdb\.com/(?:\?\S*?\bid=(\d+)|(?:dereferrer/)?series/(\d+)(?:[/?#\s]|$))", re.IGNORECASE
+    _HOST + r"thetvdb\.com/(?:\?\S*?\bid=(\d+)|(?:dereferrer/)?series/(\d+)(?:[/?#\s]|$))", re.IGNORECASE
 )
-_TVDB_SLUG = re.compile(r"thetvdb\.com/series/([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
+_TVDB_SLUG = re.compile(_HOST + r"thetvdb\.com/series/([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
 
 _YEAR = re.compile(r"\(?((?:19|20)\d{2})\)?")
 _SEASON = re.compile(r"S(\d{1,2})(?:E\d{1,3})*", re.IGNORECASE)
-# Tokens that end the title part of a release name.
-_RELEASE_MARKER = re.compile(
-    r"\d{3,4}[pi]|4K|UHD|WEB-?DL|WEB-?Rip|WEB|BluRay|BDRip|BRRip|HDTV|DVDRip|HDRip|REMUX"
-    r"|AMZN|NF|DSNP|HMAX|ATVP|[xh]\.?26[45]|HEVC|AVC|AV1|HDR\d*|DV|MULTI|DUAL|PROPER|REPACK"
-    r"|COMPLETE|PACK|EPUB|PDF|MOBI|AZW3|CBZ|CBR|M4B|MP3|FLAC",
-    re.IGNORECASE,
-)
-_VIDEO_MARKER = re.compile(
-    r"\d{3,4}[pi]|4K|UHD|WEB-?DL|WEB-?Rip|BluRay|BDRip|BRRip|HDTV|DVDRip|HDRip|REMUX|[xh]\.?26[45]|HEVC",
-    re.IGNORECASE,
-)
-_FILE_EXT = re.compile(r"\.(torrent|mkv|mp4|avi|epub|pdf|mobi|azw3|cbz|cbr|m4b|mp3|flac)$", re.IGNORECASE)
+# Tokens that end the title of a name `read_release_name` does not take for a
+# video's. In a book's name a word about video is a word of the title.
+_BOOK_MARKER = re.compile(rf"{EDITION_WORDS}|{BOOK_FORMATS}|MP3|FLAC", re.IGNORECASE)
+_RELEASE_MARKER = re.compile(rf"{_BOOK_MARKER.pattern}|{VIDEO_WORDS}|{TAGS}", re.IGNORECASE)
 _EXT_TYPES = {
     ".epub": MediaType.EBOOK, ".mobi": MediaType.EBOOK, ".azw3": MediaType.EBOOK,
     ".pdf": MediaType.EBOOK, ".m4b": MediaType.AUDIOBOOK,
@@ -159,6 +165,39 @@ class Resolved:
     year: int | None = None
     media_type: MediaType = MediaType.UNKNOWN
     season: str | None = None
+    #: The TMDB id a link named, of the kind `media_type` says. None for a
+    #: title that was searched for: that is a match, not a name.
+    tmdb_id: int | None = None
+
+    def columns(self) -> dict:
+        """What of it the item's row takes; nothing without a title."""
+        if not self.title:
+            return {}
+        values: dict = {"title": self.title[:500], "year": self.year, "media_type": self.media_type}
+        if self.season:
+            values["season"] = self.season
+        if self.tmdb_id is not None:
+            values["named_tmdb_id"] = self.tmdb_id
+        return values
+
+
+class LookupFailed(Exception):
+    """A link this app reads got no answer this time. The text is what the item says."""
+
+
+class TransferFailed(Exception):
+    """Telegram did not hand over an attached ``.torrent``. Nothing of the message was read."""
+
+
+_LOOK_AGAIN = "A reviewer can send /reparse to the bot to try again."
+TMDB_SILENT = f"The link was not read: TMDB did not answer. {_LOOK_AGAIN}"
+TRACKER_SILENT = f"The link was not read: the tracker did not hand over its torrent. {_LOOK_AGAIN}"
+FILM_OR_SERIES = (
+    "TMDB did not answer, so nobody knows yet whether the name is a film's or names a season of a series. "
+    "Run the policy on it again, or decide by the post."
+)
+#: The ``error_message`` of an item kept for its link: a reparse resolves the link again.
+LINK_NOT_READ = frozenset({TMDB_SILENT, TRACKER_SILENT})
 
 
 @dataclass
@@ -167,9 +206,13 @@ class IngestResult:
     kind: str = "post"
     item_id: int | None = None
     title: str | None = None
+    #: Why the item it made could not be read yet.
+    problem: str | None = None
 
     def reply(self) -> str | None:
         """What the bot answers in a private chat; None says nothing."""
+        if self.problem:
+            return f"Kept in your inbox. {self.problem}"
         if self.outcome == "added":
             return f"Added: {self.title}" if self.title else "Added; reading it now."
         if self.outcome == "duplicate":
@@ -277,7 +320,7 @@ def source_for(source_key: str | None, chat_id: int, config: Config | None = Non
 # ---------------------------------------------------------------------------
 
 
-def _read_torrent(data: bytes) -> tuple[str | None, list[str]]:
+def read_torrent(data: bytes) -> tuple[str | None, list[str]]:
     """``torrent_name``, but a torrent over a limit raises ``bencode.TooLarge`` saying which."""
     try:
         meta = bencode.decode(data)
@@ -287,7 +330,7 @@ def _read_torrent(data: bytes) -> tuple[str | None, list[str]]:
             return None, []
         if len(name) > MAX_NAME_CHARS:
             raise bencode.TooLarge(f"its name has {len(name):,} characters, over the {MAX_NAME_CHARS:,} this app reads")
-        return name, bencode.file_names(info, strict=True) or [name]
+        return name, bencode.file_names(info) or [name]
     except bencode.TooLarge:
         raise
     except ValueError:
@@ -301,24 +344,23 @@ def torrent_name(data: bytes) -> tuple[str | None, list[str]]:
     file that is bencode but not a torrent reads as (None, []), never raises.
     """
     try:
-        return _read_torrent(data)
+        return read_torrent(data)
     except bencode.TooLarge:
         return None, []
 
 
-def magnet_name(magnet: str) -> str | None:
-    """The display name a magnet carries (``dn``), if any."""
-    names = parse_qs(urlparse(magnet).query).get("dn")
-    return (names[0].strip() or None) if names else None
-
-
-def split_release_name(name: str) -> tuple[str | None, int | None, str | None]:
+def split_release_name(name: str, *, video: bool | None = None) -> tuple[str | None, int | None, str | None]:
     """(title, year, season) of a release name or a typed title.
 
     ``Some.Film.2024.1080p.WEB-DL-GRP`` and ``Some Film 2024`` both read as
     ("Some Film", 2024, None); ``Show.S02E01.720p`` as ("Show", None, "S02").
+    A video release's name is read as the parser reads it; ``video`` is what
+    the files say (``_is_video``). The rest is for books and typed titles.
     """
-    text = _FILE_EXT.sub("", name.strip())
+    if (release := read_release_name(name, video=video)) is not None:
+        return release.title, release.year, release.season
+    marker = _BOOK_MARKER if video is False or BOOK_TAG.search(name) else _RELEASE_MARKER
+    text = FILE_EXT.sub("", name.strip())
     text = drop_bracketed(text, "[]", " ")
     tokens = re.sub(r"[._]+", " ", text).split()
     year = season = None
@@ -332,7 +374,7 @@ def split_release_name(name: str) -> tuple[str | None, int | None, str | None]:
         if (m := _SEASON.fullmatch(token)) is not None:
             season, cut = f"S{int(m.group(1)):02d}", i
             break
-        if _RELEASE_MARKER.fullmatch(token.split("-")[0]):
+        if marker.fullmatch(token.split("-")[0]):
             cut = i
             break
     if season is None:
@@ -344,16 +386,32 @@ def split_release_name(name: str) -> tuple[str | None, int | None, str | None]:
     return title, year, season
 
 
+def _type_of(file: str) -> MediaType | None:
+    return _EXT_TYPES.get(Path(file).suffix.lower())
+
+
+def _is_video(files: list[str]) -> bool | None:
+    """Whether the files are a video's; None when they do not settle it."""
+    kinds = (kind for file in files if (kind := _type_of(file)) is not None)
+    first = next(kinds, None)
+    if first == MediaType.MOVIE:
+        return True
+    return None if first is None or MediaType.MOVIE in kinds else False
+
+
 def _type_from_name(name: str, season: str | None, files: list[str]) -> MediaType:
-    if season:
-        return MediaType.SERIES
-    if _VIDEO_MARKER.search(name):
-        return MediaType.MOVIE
-    for file in files:
-        suffix = Path(file).suffix.lower()
-        if suffix in _EXT_TYPES:
-            return _EXT_TYPES[suffix]
-    return MediaType.UNKNOWN
+    """The type of what is no video by its name (``read_release_name``).
+
+    Its files say it, then a book's tag: a book about video is no film, and
+    a comic's "S02" no season.
+    """
+    tag = BOOK_TAG.search(name)
+    of_files = next((kind for file in files if (kind := _type_of(file)) is not None), None)
+    if of_files not in (None, MediaType.MOVIE):
+        return of_files
+    if tag is not None:
+        return _type_of(f"x.{tag[0]}") or (MediaType.COMIC if tag[0].upper() == "CB7" else MediaType.EBOOK)
+    return MediaType.SERIES if season else of_files or MediaType.UNKNOWN
 
 
 def _fold(text: str) -> str:
@@ -367,7 +425,11 @@ def _fold(text: str) -> str:
 
 
 async def _tmdb_get(path: str, **params: Any) -> dict | None:
-    """One TMDB call, or None when the tmdb integration is off or the call fails."""
+    """One TMDB call, or None when the tmdb integration is off or TMDB does not know what was asked.
+
+    Raises ``LookupFailed`` when TMDB gave no usable answer: that says
+    nothing about the title.
+    """
     api_key = settings.tmdb_api_key
     if not api_key:
         return None
@@ -378,11 +440,17 @@ async def _tmdb_get(path: str, **params: Any) -> dict | None:
             resp = await client.get(f"{_TMDB_BASE}{path}", params=params)
     except httpx.HTTPError as exc:
         log.warning("TMDB %s failed: %s", path, type(exc).__name__)
-        return None
+        raise LookupFailed(TMDB_SILENT) from None
     if resp.status_code != 200:
         log.warning("TMDB %s answered http %d", path, resp.status_code)
+        if resp.status_code in (401, 403, 429) or resp.status_code >= 500:
+            raise LookupFailed(TMDB_SILENT)
         return None
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        log.warning("TMDB %s answered with something that is not JSON", path)
+        raise LookupFailed(TMDB_SILENT) from None
 
 
 def _year_of(date_text: Any) -> int | None:
@@ -405,16 +473,16 @@ def _from_tmdb(result: dict, kind: str) -> Resolved:
 
 
 async def resolve_id(source: str, value: str) -> Resolved | None:
-    """The title an IMDb, TMDB or TVDB id names, through TMDB."""
+    """The title an IMDb, TMDB or TVDB id names, through TMDB, with its TMDB id."""
     if source in ("movie", "tv"):
         data = await _tmdb_get(f"/{source}/{value}")
-        return _from_tmdb(data, source) if data else None
+        return replace(_from_tmdb(data, source), tmdb_id=int(value)) if data else None
     data = await _tmdb_get(f"/find/{value}", external_source=f"{source}_id")
     if not data:
         return None
     for key, kind in (("movie_results", "movie"), ("tv_results", "tv")):
         if data.get(key):
-            return _from_tmdb(data[key][0], kind)
+            return replace(_from_tmdb(data[key][0], kind), tmdb_id=data[key][0].get("id"))
     return None
 
 
@@ -425,12 +493,21 @@ async def resolve_title(text: str) -> Resolved | None:
     in a chat is not taken for a film that happens to share it.
     """
     title, year, _season = split_release_name(text)
+    return await _by_exact_name(title, year)
+
+
+async def _by_exact_name(title: str | None, year: int | None) -> Resolved | None:
+    return next(iter(await _all_by_exact_name(title, year)), None)
+
+
+async def _all_by_exact_name(title: str | None, year: int | None) -> list[Resolved]:
     if not title:
-        return None
+        return []
     wanted = _fold(title)
     if not wanted:
-        return None
+        return []
     data = await _tmdb_get("/search/multi", query=title)
+    found = []
     for result in (data or {}).get("results", []):
         kind = result.get("media_type")
         if kind not in ("movie", "tv"):
@@ -444,37 +521,102 @@ async def resolve_title(text: str) -> Resolved | None:
         resolved = _from_tmdb(result, kind)
         if year is not None and (resolved.year is None or abs(resolved.year - year) > 1):
             continue
-        return resolved
-    return None
+        found.append(resolved)
+    return found
 
 
 async def resolve_name(name: str, files: list[str] | None = None) -> Resolved:
     """Title, year and type from a torrent's name; TMDB names the type when the name does not."""
-    title, year, season = split_release_name(name)
-    media_type = _type_from_name(name, season, files or [])
-    if media_type == MediaType.UNKNOWN and title:
-        found = await resolve_title(f"{title} {year}" if year else title)
+    video = await asyncio.to_thread(_is_video, files or [])
+    title, year, season = split_release_name(name, video=video)
+    release = read_release_name(name, video=video)
+    if release is not None:
+        media_type = MediaType.SERIES if release.series else MediaType.MOVIE
+    else:
+        media_type = await asyncio.to_thread(_type_from_name, name, season, files or [])
+    if media_type == MediaType.UNKNOWN:
+        try:
+            found = await _by_exact_name(title, year)
+        except LookupFailed:
+            found = None
         if found is not None:
             media_type = found.media_type
     return Resolved(title=title, year=year, media_type=media_type, season=season)
 
 
+async def film_of(title: str | None, media_type: MediaType, text: str | None) -> Resolved | None:
+    """The film a post read as a series is after all, when TMDB knows one by its whole name and year, and no series.
+
+    "Open Season 2" (2008) is a film, and its name reads as season 2 of
+    "Open". So does "Some Film 1955 04x03", in the shape old films have. Only
+    a season in words with a year after it, and "04x03" right after a year,
+    leave that doubt. ``LookupFailed`` when TMDB gives no answer.
+    """
+    if media_type != MediaType.SERIES:
+        return None
+    for name in names_in(text):
+        # The item is a video already, whatever this line says of itself.
+        release = read_release_name(name, video=True)
+        if release is None or not release.season_in_doubt or release.title != title:
+            continue
+        film = read_release_name(name, video=True, seasons=False)
+        if film is None or film.year is None or (release.season_in_words and film.title == release.title):
+            return None
+        try:
+            found = await _all_by_exact_name(film.title, film.year)
+        except LookupFailed:
+            raise LookupFailed(FILM_OR_SERIES) from None
+        if release.season_or_aspect:
+            # An episode is posted this way too, so nothing but the very year will do.
+            found = [f for f in found if f.year == film.year]
+        if not found or any(f.media_type != MediaType.MOVIE for f in found):
+            return None
+        return Resolved(title=film.title, year=film.year, media_type=MediaType.MOVIE)
+    return None
+
+
+# "site.example/", "10.0.0.1:80/" or "localhost:80/", which "8.5/10" is not.
+_SITE = re.compile(r"(?:\w\.(?:xn--[a-z0-9-]+|[a-z]{2,})|\d(?:\.\d{1,3}){3}|localhost)[/?#:]", re.IGNORECASE)
+# What a link cannot hold, so the address before it has ended there: "<https://a>", "[IMDb](https://b".
+_ADDRESS_ENDS = re.compile(r"""[<>"|]|\]\(""")
+
+
+def _links(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """Every link of one site in a text, but none that is only part of another address, whole or not."""
+    for m in pattern.finditer(text):
+        before = text[:m.start()]
+        run = "" if not before or before[-1].isspace() else before.rsplit(None, 1)[-1]
+        run = _ADDRESS_ENDS.split(run)[-1]
+        lead = re.sub(r"https?://$", "", run, flags=re.IGNORECASE)
+        if lead != run:
+            # "https://a,https://b" and "(https://a)(https://b)" are lists. "https://a/?url=https://b" is one
+            # address, and so is "https://a/x_(y)https://b": that bracket was opened in it.
+            closed = lead.removesuffix("(")
+            ended = lead.endswith((",", ";")) or closed.endswith(")") and (
+                lead.startswith("(") or closed.count(")") > closed.count("("))
+            inside = not ended and ("://" in lead or _SITE.search(lead))
+        else:
+            inside = "://" in lead or "?" in lead or "#" in lead or "/" in lead.partition(".")[2]
+        if not inside:
+            yield m
+
+
 def _id_link(text: str) -> tuple[str, str] | None:
     """("imdb" | "movie" | "tv" | "tvdb" | "tvdb_slug", value) of the first id link."""
-    if (m := _IMDB.search(text)) is not None:
+    if (m := next(_links(_IMDB, text), None)) is not None:
         return "imdb", m.group(1)
-    if (m := _TMDB.search(text)) is not None:
+    if (m := next(_links(_TMDB, text), None)) is not None:
         return m.group(1).lower(), m.group(2)
-    if (m := _TVDB_ID.search(text)) is not None:
+    if (m := next(_links(_TVDB_ID, text), None)) is not None:
         return "tvdb", m.group(1) or m.group(2)
-    if (m := _TVDB_SLUG.search(text)) is not None:
+    if (m := next(_links(_TVDB_SLUG, text), None)) is not None:
         return "tvdb_slug", m.group(1)
     return None
 
 
 def tmdb_link(text: str | None) -> tuple[str, int] | None:
     """("movie" | "tv", TMDB id) of the first TMDB link in a text, or None."""
-    m = _TMDB.search(text or "")
+    m = next(_links(_TMDB, text or ""), None)
     return (m.group(1).lower(), int(m.group(2))) if m else None
 
 
@@ -504,14 +646,97 @@ async def _linked_torrent(urls: list[str]) -> bytes | None:
     return linked.data if linked else None
 
 
+async def _read_link(text: str) -> tuple[Kind, str, Resolved | None] | None:
+    """What the first link this app knows how to read stands for, as ``read`` says it.
+
+    None when the text holds no link. Raises ``LookupFailed`` when the link
+    is one it reads and nobody answered, and ``bencode.TooLarge`` for a
+    linked torrent over a limit.
+    """
+    if (link := _id_link(text)) is not None:
+        kind, value = link
+        if kind == "tvdb_slug":
+            resolved = await resolve_title(value.replace("-", " "))
+        else:
+            resolved = await resolve_id(kind, value)
+        return ("id_link", text, resolved) if resolved else ("post", text, None)
+    urls = _URL.findall(text)
+    if not urls:
+        return None
+    if _not_fetched(urls) is not None:
+        # Live names the item from the linked file; a dry run does not
+        # fetch it (`ingest` records that on the item).
+        return "tracker_link", text, None
+    data = await _linked_torrent(urls)
+    if not data:
+        from vettarr.searcher import providers
+
+        if providers.linked_torrent(settings.config.providers, urls) is not None:
+            raise LookupFailed(TRACKER_SILENT)
+    try:
+        name, files = await asyncio.to_thread(read_torrent, data) if data else (None, [])
+    except bencode.TooLarge as exc:
+        exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
+        raise
+    if name:
+        return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
+    return "post", text, None
+
+
+async def _over_limit(text: str, exc: bencode.TooLarge) -> tuple[str, Resolved | None]:
+    """The raw text and the title of a post whose linked torrent is over a limit."""
+    raw = "\n".join(part for part in (exc.name, text) if part)
+    return raw, await resolve_name(exc.name) if exc.name else None
+
+
+async def read_link_again(text: str, *, source: str | None = None) -> dict:
+    """The columns a reparse writes on an item kept for its link (``LINK_NOT_READ``).
+
+    A ``status`` among them ends the reparse there: the link still got no
+    answer, or its torrent is a person's to decide. Without one the pipeline
+    reads the item on.
+    """
+    if has_release_structure(text, source=source):
+        return {}  # a format taught since reads the post itself, and that outranks a link
+    try:
+        found = await _read_link(text)
+    except LookupFailed as exc:
+        return {"status": ItemStatus.PARSE_FAILED, "error_message": str(exc)}
+    except bencode.TooLarge as exc:
+        raw_text, resolved = await _over_limit(text, exc)
+        return {
+            **(resolved.columns() if resolved is not None else {}),
+            "raw_text": raw_text, "status": ItemStatus.PENDING_REVIEW, "error_message": None,
+            "reasons": [unread_reason(str(exc)).to_json()], "external_links": _URL.findall(text),
+        }
+    if found is None:
+        return {}
+    kind, raw_text, resolved = found
+    if resolved is None:
+        # A dry run fetches nothing from a tracker, so it has nothing new to say.
+        return {"status": ItemStatus.PARSE_FAILED, "error_message": TRACKER_SILENT} if kind == "tracker_link" else {}
+    return {"raw_text": raw_text, **resolved.columns()}
+
+
+def names_several(text: str) -> bool:
+    """Whether a message holds two magnets, or two titles of one site. Only the first becomes an item."""
+    from vettarr.searcher import providers
+
+    linked = (providers.linked_torrent(settings.config.providers, [url]) for url in _URL.findall(text))
+    return len({found.download_url for found in linked if found}) > 1 or any(
+        # By the id, for one title is linked in several ways; a magnet has none.
+        len({tuple(g.lower() for g in m.groups() if g) or m.group(0).lower() for m in found}) > 1
+        for found in (_MAGNET.finditer(text), *(_links(p, text) for p in (_IMDB, _TMDB, _TVDB_ID, _TVDB_SLUG)))
+    )
+
+
 async def read(
     text: str, torrent: bytes | None, *, private: bool = False, source: str | None = None,
 ) -> tuple[Kind, str, Resolved | None]:
     """What the message is: (kind, the raw text to store, what intake resolved).
 
     ``source`` is the key of the source the message came from: a post is
-    recognised by that source's formats. Raises ``bencode.TooLarge`` for a
-    linked torrent over a limit.
+    recognised by that source's formats. Raises what ``_read_link`` raises.
     """
     if torrent is not None:
         name, files = await asyncio.to_thread(torrent_name, torrent)
@@ -522,32 +747,15 @@ async def read(
         return "magnet", text, await resolve_name(name) if name else None
     if has_release_structure(text, source=source):
         return "post", text, None
-    if (link := _id_link(text)) is not None:
-        kind, value = link
-        if kind == "tvdb_slug":
-            resolved = await resolve_title(value.replace("-", " "))
-        else:
-            resolved = await resolve_id(kind, value)
-        return ("id_link", text, resolved) if resolved else ("post", text, None)
-    urls = _URL.findall(text)
-    if urls:
-        if _not_fetched(urls) is not None:
-            # Live names the item from the linked file; a dry run does not
-            # fetch it (`ingest` records that on the item).
-            return "tracker_link", text, None
-        data = await _linked_torrent(urls)
-        try:
-            name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
-        except bencode.TooLarge as exc:
-            exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
-            raise
-        if name:
-            return "tracker_link", f"{name}\n{text}", await resolve_name(name, files)
-        return "post", text, None
+    if (linked := await _read_link(text)) is not None:
+        return linked
     # A short line in a group chat is as often a note as a title; there it
     # takes a year to be read as one. In the bot's private chat it is a request.
     if _is_title_line(text) and (private or split_release_name(text)[1] is not None):
-        resolved = await resolve_title(text)
+        try:
+            resolved = await resolve_title(text)
+        except LookupFailed:
+            resolved = None
         if resolved is not None:
             return "title", text, resolved
     return "post", text, None
@@ -558,8 +766,9 @@ async def read(
 # ---------------------------------------------------------------------------
 
 _queue: asyncio.Queue[int] | None = None
-# The items `add` put on the queue in this process. The queue is in memory, so
-# an item that is not here and still waits for the pipeline is in no queue.
+# The items this process has in hand: on the queue, being worked on, or between
+# two tries. The queue is in memory, so an item that is not here and still waits
+# for the pipeline is in no queue.
 _added: set[int] = set()
 
 
@@ -568,6 +777,18 @@ def set_queue(queue: asyncio.Queue[int] | None) -> None:
     global _queue
     _queue = queue
     _added.clear()
+
+
+def enqueue(item_id: int) -> None:
+    """Hand an item to the pipeline, unless this process has it in hand already."""
+    if _queue is not None and item_id not in _added:
+        _added.add(item_id)
+        _queue.put_nowait(item_id)
+
+
+def release(item_id: int) -> None:
+    """The pipeline is done with the item: a poll may queue it again if it is still undecided."""
+    _added.discard(item_id)
 
 
 async def _existing(message: Incoming) -> int | None:
@@ -612,9 +833,8 @@ async def add(values: dict) -> int | None:
     item exists already, by its message or by its ``origin_key``.
     """
     item_id = await _insert(values)
-    if item_id is not None and _queue is not None:
-        _added.add(item_id)
-        _queue.put_nowait(item_id)
+    if item_id is not None:
+        enqueue(item_id)
     return item_id
 
 
@@ -629,7 +849,7 @@ async def add_again(item_id: int, status: ItemStatus) -> bool:
     this process did not queue was left by a process that is gone, or was
     written by one that has no pipeline (the web UI on its own). It starts
     again from the top, while it is still in ``status`` and no operation
-    holds it. An item this process queued itself is the pipeline's already,
+    holds it. An item this process has in hand is the pipeline's already,
     and is left alone; so is every item where there is no queue.
     """
     if _queue is None or item_id in _added:
@@ -644,8 +864,7 @@ async def add_again(item_id: int, status: ItemStatus) -> bool:
         found = moved.scalar_one_or_none() is not None
         await session.commit()
     if found:
-        _added.add(item_id)
-        _queue.put_nowait(item_id)
+        enqueue(item_id)
     return found
 
 
@@ -682,7 +901,11 @@ def _has_torrent(message: Incoming) -> bool:
 
 
 async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
-    """The message's ``.torrent``, and why it was not read when it is over a limit."""
+    """The message's ``.torrent``, and why it was not read when it is over a limit.
+
+    Raises ``TransferFailed`` when Telegram did not hand it over. What the
+    file is stays unknown then, so its caption must not stand in for it.
+    """
     if not _has_torrent(message):
         return None, None
     if message.document_size is not None and message.document_size > MAX_TORRENT_BYTES:
@@ -693,16 +916,17 @@ async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
         return None, None
     try:
         data = await message.fetch_document()
-    except Exception:
-        log.exception("Downloading the .torrent of message %d failed", message.message_id)
-        return None, None
+    except Exception as exc:
+        raise TransferFailed(f"the .torrent could not be downloaded ({type(exc).__name__})") from exc
+    if data is None:
+        raise TransferFailed("Telegram sent nothing for the .torrent")
     # Whoever posted the file chose every byte of it: anything that is not a
     # torrent with a name, however it fails to be one, is refused here. In a
     # thread: the largest takes about a second, and nothing else waits for it.
     try:
         is_torrent = (
             len(data) <= MAX_TORRENT_BYTES
-            and (await asyncio.to_thread(_read_torrent, data))[0] is not None
+            and (await asyncio.to_thread(read_torrent, data))[0] is not None
         )
     except bencode.TooLarge as exc:
         log.warning("The .torrent of message %d was not read: %s", message.message_id, exc)
@@ -717,7 +941,10 @@ async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
 
 
 async def ingest(source: Source, message: Incoming) -> IngestResult:
-    """Turn one message from one source into an item, or say why not."""
+    """Turn one message from one source into an item, or say why not.
+
+    Raises ``TransferFailed`` when an attached ``.torrent`` did not arrive.
+    """
     if not sender_allowed(source, message.sender_id):
         return IngestResult("denied")
     text = (message.text or "").strip()
@@ -735,6 +962,7 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
     if torrent is None and not readable:
         return IngestResult("skipped")
 
+    problem: str | None = None
     if unread is not None:
         # Perhaps an honest torrent, so it is not dropped; named by its file,
         # it waits for a person and never enters the pipeline.
@@ -749,8 +977,10 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         except bencode.TooLarge as exc:
             log.warning("The torrent message %d links was not read: %s", message.message_id, exc)
             kind, unread = "tracker_link", str(exc)
-            raw_text = "\n".join(part for part in (exc.name, text) if part)
-            resolved = await resolve_name(exc.name) if exc.name else None
+            raw_text, resolved = await _over_limit(text, exc)
+        except LookupFailed as exc:
+            # Kept for a reparse; the parser would take a bare link for chat.
+            kind, raw_text, resolved, problem = "post", text, None, str(exc)
     values: dict = {
         "telegram_message_id": message.message_id,
         "telegram_chat_id": message.chat_id,
@@ -761,10 +991,10 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         "sender_id": message.sender_id,
         "posted_at": message.posted_at,
     }
-    if resolved is not None and resolved.title:
-        values.update(title=resolved.title[:500], year=resolved.year, media_type=resolved.media_type)
-        if resolved.season:
-            values["season"] = resolved.season
+    if resolved is not None:
+        values.update(resolved.columns())
+    if problem is not None:
+        values.update(status=ItemStatus.PARSE_FAILED, error_message=problem)
     if unread is not None:
         values.update(status=ItemStatus.PENDING_REVIEW, reasons=[unread_reason(unread).to_json()])
         if kind == "tracker_link":
@@ -783,13 +1013,13 @@ async def ingest(source: Source, message: Incoming) -> IngestResult:
         _save_torrent(item_id, torrent)
     if unread is not None:
         await held_for_review(item_id)
-    elif _queue is not None:
-        _queue.put_nowait(item_id)
+    elif problem is None:
+        enqueue(item_id)
     if source.kind == "bot":
         # What the message was read as and where from; never its text.
         events.emit(events.BOT_ADDED, item_id, title=values.get("title"), source=source.key, read_as=kind)
     log.info("Source %s: message %d ingested as item %d (%s)", source.key, message.message_id, item_id, kind)
-    return IngestResult("added", kind, item_id=item_id, title=values.get("title"))
+    return IngestResult("added", kind, item_id=item_id, title=values.get("title"), problem=problem)
 
 
 # ---------------------------------------------------------------------------
@@ -821,11 +1051,12 @@ async def add_direct(ref: ItemRef) -> str | None:
     """Add the item's own torrent, skipping the search.
 
     The ``.torrent`` it was sent with, or the magnet in its post. Returns
-    'downloading' or 'error' like the search does, and None when the item
+    'downloading' or 'error' like the search does, `HELD` when it is not the
+    torrent whose files the rules were read against, and None when the item
     carries no torrent of its own that it may use (``direct_add_of``), so the
     caller searches as before.
     """
-    from vettarr.searcher.search_service import qbittorrent, record_download
+    from vettarr.searcher.search_service import own_torrent_doubt, qbittorrent, record_download
 
     async with async_session() as session:
         item = await session.get(MediaItem, ref.id)
@@ -840,6 +1071,8 @@ async def add_direct(ref: ItemRef) -> str | None:
             return None
         magnet = m.group(0)
 
+    if held := await own_torrent_doubt(ref, item, data, magnet):
+        return held
     if data is not None:
         add_result = await qbittorrent.add_torrent_file(data, ref.media_type)
     else:
@@ -872,22 +1105,6 @@ async def _load_post(item_id: int) -> tuple[int, int, str | None] | None:
         if item is None:
             return None
         return item.telegram_chat_id, item.telegram_message_id, item.source_key
-
-
-async def reject_effect(item_id: int, config: Config | None = None) -> Literal["delete", "react", "none"]:
-    """What rejecting the item would do to its post: its source's ``on_reject``.
-
-    ``none`` as well for an item whose post is never touched (one the app
-    could not read) and for one whose source is no longer configured.
-    """
-    from vettarr.models import DELETABLE_ON_REJECT
-
-    async with async_session() as session:
-        item = await session.get(MediaItem, item_id)
-    if item is None or item.status not in DELETABLE_ON_REJECT:
-        return "none"
-    source = source_for(item.source_key, item.telegram_chat_id, config)
-    return source.on_reject if source is not None else "none"
 
 
 class PostActions:

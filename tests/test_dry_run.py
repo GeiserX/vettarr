@@ -249,6 +249,8 @@ _CONFIG_DOCUMENT = Read("configfile.put edits the YAML document in memory; the w
 GUARDS: dict[str, object] = {
     # Radarr, Sonarr, Seerr and AudioBookRequest: every call goes through Api.request.
     "delivery/http.py::Api.request": SELF,
+    # Cancelling queue rows: the Api the two clients hand it.
+    "delivery/http.py::arr_cancel": Transport("delivery/http.py", "Api.request", via=("api",)),
     "delivery/radarr.py::RadarrClient.*": _ARR_API,
     "delivery/sonarr.py::SonarrClient.*": _ARR_API,
     "delivery/seerr.py::SeerrClient.*": _ARR_API,
@@ -1032,7 +1034,7 @@ class DownloadClientFlowTests(EnvCase):
         self.prowlarr = SimpleNamespace(
             build_query=mock.Mock(side_effect=ProwlarrClient.build_query),
             search=mock.AsyncMock(return_value=SearchResult(results=[TorrentResult(
-                guid="g1", title="Some.Film.1999.1080p", size=1, seeders=5, indexer="x", magnet_url=MAGNET,
+                guid="g1", title="Some.Film.1999.1080p", size=4 * 1024 ** 3, seeders=5, indexer="x", magnet_url=MAGNET,
             )])),
         )
         self.bot_calls: list[str] = []

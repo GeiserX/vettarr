@@ -25,9 +25,12 @@
             </p>
             {% endif %}
 
+            {% if card.doubted_match %}<p class="notice notice-warn mt-2">{{ card.doubted_match }}</p>{% endif %}
+            {% if card.match_set %}<p class="notice notice-info mt-2">{{ card.match_set }}</p>{% endif %}
+            {% if card.whole_series %}<p class="notice notice-warn mt-2">{{ card.whole_series }}</p>{% endif %}
             <div class="panel-actions">
                 {% if card.can_approve %}
-                <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>
+                <button class="btn btn-primary btn-lg" hx-post="/item/{{ card.id }}/approve" hx-vals='{"card": "{{ card.seen }}"}' hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">{{ card.approve_label }}</button>
                 {% endif %}
                 {{ bits.teach(card, "btn btn-secondary btn-lg") }}
                 {% if card.can_reject %}
@@ -46,23 +49,52 @@
             {% if card.can_rerun %}
             <p id="rerun-says" class="text-sm text-muted">Rerun policy asks TMDB and the parents guide again and decides the item under the policy as it is now. If the lookup finds nothing, the item is left as it is.</p>
             {% endif %}
+            {% if card.can_set_match %}
+            <details class="fold">
+                <summary>Wrong TMDB match? Set another</summary>
+                <form class="pb-2" method="post" action="/item/{{ card.id }}/match" hx-post="/item/{{ card.id }}/match" hx-target="#item-panel" hx-swap="outerHTML" hx-disabled-elt="#item-panel button">
+                    <label class="label" for="match-tmdb">TMDB link or id of the right {{ 'series' if card.media_type == 'series' else 'film' }}</label>
+                    <input class="input" type="text" id="match-tmdb" name="tmdb" required maxlength="500" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="{{ card.match_placeholder }}" aria-describedby="match-says">
+                    <p id="match-says" class="hint">The item is checked again on that title, and the policy decides. This does not approve it.</p>
+                    <button class="btn btn-secondary btn-lg mt-2">Set match and check again</button>
+                </form>
+            </details>
+            {% endif %}
         </div>
     </header>
 
     <section class="panel-section" aria-labelledby="verdict-title">
         <h2 id="verdict-title" class="section-title">Verdict</h2>
         {% if card.verdict %}
-        <p><span class="badge badge-{{ card.verdict[1] }}">{{ card.verdict[0] }}</span>
-            <span class="text-sm text-muted">{% if d.decided %}decided {{ d.decided }}{% endif %}{% if item.policy_version %} · policy {{ item.policy_version }}{% endif %}</span></p>
+        <p class="verdict-summary"><span class="badge badge-{{ card.verdict[1] }}">{{ card.verdict[0] }}</span>
+            <span class="text-sm text-muted">{% if d.decided %}decided {{ d.decided }}{% endif %}{% if item.policy_version %} · policy {{ item.policy_version }}{% endif %}{% if d.explanation and d.explanation.scope %} · scope {{ d.explanation.scope.name or d.explanation.scope.id }}{% endif %}</span></p>
         {% else %}
         <p class="text-muted">The policy has not decided this item.</p>
         {% endif %}
-        {% if card.reasons %}
+        {% if d.rules_notice %}
+        <p class="{% if d.explanation and d.explanation.rules_not_reached %}text-sm text-muted mt-2{% else %}notice notice-warn mt-2{% endif %}">{{ d.rules_notice }}</p>
+        {% endif %}
+        {% if d.explanation and d.explanation.rules %}
+        {% if d.other_reasons %}
+        <ul class="reasons">
+            {% for line in d.other_reasons %}<li>{{ bits.reason(line) }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+        <ul class="rule-checks">
+            {% for check in d.explanation.rules %}
+            <li class="rule-check rule-check-{{ check.outcome }}{% if check.outcome == 'hit' %} rule-check-hit-{{ check.on_hit }}{% endif %}">
+                <span class="rule-check-text"><strong>{{ check.title }}:</strong> {{ check.expects }}.{% if check.found %} {{ check.found }}.{% endif %}</span>
+                <span class="badge badge-{{ check.tone }}">{{ check.verdict }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        {% elif card.reasons %}
         <ul class="reasons">
             {% for line in card.reasons %}<li>{{ bits.reason(line) }}</li>{% endfor %}
         </ul>
         {% endif %}
         {% if card.failed %}<p class="notice notice-error mt-3">{{ card.failed }}</p>{% endif %}
+        {% if card.delayed %}<p class="notice notice-warn mt-3">{{ card.delayed }}</p>{% endif %}
         {% if d.delivery %}<p class="text-sm mt-3"><strong>Delivery:</strong> {{ d.delivery }}</p>{% endif %}
         {% if d.read %}
         <details class="search mt-3">
@@ -73,7 +105,7 @@
         </details>
         {% endif %}
         {% if card.direct_add %}
-        <p class="notice notice-warn mt-3">Approving downloads the {{ card.direct_add }} this post carries, as it is. Nothing is searched, and the title is the name its sender gave it.</p>
+        <p class="notice notice-warn mt-3">Approving downloads the {{ card.direct_add }} this post carries, as it is. Nothing is searched, and {{ card.title_from }}.</p>
         {% endif %}
     </section>
 

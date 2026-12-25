@@ -38,7 +38,6 @@ from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.tmdb_client import TMDBResult
 from vettarr.models import (
     OP_RECHECK,
-    AutoDecision,
     ContentCheck,
     ItemStatus,
     MediaItem,
@@ -132,6 +131,8 @@ class ScriptedSession:
     async def execute(self, statement):
         self.statements.append(statement)
         if isinstance(statement, Select):
+            if statement.selected_columns.keys()[0] == "title":
+                return ()  # The titles of other items: there are none.
             return ScriptedResult(None, rows=self.ids)
         values = set_of(statement)
         if values.get("status") is ItemStatus.CHECKING:
@@ -329,6 +330,22 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(where_of(release).get("error_message"), OP_RECHECK)
 
 
+class CancelledTests(unittest.TestCase):
+    def test_a_claim_is_given_back_and_no_other_is(self) -> None:
+        for claim, given_back in ((ITEM_ID, 1), (None, 0)):
+            with self.subTest(claim=claim):
+                session = ScriptedSession(make_item(), claim=claim)
+                broken = mock.AsyncMock(side_effect=asyncio.CancelledError)
+                target = "_film_after_all" if claim else "_claim_waiting_item"
+                with (
+                    mock.patch.object(pipeline, target, broken),
+                    mock.patch.object(pipeline, "_release_waiting_item", mock.AsyncMock()) as back,
+                    self.assertRaises(asyncio.CancelledError),
+                ):
+                    run_recheck(session)
+                self.assertEqual(back.await_count, given_back)
+
+
 class KeepMatchTests(unittest.TestCase):
     """A person's re-run: an empty lookup must not replace a stored match or decide the item."""
 
@@ -404,15 +421,6 @@ class KeepMatchTests(unittest.TestCase):
 
 
 class RestartTests(unittest.TestCase):
-    def test_a_restart_puts_stranded_claims_back(self) -> None:
-        session = ScriptedSession(None, ids=(ITEM_ID,))
-        with mock.patch.object(pipeline, "async_session", lambda: session):
-            asyncio.run(pipeline.recover_stranded_rechecks())
-        recovery = session.updates()[0]
-        self.assertEqual(where_of(recovery).get("status"), ItemStatus.CHECKING)
-        self.assertEqual(where_of(recovery).get("error_message"), OP_RECHECK)
-        self.assertEqual(set_of(recovery).get("status"), ItemStatus.AWAITING_DATA)
-
     def test_the_search_worker_recovers_them_at_start_up(self) -> None:
         """The recovery has to happen somewhere that actually runs on boot."""
         session = ScriptedSession(None, ids=())
@@ -429,9 +437,12 @@ class RestartTests(unittest.TestCase):
     def test_recovery_does_not_sweep_every_checking_row(self) -> None:
         """An item the ingestion pipeline is checking is not this worker's."""
         session = ScriptedSession(None, ids=())
-        with mock.patch.object(pipeline, "async_session", lambda: session):
-            asyncio.run(pipeline.recover_stranded_rechecks())
-        self.assertIn("error_message", where_of(session.updates()[0]))
+        with mock.patch.object(search_jobs, "async_session", lambda: session):
+            asyncio.run(search_jobs._recover_interrupted_jobs())
+        checking = [where_of(s) for s in session.updates() if where_of(s).get("status") is ItemStatus.CHECKING]
+        self.assertTrue(checking)
+        for where in checking:
+            self.assertIn("error_message", where)
 
 
 class RejectWhileCheckingTests(unittest.TestCase):

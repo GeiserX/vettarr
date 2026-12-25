@@ -306,6 +306,18 @@ class CardTests(unittest.TestCase):
         found_nothing = cards.Card(MediaItem(id=1, status=_S.PENDING_REVIEW, title="A"), search={"search_id": 3, "found": 0, "title": None})
         self.assertFalse(found_nothing.can_grab_best)
 
+    def test_releases_that_are_another_title_are_counted_and_not_offered(self) -> None:
+        card = cards.Card(
+            MediaItem(id=1, status=_S.PENDING_REVIEW, title="A"), search={"search_id": 3, "found": 4, "title": None})
+        self.assertFalse(card.can_grab_best)
+        shown = str(web_app.templates.env.get_template("partials/bits.html").module.best(card))
+        self.assertIn("4 found, and none is surely this title. Open the item to pick one.", shown)
+        self.assertNotIn("found nothing", shown)
+        card.to_client = False
+        shown = str(web_app.templates.env.get_template("partials/bits.html").module.best(card))
+        self.assertIn("The service it goes to picks the release.", shown)
+        self.assertNotIn("to pick one", shown)
+
     def test_a_type_delivered_elsewhere_has_no_release_to_grab(self) -> None:
         card = self.rows.card(self.rows.searched, to_client=False)
         self.assertFalse(card.can_grab or card.can_grab_best)
@@ -322,14 +334,13 @@ class CardTests(unittest.TestCase):
     def test_an_item_without_a_title_is_not_searched(self) -> None:
         self.assertFalse(self.rows.card(self.rows.one(_S.PARSE_FAILED)).can_search)
 
-    def test_the_reject_dialog_says_what_happens_to_the_post_in_the_bot_s_words(self) -> None:
-        """It said "deleted or reacted to as its source's on_reject says" for every item."""
-        from vettarr.bot import handlers
-
-        for effect in ("delete", "react", "none"):
-            card = self.rows.card(self.rows.violent, on_reject=effect)
-            self.assertEqual(f"Reject this item? {card.reject_confirm}", handlers._REJECT_PROMPTS[effect])
-        self.assertEqual(self.rows.card(self.rows.violent, on_reject="delete").reject_confirm, "Its post will be deleted.")
+    def test_the_reject_dialog_says_what_happens_to_the_post(self) -> None:
+        """It said "deleted or reacted to as its source's on_reject says" for every item. The bot asks with the same line."""
+        for effect, said in (
+            ("delete", "Its post will be deleted."), ("react", "Its post will get a reaction."),
+            ("none", "Its post stays where it is."),
+        ):
+            self.assertEqual(self.rows.card(self.rows.violent, on_reject=effect).reject_confirm, said)
 
     def test_rejecting_a_post_nobody_could_read_keeps_it(self) -> None:
         unread = self.rows.card(self.rows.one(_S.PARSE_FAILED), on_reject="delete")
@@ -379,7 +390,8 @@ class CardTests(unittest.TestCase):
         self.assertEqual(cards.ago((NOW - timedelta(minutes=7)).replace(tzinfo=None), NOW), "7 min ago")
         self.assertEqual(cards.ago(NOW, NOW), "just now")
         self.assertEqual(cards.ago(None), "")
-        self.assertEqual(cards.stamp(datetime(2026, 10, 2, 9, 5, tzinfo=timezone.utc)), "2 Oct 2026, 09:05 UTC")
+        # On the server's clock, whatever it is where the test runs.
+        self.assertEqual(cards.stamp(datetime(2026, 10, 2, 9, 5).astimezone(timezone.utc)), "2 Oct 2026, 09:05")
 
 
 class DetailTests(unittest.TestCase):
@@ -768,7 +780,7 @@ class InboxActionTests(PageCase):
     def test_an_action_answers_with_the_row_and_the_new_counts(self) -> None:
         resp, ran = self.post_row("approve", ok("Queued The Lantern Keeper for download."))
         self.assertEqual(resp.status_code, 200)
-        ran.assert_awaited_once_with(self.item.id)
+        ran.assert_awaited_once_with(self.item.id, card="")
         self.assertTrue(resp.text.lstrip().startswith(f'<article id="row-{self.item.id}" class="row'))
         self.assertNotIn("<html", resp.text)
         self.assertNotRegex(resp.text, r"<article[^>]*hx-swap-oob")
@@ -837,7 +849,7 @@ class InboxActionTests(PageCase):
         # The largest id there is still goes through.
         with acting("approve", ok()) as ran:
             self.assertEqual(self.post("/inbox/2147483647/approve", headers=FROM_INBOX).status_code, 200)
-        ran.assert_awaited_once_with(2147483647)
+        ran.assert_awaited_once_with(2147483647, card="")
 
     def test_the_row_fragment_alone(self) -> None:
         resp = self.get(f"/inbox/row/{self.item.id}", headers=FROM_INBOX)
@@ -865,7 +877,7 @@ class BulkTests(PageCase):
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids)) as ran:
             resp = self.send("approve")
         self.assertEqual(resp.status_code, 200)
-        ran.assert_awaited_once_with(self.ids)
+        ran.assert_awaited_once_with(self.ids, waiting=[], shown={})
         for item_id in self.ids:
             self.assertRegex(resp.text, rf'<article id="row-{item_id}" class="row[^"]*" data-id="{item_id}" hx-swap-oob="true"')
         self.assertRegex(resp.text, r'<nav id="inbox-tabs"[^>]*hx-swap-oob="true"')
@@ -877,11 +889,14 @@ class BulkTests(PageCase):
             self.assertEqual(toast(self.send("approve"))["text"], "Would have queued 2 for download.")
 
     def test_what_was_left_out_is_said(self) -> None:
-        with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids[:1])):
-            self.assertEqual(
-                toast(self.send("approve"))["text"],
-                "Queued 1 for download. 1 was left as it is: already decided or being processed.",
-            )
+        for data, said in (
+            ({}, "1 left out: this page is out of date. Reload it and try again."),
+            ({"shown": [f"{item.id}:{actions.seen(item, item.content_check)}" for item in self.items]},
+             "1 was left as it is: already decided or being processed."),
+        ):
+            with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids[:1])):
+                resp = self.post("/bulk/approve", data={"ids": [str(i) for i in self.ids], **data}, headers=FROM_INBOX)
+                self.assertEqual(toast(resp)["text"], f"Queued 1 for download. {said}")
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=[])):
             self.assertEqual(toast(self.send("approve"))["kind"], "error")
 
@@ -1027,7 +1042,7 @@ class ReviewTests(PageCase):
         self.assertNotIn("/grab", card)
         self.assertEqual(re.findall(r'hx-post="/review/\d+/(\w+)"', card), ["approve", "reject", "search"])
         # The route still answers a Grab sent from a card drawn earlier.
-        with acting("latest_search", None):
+        with acting("grab_best", None):
             self.assertEqual(self.post(f"/review/{self.next.id}/grab", headers=HTMX).status_code, 422)
 
     def test_an_address_no_item_can_have_is_a_missing_item(self) -> None:
@@ -1096,24 +1111,20 @@ class ReviewTests(PageCase):
         self.assertEqual(toast(resp), {"text": "Found 3 releases.", "kind": "ok"})
 
     def test_grab_takes_the_best_release_of_the_latest_search_and_moves_on(self) -> None:
-        stored = SimpleNamespace(id=55, prowlarr_results=[{"title": "best"}, {"title": "second"}])
-        with acting("latest_search", stored), acting("grab", ok("Downloading best.")) as grab:
+        with acting("grab_best", ok("Downloading best.")) as grab:
             resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
-        grab.assert_awaited_once_with(self.item.id, 55, 0)
+        grab.assert_awaited_once_with(self.item.id)
         self.load_review.assert_awaited_with(after=self.item.id)
         self.assertEqual(toast(resp), {"text": "Downloading best.", "kind": "ok"})
 
     def test_grab_with_nothing_stored_is_a_422_that_says_to_search(self) -> None:
-        for stored in (None, SimpleNamespace(id=55, prowlarr_results=[])):
-            with acting("latest_search", stored), acting("grab", ok()) as grab:
-                resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
-            self.assertEqual((resp.status_code, resp.text), (422, review_routes.NOTHING_STORED))
-            grab.assert_not_awaited()
+        with acting("grab_best", None):
+            resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
+        self.assertEqual((resp.status_code, resp.text), (422, review_routes.NOTHING_STORED))
 
     def test_a_grab_the_client_refused_keeps_the_item_and_says_so(self) -> None:
         refused = actions.ActionResult(self.item.id, actions.Status.FAILED, "qBittorrent did not take the torrent.")
-        stored = SimpleNamespace(id=55, prowlarr_results=[{"title": "best"}])
-        with acting("latest_search", stored), acting("grab", refused):
+        with acting("grab_best", refused):
             resp = self.post(f"/review/{self.item.id}/grab", headers=HTMX)
         self.load_review.assert_awaited_with(item=self.item.id)
         self.assertEqual(toast(resp), {"text": "qBittorrent did not take the torrent.", "kind": "error"})
@@ -1341,7 +1352,7 @@ class ItemPageTests(PageCase):
         item = self.rows.violent
         self.show(item)
         page = self.get(f"/item/{item.id}").text
-        offered = re.findall(rf'<button[^>]*hx-post="/item/{item.id}/(\w+)" hx-target="#item-panel" hx-swap="outerHTML"', page)
+        offered = re.findall(rf'<button[^>]*hx-post="/item/{item.id}/(\w+)"(?: hx-vals=\'[^\']*\')? hx-target="#item-panel" hx-swap="outerHTML"', page)
         self.assertEqual(offered, ["approve", "reject", "search", "rerun"])
         self.assertRegex(page, r">Rerun policy</button>")
         # What Rerun does is on the page, where a phone shows it: a title tooltip never does.
@@ -1424,7 +1435,7 @@ class ItemActionTests(PageCase):
         ):
             with self.subTest(url=url), acting(name, actions.SearchOutcome(i, actions.Status.OK, f"{name} ran.", search_id=1)) as ran:
                 resp = self.post(url, headers=HTMX)
-                ran.assert_awaited_once_with(*args)
+                ran.assert_awaited_once_with(*args, **({"card": ""} if name == "approve" else {}))
                 self.assertEqual(resp.status_code, 200)
                 self.assertTrue(resp.text.lstrip().startswith('<article id="item-panel"'))
                 self.assertEqual(json.loads(resp.headers["HX-Trigger"]), {
@@ -1544,8 +1555,8 @@ class AuditCardTests(unittest.TestCase):
         self.assertTrue(cards.Card(self.item(_S.PARSE_FAILED, title=None), direct_add="magnet").can_approve)
         self.assertEqual(cards.Card(self.item(_S.PENDING_REVIEW)).reject_label, "Reject")
 
-    def test_an_item_in_error_offers_a_retry(self) -> None:
-        self.assertEqual(cards.Card(self.item(_S.ERROR)).approve_label, "Retry")
+    def test_an_approved_item_in_error_offers_a_retry(self) -> None:
+        self.assertEqual(cards.Card(self.item(_S.ERROR, reviewed_at=NOW)).approve_label, "Retry")
         self.assertEqual(cards.Card(self.item(_S.PENDING_REVIEW)).approve_label, "Approve")
 
     def test_a_claim_marker_is_never_shown_as_the_reason(self) -> None:

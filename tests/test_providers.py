@@ -19,7 +19,6 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1096,6 +1095,9 @@ class SearchForTests(unittest.TestCase):
 
 
 class _NullSession:
+    async def get(self, _model, _ident):
+        return None
+
     def add(self, obj) -> None:
         obj.id = 1
 

@@ -7,6 +7,17 @@ from collections.abc import Sequence
 from vettarr.models import MediaType
 from vettarr.parser.formats import BARE, HINT_ORDER, VIDEO_TYPES, Format, formats_for
 from vettarr.parser.types import ParsedItem
+from vettarr.release_name import (
+    BOOK_TAG,
+    DIMENSIONS,
+    SOURCE,
+    TALK,
+    VIDEO_EXT,
+    VIDEO_TAG,
+    ReleaseName,
+    drop_bracketed,
+    read_release_name,
+)
 
 log = logging.getLogger(__name__)
 
@@ -15,13 +26,16 @@ log = logging.getLogger(__name__)
 # How a release name is read: the same for every group, so it stays in code.
 
 _YEAR_PAREN_RE = re.compile(r"\((\d{4})\)")
-_QUALITY_RE = re.compile(r"\b(2160p|1080p|1080i|720p|480p|4K|UHD)\b", re.IGNORECASE)
+_QUALITY_RE = re.compile(
+    rf"(?<![^\W_])(\d{{3,4}}[pi]|4K|UHD|{DIMENSIONS})(?:(?<=[pi])\d\d)?(?![^\W_])", re.IGNORECASE
+)
 _SOURCE_RE = re.compile(
-    r"\b(WEB-DL|WEBDL|WEBRip|WEB-Rip|Full\s+BluRay|BluRay\s+Remux|BluRay|BDRip|BRRip"
-    r"|REMUX|HDTV|DVDRip|HDRip|AMZN|NF|DSNP|HMAX|ATVP|FLMN|FILMN|SKY"
-    r"|Encode|UHD\s*Custom|CUSTOM)\b",
+    rf"(?<![^\W_])(Full\s+BluRay|BluRay\s+Remux|{SOURCE}|AMZN|NF|DSNP|HMAX|ATVP|FLMN|FILMN|SKY"
+    r"|Encode|UHD\s*Custom|CUSTOM)(?![^\W_])",
     re.IGNORECASE,
 )
+# A file that is no video, however its name reads: "wallpaper_2024_4K.jpg".
+_OTHER_FILE_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|bmp|txt|nfo|srt|docx?|zip|rar|7z|exe|msi|dmg|apk|iso)$", re.IGNORECASE)
 # A run of digits, spaces or dashes is read from its start (the lookbehinds
 # here and below): trying every place in a long run costs its square.
 _SIZE_RE = re.compile(
@@ -31,23 +45,11 @@ _GROUP_RE = re.compile(r"-(\w+)\s*$", re.MULTILINE)
 _URL_RE = re.compile(r"https?://\S+")
 _SEASON_RE = re.compile(r"\bS(\d{2})", re.IGNORECASE)
 _PACK_RE = re.compile(r"\[PACK\]", re.IGNORECASE)
-_FREELEECH_RE = re.compile(r"(?<!\d)(\d+)%\s*Free", re.IGNORECASE)
 
 _OPEN_PAREN_END = re.compile(r"(?<![\s(])[\s(]+$")
-_OPEN_END = re.compile(r"(?<![\s(\[])[\s(\[]+$")
 _DASH_END = re.compile(r"(?<!\s)\s*(?<![-–])[-–]+\s*$")
 
 _INSTAGRAM_RE = re.compile(r"(?:instagram\.com|instagr\.am)", re.IGNORECASE)
-
-
-def drop_bracketed(text: str, pair: str, instead: str) -> str:
-    """``text`` with every ``[...]`` or ``(...)`` replaced; ``pair`` is the two brackets.
-
-    What follows the last closing bracket holds no pair. It is left out of
-    the search, which would run to the end of the text from every open one.
-    """
-    end = text.rfind(pair[1]) + 1
-    return re.sub(rf"\{pair[0]}[^\{pair[1]}]*\{pair[1]}", instead, text[:end]) + text[end:]
 
 
 # --- Formats ---
@@ -286,7 +288,13 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     # number is not the only thing that says "series". A series header line,
     # a type line naming a series category and a series hint word all say it
     # too, and all three sit below this point.
-    video = _has_video_markers(text)
+    #
+    # A line with a book's tag names no video: "Mastering.4K.Video.2023.PDF".
+    # Nor does what a person says about one, but a season written "S02" is always read.
+    lines = [line for line in _without_links(text).split("\n") if not BOOK_TAG.search(line)]
+    seasons = "\n".join(lines)
+    names = "\n".join(line for line in lines if not TALK.search(line))
+    video = _has_video_markers(names)
     for media_type, pattern in fmt.headers:
         if video and media_type not in VIDEO_TYPES:
             continue
@@ -302,7 +310,8 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     series_hint = hints.get(MediaType.SERIES)
     if (
         _PACK_RE.search(text)
-        or _SEASON_RE.search(text)
+        or _SEASON_RE.search(seasons)
+        or _names_series(names, surely=True)
         or (series_hint is not None and series_hint.search(text))
     ):
         return MediaType.SERIES
@@ -316,15 +325,45 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
         if m:
             return fmt.category_type(m.group("cat"))
 
-    if video:
-        if _SEASON_RE.search(text):
-            return MediaType.SERIES
+    # Below the hints: "Open Season 2" is a film where the group says it is.
+    if _names_series(names, surely=False):
+        return MediaType.SERIES
+    if video or any((r := read_release_name(line)) and _is_video_name(line, r) for line in names.split("\n")):
         return MediaType.MOVIE
 
     if _is_plain_book(text):
         return MediaType.EBOOK
 
     return MediaType.UNKNOWN
+
+
+def _is_video_name(line: str, release: ReleaseName) -> bool:
+    """Whether a line the shared reader read is a release's name, and not talk with a tag in it ("in 4K").
+
+    A quality and a source are one's; so is a video file, or a name with no
+    space in it and more than a single tag to it.
+    """
+    line = line.strip()
+    if _has_video_markers(line) or VIDEO_EXT.search(line):
+        return True
+    if re.search(r"\s", line) or _OTHER_FILE_RE.search(line):
+        return False
+    return release.year is not None or len(VIDEO_TAG.findall(line)) > 1
+
+
+def _names_series(text: str, *, surely: bool) -> bool:
+    """Whether a release name in the text is a series': ``surely`` by "S2" or "2x05", else in any other way.
+
+    "Season 2" may be a film's title, and a day or a number what a person writes.
+    """
+    for line in text.split("\n"):
+        release = read_release_name(line)
+        if release is None or not release.series:
+            continue
+        sure = release.season is not None and not release.season_in_doubt
+        if sure == surely and (sure or release.season_or_aspect or line.lstrip().startswith("[") or _is_video_name(line, release)):
+            return True
+    return False
 
 
 def _is_plain_book(text: str) -> bool:
@@ -380,7 +419,7 @@ def _extract_structured_fields(fmt: Format, text: str, item: ParsedItem) -> None
             item.title = _OPEN_PAREN_END.sub("", link_text.strip())
 
     if not item.title:
-        item.title = _fallback_title(fmt, text, item.media_type)
+        item.title = _fallback_title(fmt, text)
 
 
 def _extract_header_fields(fmt: Format, text: str, item: ParsedItem) -> None:
@@ -409,13 +448,13 @@ def _extract_header_fields(fmt: Format, text: str, item: ParsedItem) -> None:
     if not item.source and header_source:
         item.source = header_source
 
-    if not item.season:
+    if not item.season and not _is_book(item):
         sm = _SEASON_RE.search(text)
         if sm:
             item.season = f"S{sm.group(1)}"
 
     if not item.title:
-        item.title = _fallback_title(fmt, text, item.media_type)
+        item.title = _fallback_title(fmt, text)
 
 
 def _extract_type_line_fields(fmt: Format, text: str, item: ParsedItem) -> None:
@@ -425,7 +464,7 @@ def _extract_type_line_fields(fmt: Format, text: str, item: ParsedItem) -> None:
     _extract_release_from_line(first_line, item)
     _read_type_line(fmt, text, item)
 
-    if not item.season:
+    if not item.season and not _is_book(item):
         sm = _SEASON_RE.search(text)
         if sm:
             item.season = f"S{sm.group(1)}"
@@ -440,38 +479,18 @@ def _read_type_line(fmt: Format, text: str, item: ParsedItem) -> None:
         item.size_text = type_m.group("size")
 
 
-# A scene release name: no space in it, its words joined by dots.
-_DOTTED_NAME = re.compile(r"^[^\s.]+(?:\.+[^\s.]+){2,}$")
-_BARE_YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+def _release_name(line: str, media_type: MediaType) -> ReleaseName | None:
+    """The line as a video release's name. A season is part of the title of what the post calls a film."""
+    if "magnet:?" in line:
+        return None  # Its name is inside an address, and intake has read it.
+    # Words joined by dots, with a tag, are a release name whatever else they say.
+    dotted = not re.search(r"\s", line) and any(p.search(line) for p in (_QUALITY_RE, _SOURCE_RE, _SEASON_RE))
+    return read_release_name(line, video=dotted or None, seasons=media_type != MediaType.MOVIE)
 
 
-def _dotted_title(line: str, item: ParsedItem) -> str | None:
-    """The title of a dotted release name, with its year and season read off.
-
-    ``Some.Film.2024.1080p.WEB-DL.x264-GROUP``: the name ends where the tags
-    start (the quality or the season; without either, the source), the last
-    year before that is the year, and what stands before the year is the
-    title. None when the line is not such a name; it is then read as words
-    with spaces between them.
-    """
-    if not _DOTTED_NAME.match(line):
-        return None
-    name = re.sub(r"\.+", " ", line)
-    season_m = _SEASON_RE.search(name)
-    ends = [m.start() for m in (_QUALITY_RE.search(name), season_m) if m]
-    if not ends:
-        # A source word that opens the name is a word of the title.
-        ends = [m.start() for m in _SOURCE_RE.finditer(name) if m.start() > 0][:1]
-    if not ends:
-        return None
-    if season_m and not item.season:
-        item.season = f"S{season_m.group(1)}"
-    name = name[: min(ends)]
-    years = [m for m in _BARE_YEAR.finditer(name) if m.start() > 0]
-    if years:
-        item.year = int(years[-1].group(1))
-        name = name[: years[-1].start()]
-    return _OPEN_END.sub("", name)
+def _is_book(item: ParsedItem) -> bool:
+    """Anything to read or to hear: it has no season, and a video word is a word of its title."""
+    return item.media_type not in (*VIDEO_TYPES, MediaType.UNKNOWN)
 
 
 def _extract_release_from_line(line: str, item: ParsedItem) -> None:
@@ -488,13 +507,16 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     if m:
         item.release_group = m.group(1)
 
-    title = drop_bracketed(line, "[]", "").strip()
+    book = _is_book(item) or BOOK_TAG.search(line)
+    release = None if book else _release_name(line, item.media_type)
+    if release is not None and release.title:
+        item.title, item.year = release.title, release.year
+        item.season = item.season or release.season
+        return
 
-    dotted = _dotted_title(title, item)
+    title = drop_bracketed(line, "[]", "").strip()
     year_m = _YEAR_PAREN_RE.search(title)
-    if dotted is not None:
-        title = dotted
-    elif year_m:
+    if year_m:
         item.year = int(year_m.group(1))
         title = title[: year_m.start()].strip()
     else:
@@ -502,7 +524,7 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
         if bare_m:
             item.year = int(bare_m.group(1))
             title = title[: bare_m.start()].strip()
-        else:
+        elif not book:
             for pat in (_QUALITY_RE, _SOURCE_RE):
                 pm = pat.search(title)
                 if pm:
@@ -511,9 +533,10 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
 
     title = re.sub(r"\s+", " ", title).strip()
     season_m = _SEASON_RE.search(title)
-    if season_m and not item.season:
+    if season_m and not item.season and not book:
         item.season = f"S{season_m.group(1)}"
-    title = re.sub(r"\s+S\d{2}(?:E\d{2,3})?$", "", title, flags=re.IGNORECASE).strip()
+    if not book:
+        title = re.sub(r"\s+S\d{2}(?:E\d{2,3})?$", "", title, flags=re.IGNORECASE).strip()
     title = _DASH_END.sub("", title).strip()
     if title:
         item.title = title
@@ -534,10 +557,10 @@ def _extract_release_fields(fmt: Format, text: str, item: ParsedItem) -> None:
         item.size_text = m.group(1)
 
     if not item.title:
-        item.title = _fallback_title(fmt, text, item.media_type)
+        item.title = _fallback_title(fmt, text)
 
 
-def _fallback_title(fmt: Format, text: str, media_type: MediaType) -> str | None:
+def _fallback_title(fmt: Format, text: str) -> str | None:
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
     for line in lines:
         clean = fmt.strip.sub("", line).strip()

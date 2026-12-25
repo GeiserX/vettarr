@@ -72,7 +72,7 @@ REVIEWABLE_STATUSES = frozenset({
 # and the operator should not have to wait for it to say no.
 #
 # Exactly two paths end a CHECKING window, and both close it with an UPDATE
-# conditional on the row still being CHECKING -- `_write_checked_result` for
+# conditional on the row still being CHECKING -- `_write_if_still` for
 # the first pass through the pipeline, `_write_recheck_result` for the hourly
 # re-check, which also matches on its own claim marker. When that UPDATE
 # matches nothing the worker drops what it found and leaves the item alone, so
@@ -170,6 +170,9 @@ class MediaItem(Base):
     release_group: Mapped[str | None] = mapped_column(String(100))
     external_links: Mapped[list | None] = mapped_column(JSONB, default=list)
     telegram_photo_path: Mapped[str | None] = mapped_column(String(200))
+    #: The TMDB id the request itself named (a link), or a person chose. It is
+    #: looked up by this and never searched for. NULL when it was searched.
+    named_tmdb_id: Mapped[int | None] = mapped_column(Integer)
 
     status: Mapped[ItemStatus] = mapped_column(
         Enum(ItemStatus, name="itemstatus"), default=ItemStatus.PENDING_PARSE
@@ -193,6 +196,10 @@ class MediaItem(Base):
     signals: Mapped[dict | None] = mapped_column(JSONB)
     policy_outcome: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
+    #: Tries of the current hand-over that nothing settled yet, and when the
+    #: next is due. Both NULL when nothing is being retried.
+    retry_count: Mapped[int | None] = mapped_column(Integer)
+    retry_after: Mapped[str | None] = mapped_column(DateTime(timezone=True))
 
     created_at: Mapped[str] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[str] = mapped_column(
@@ -231,6 +238,8 @@ class ContentCheck(Base):
 
     tmdb_id: Mapped[int | None] = mapped_column(Integer)
     tmdb_title: Mapped[str | None] = mapped_column(String(500))
+    #: The title in the work's own language. NULL on rows checked before it was kept.
+    tmdb_original_title: Mapped[str | None] = mapped_column(Text)
     imdb_id: Mapped[str | None] = mapped_column(String(20))
     poster_url: Mapped[str | None] = mapped_column(String(500))
     backdrop_url: Mapped[str | None] = mapped_column(String(500))
@@ -385,6 +394,11 @@ def record_torrent_origin(download: Download, add_result) -> None:
     download.delivery_target = None
     download.remote_id = None
     download.remote_changes = None
+
+
+def pass_torrent_on(download: Download, other: Download) -> None:
+    """The torrent `download` added is `other`'s to remove from here on."""
+    download.created_torrent, other.created_torrent = False, True
 
 
 def record_delivery(

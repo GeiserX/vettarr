@@ -513,8 +513,8 @@ def build(now: datetime | None = None) -> Seed:
             if status is _ST.ERROR:
                 item.error_message = "The download client did not answer"
                 seed.events.append((n, _event(
-                    event_kinds.DELIVERY_FAILED, later,
-                    title=item.title, media_type=media_type.value, target="qbittorrent",
+                    event_kinds.DELIVERY_FAILED, later + timedelta(minutes=1),
+                    title=item.title, media_type=media_type.value, target="qbittorrent", reason=item.error_message,
                 )))
         elif status is _ST.PENDING_REVIEW and n % 3 == 0:
             # A person looked for releases and has not decided yet.

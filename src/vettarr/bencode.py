@@ -158,14 +158,16 @@ def decode(data: bytes) -> Any:
 
 
 def _text(value: bytes) -> str:
-    return value.decode("utf-8", "replace")
+    # Postgres stores no NUL, and no file system has one in a name.
+    return value.decode("utf-8", "replace").replace("\0", "\ufffd")
 
 
 def _same_file(utf8: bytes, plain: bytes) -> bool:
     """Whether a UTF-8 name and the plain one beside it say the same.
 
-    A plain name in an old encoding is not a second name. One with another
-    extension, or with one where the other has none, is, whatever its encoding:
+    A plain name in an old encoding is not a second name when all of it that
+    can be read, its ASCII words, is in the other as well. One with another
+    extension, or with one where the other has none, is a second name:
     ".exe" has none, being all name.
     """
     if utf8 == plain:
@@ -173,6 +175,8 @@ def _same_file(utf8: bytes, plain: bytes) -> bool:
     try:
         plain.decode("utf-8")
     except UnicodeDecodeError:
+        if re.findall(rb"[a-z0-9]+", utf8.lower()) != re.findall(rb"[a-z0-9]+", plain.lower()):
+            return False
         (utf8, *kind), (plain, *other) = utf8.lower().rpartition(b"."), plain.lower().rpartition(b".")
         return kind == other and bool(utf8) == bool(plain)
     return False
@@ -190,12 +194,38 @@ def torrent_name(info: dict) -> str | None:
     return _text(names[0]) if names else None
 
 
-def file_names(info: dict, *, strict: bool = False) -> list[str] | None:
+def names_and_size(data: bytes) -> tuple[list[str], int]:
+    """Every name a torrent carries, and the bytes of all its files (0 when it does not say)."""
+    try:
+        meta = decode(data)
+    except ValueError:
+        return [], 0
+    info = meta.get(b"info") if isinstance(meta, dict) else None
+    if not isinstance(info, dict):
+        return [], 0
+
+    def length(entry: Any) -> int:
+        size = entry.get(b"length") if isinstance(entry, dict) else None
+        return size if isinstance(size, int) and size > 0 else 0
+
+    entries, tree = info.get(b"files"), info.get(b"file tree")
+    listed = length(info) + sum(map(length, entries if isinstance(entries, list) else ()))
+    in_tree, waiting = 0, [tree]
+    while waiting:
+        node = waiting.pop()
+        if isinstance(node, dict):
+            in_tree += length(node.get(b""))
+            waiting += [child for name, child in node.items() if name]
+    # A torrent with both lists the same files twice.
+    return [_text(name) for name in _names(info)], max(listed, in_tree)
+
+
+def file_names(info: dict) -> list[str] | None:
     """The name of every file any client could see in this torrent, without folders.
 
     The v1 list under both its encodings and the v2 tree, each file once; else
     the torrent's own name. None when it names nothing. An entry of the v1
-    list with no readable path is left out, or raises ValueError if ``strict``.
+    list with no readable path raises ValueError: a list with a gap would say less than the torrent holds.
     """
     found: list[bytes] = []
     # A folder is a number, by its parent's and its name, so that a path
@@ -207,13 +237,13 @@ def file_names(info: dict, *, strict: bool = False) -> list[str] | None:
         return folders.setdefault((parent, name), len(folders) + 1)
 
     entries = info.get(b"files")
-    if strict and entries is not None and not isinstance(entries, list):
+    if entries is not None and not isinstance(entries, list):
         raise ValueError("a file list that is not a list")
     if isinstance(entries, list):
         for entry in entries:
             paths = [entry.get(b"path.utf-8"), entry.get(b"path")] if isinstance(entry, dict) else []
             paths = [p for p in paths if isinstance(p, list) and p and isinstance(p[-1], bytes)]
-            if strict and not paths:
+            if not paths:
                 raise ValueError("a file with no path")
             for path in paths:
                 parent = 0
