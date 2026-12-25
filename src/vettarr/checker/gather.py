@@ -46,6 +46,7 @@ from vettarr.checker.policy import (
 from vettarr.checker.tmdb_client import TMDBResult
 from vettarr.config.schema import ReleaseWords
 from vettarr.config.signals import SIGNALS
+from vettarr.release_name import EPISODE
 
 log = logging.getLogger(__name__)
 
@@ -188,7 +189,6 @@ _RELEASE_HINT = re.compile(
     re.IGNORECASE,
 )
 _FREELEECH = re.compile(r"(?<!\d)(\d+)\s*%\s*free|\bfree-?leech\b", re.IGNORECASE)
-_EPISODE = re.compile(r"\bS\d{1,2}\s*E\d{1,3}\b|\b\d{1,2}x\d{2}\b", re.IGNORECASE)
 _PACK = re.compile(r"\[PACK\]", re.IGNORECASE)
 _SEASON_NUMBER = re.compile(r"S(\d{1,2})", re.IGNORECASE)
 _FORMATS = ("epub", "pdf", "mobi", "azw3", "azw", "cbz", "cbr", "mp3", "m4b", "m4a", "flac", "djvu", "fb2")
@@ -346,7 +346,7 @@ def series_signals(
     season = getattr(item, "season", None)
     full_season = _compiled(words).full_season
     out: dict[str, Any] = {}
-    single = _EPISODE.search(raw)
+    single = EPISODE.search(raw)
     if single:
         out["season_complete"] = False
     elif season or _PACK.search(raw) or (full_season is not None and full_season.search(raw)):

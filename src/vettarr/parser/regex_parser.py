@@ -7,7 +7,16 @@ from collections.abc import Sequence
 from vettarr.models import MediaType
 from vettarr.parser.formats import BARE, HINT_ORDER, VIDEO_TYPES, Format, formats_for
 from vettarr.parser.types import ParsedItem
-from vettarr.release_name import ReleaseName, drop_bracketed, read_release_name
+from vettarr.release_name import (
+    BOOK_TAG,
+    DIMENSIONS,
+    SOURCE,
+    VIDEO_EXT,
+    VIDEO_TAG,
+    ReleaseName,
+    drop_bracketed,
+    read_release_name,
+)
 
 log = logging.getLogger(__name__)
 
@@ -16,13 +25,16 @@ log = logging.getLogger(__name__)
 # How a release name is read: the same for every group, so it stays in code.
 
 _YEAR_PAREN_RE = re.compile(r"\((\d{4})\)")
-_QUALITY_RE = re.compile(r"\b(2160p|1080p|1080i|720p|480p|4K|UHD)\b", re.IGNORECASE)
+_QUALITY_RE = re.compile(
+    rf"(?<![^\W_])(\d{{3,4}}[pi]|4K|UHD|{DIMENSIONS})(?:(?<=[pi])\d\d)?(?![^\W_])", re.IGNORECASE
+)
 _SOURCE_RE = re.compile(
-    r"\b(WEB-DL|WEBDL|WEBRip|WEB-Rip|Full\s+BluRay|BluRay\s+Remux|BluRay|BDRip|BRRip"
-    r"|REMUX|HDTV|DVDRip|HDRip|AMZN|NF|DSNP|HMAX|ATVP|FLMN|FILMN|SKY"
-    r"|Encode|UHD\s*Custom|CUSTOM)\b",
+    rf"(?<![^\W_])(Full\s+BluRay|BluRay\s+Remux|{SOURCE}|AMZN|NF|DSNP|HMAX|ATVP|FLMN|FILMN|SKY"
+    r"|Encode|UHD\s*Custom|CUSTOM)(?![^\W_])",
     re.IGNORECASE,
 )
+# A file that is no video, however its name reads: "wallpaper_2024_4K.jpg".
+_OTHER_FILE_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|bmp|txt|nfo|srt|docx?|zip|rar|7z|exe|msi|dmg|apk|iso)$", re.IGNORECASE)
 # A run of digits, spaces or dashes is read from its start (the lookbehinds
 # here and below): trying every place in a long run costs its square.
 _SIZE_RE = re.compile(
@@ -276,7 +288,10 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     # number is not the only thing that says "series". A series header line,
     # a type line naming a series category and a series hint word all say it
     # too, and all three sit below this point.
-    video = _has_video_markers(text)
+    #
+    # A line with a book's tag names no video: "Mastering.4K.Video.2023.PDF".
+    names = "\n".join(line for line in _without_links(text).split("\n") if not BOOK_TAG.search(line))
+    video = _has_video_markers(names)
     for media_type, pattern in fmt.headers:
         if video and media_type not in VIDEO_TYPES:
             continue
@@ -292,8 +307,8 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     series_hint = hints.get(MediaType.SERIES)
     if (
         _PACK_RE.search(text)
-        or _SEASON_RE.search(text)
-        or _names_season(text, in_words=False)
+        or _SEASON_RE.search(names)
+        or _names_series(names, surely=True)
         or (series_hint is not None and series_hint.search(text))
     ):
         return MediaType.SERIES
@@ -308,9 +323,9 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
             return fmt.category_type(m.group("cat"))
 
     # Below the hints: "Open Season 2" is a film where the group says it is.
-    if _names_season(text, in_words=True):
+    if _names_series(names, surely=False):
         return MediaType.SERIES
-    if video:
+    if video or any((r := read_release_name(line)) and _is_video_name(line, r) for line in names.split("\n")):
         return MediaType.MOVIE
 
     if _is_plain_book(text):
@@ -319,10 +334,33 @@ def _detect_type(fmt: Format, text: str) -> MediaType:
     return MediaType.UNKNOWN
 
 
-def _names_season(text: str, *, in_words: bool) -> bool:
-    """Whether a release name in the text has a season: "S2" and "2x05", or ``in_words`` "Season 2"."""
-    names = (read_release_name(line) for line in _without_links(text).split("\n"))
-    return any(name and name.season and name.season_in_words == in_words for name in names)
+def _is_video_name(line: str, release: ReleaseName) -> bool:
+    """Whether a line the shared reader read is a release's name, and not talk with a tag in it ("in 4K").
+
+    A quality and a source are one's; so is a video file, or a name with no
+    space in it and more than a single tag to it.
+    """
+    line = line.strip()
+    if _has_video_markers(line) or VIDEO_EXT.search(line):
+        return True
+    if re.search(r"\s", line) or _OTHER_FILE_RE.search(line):
+        return False
+    return release.year is not None or len(VIDEO_TAG.findall(line)) > 1
+
+
+def _names_series(text: str, *, surely: bool) -> bool:
+    """Whether a release name in the text is a series': ``surely`` by "S2" or "2x05", else in any other way.
+
+    "Season 2" may be a film's title, and a day or a number what a person writes.
+    """
+    for line in text.split("\n"):
+        release = read_release_name(line)
+        if release is None or not release.series:
+            continue
+        sure = release.season is not None and not release.season_in_words
+        if sure == surely and (sure or line.lstrip().startswith("[") or _is_video_name(line, release)):
+            return True
+    return False
 
 
 def _is_plain_book(text: str) -> bool:
@@ -444,8 +482,6 @@ def _release_name(line: str, media_type: MediaType) -> ReleaseName | None:
         return None  # Its name is inside an address, and intake has read it.
     # Words joined by dots, with a tag, are a release name whatever else they say.
     dotted = not re.search(r"\s", line) and any(p.search(line) for p in (_QUALITY_RE, _SOURCE_RE, _SEASON_RE))
-    if not dotted and media_type not in (*VIDEO_TYPES, MediaType.UNKNOWN):
-        return None
     return read_release_name(line, video=dotted or None, seasons=media_type != MediaType.MOVIE)
 
 
@@ -463,7 +499,8 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
     if m:
         item.release_group = m.group(1)
 
-    release = _release_name(line, item.media_type)
+    book = item.media_type not in (*VIDEO_TYPES, MediaType.UNKNOWN) or BOOK_TAG.search(line)
+    release = None if book else _release_name(line, item.media_type)
     if release is not None and release.title:
         item.title, item.year = release.title, release.year
         item.season = item.season or release.season
@@ -479,7 +516,7 @@ def _extract_release_from_line(line: str, item: ParsedItem) -> None:
         if bare_m:
             item.year = int(bare_m.group(1))
             title = title[: bare_m.start()].strip()
-        else:
+        elif not book:
             for pat in (_QUALITY_RE, _SOURCE_RE):
                 pm = pat.search(title)
                 if pm:

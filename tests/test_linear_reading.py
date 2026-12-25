@@ -42,6 +42,12 @@ class GrowthTests(unittest.TestCase):
         "split_release_name, years": (ingest.split_release_name, lambda n: "a " + "2019 " * n + "1080p"),
         "split_release_name, Season then spaces": (
             ingest.split_release_name, lambda n: "a " + "Season" + " " * 10 * n + "x 1080p"),
+        "split_release_name, underscores": (ingest.split_release_name, lambda n: "a 1080p " + "_" * 10 * n + "x"),
+        "split_release_name, days": (ingest.split_release_name, lambda n: "a " + "2024 03 15 " * n + "1080p"),
+        "split_release_name, tags in capitals": (ingest.split_release_name, lambda n: "a " + "PROPER " * n + "1080p"),
+        "split_release_name, Second then spaces": (
+            ingest.split_release_name, lambda n: "a " + "Second" + " " * 10 * n + "x 1080p"),
+        "split_release_name, dashes": (ingest.split_release_name, lambda n: "[a] b" + " -" * 10 * n + " x 1080p"),
         "parse_message, short lines": (_parse, lambda n: "a\n" * n + "1080p"),
         "normalize_title, (": (pipeline.normalize_title, lambda n: "(" * 10 * n),
         "normalize_title, [": (pipeline.normalize_title, lambda n: "[" * 10 * n),

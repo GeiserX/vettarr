@@ -862,7 +862,7 @@ async def process_item(item_id: int, *, link_again: bool = False) -> None:
             # title): that wins, and the parser fills in the rest.
             parsed.title, parsed.media_type = item.title, item.media_type
             parsed.year = item.year or parsed.year
-            # A film has none: TMDB told intake that "Open Season 2" is a film's title.
+            # A film has none: a check may have found that "Open Season 2" is a film's title.
             parsed.season = None if item.media_type == MediaType.MOVIE else item.season or parsed.season
         read = {
             "media_type": parsed.media_type,
@@ -1024,6 +1024,8 @@ async def _run_content_check(
     # So is a title a link named, on every check.
     asked = tmdb_link(item.raw_text) if seerr_api.request_of(item.origin_key) else None
     named = asked[1] if asked is not None else item.named_tmdb_id
+    if named is None and (film := await ingest.film_of(item)) is not None:
+        item.title, item.year, item.season, item.media_type = film.title, film.year, None, film.media_type
     try:
         if named is not None:
             tmdb_result = await tmdb_client.by_id(named, item.media_type)
@@ -1473,6 +1475,7 @@ async def _hold_unfinished(item_id: int, tries: int, exc: Exception) -> None:
             return
         reasons = (Reason(
             UNAVAILABLE, None,
+            str(exc) if isinstance(exc, ingest.LookupFailed) else
             f"It could not be checked: {tries} tries failed ({type(exc).__name__}). "
             "The service log has the details.",
         ),)
