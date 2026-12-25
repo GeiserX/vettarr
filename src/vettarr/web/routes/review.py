@@ -30,7 +30,7 @@ KEYS = (
     ("?", "Show or hide this list"),
 )
 ALONE = "This is the only item waiting for you."
-NOTHING_STORED = "No release is stored for this item. Search first."
+NOTHING_STORED = "No stored release is this title. Search, or open the item to pick one."
 
 
 def _card(review: cards.Review, headers: dict[str, str] | None = None) -> HTMLResponse:
@@ -53,7 +53,7 @@ async def review_page(
 async def act(request: Request, item_id: ItemId, action: str):
     if action == "grab":
         stored = await actions.latest_search(item_id)
-        if stored is None or not stored.prowlarr_results:
+        if stored is None or not stored.prowlarr_results or not stored.best_match_title:
             return HTMLResponse(NOTHING_STORED, status_code=422)
         result = await actions.grab(item_id, stored.id, 0)
     else:

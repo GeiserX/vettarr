@@ -131,6 +131,33 @@ FITS = [
     (item(C, "Lanternjaw #4"), "Lanternjaw.4.CBR-VALE"),
     (item(C, "Lanternjaw #4 - Jane Example"), "Lanternjaw #4 - Jane Example [CBZ]"),
     (item(C, "Lanternjaw Vol. 2"), "Lanternjaw v02 (2024).cbz"),
+    # --- between the year and the tags: a language, a cut, a source
+    *((item(M, "Some Film", 2024), f"Some.Film.2024.{words}.1080p") for words in (
+        "SPANISH", "Directors.Cut", "The.Final.Cut", "Ultimate.Edition", "Criterion.Collection", "HC.HDRip", "CAM", "MAX.WEB-DL",
+        "iTALiAN.MD", "US", "PAL.DVD9", "3D.HSBS", "KORSUB", "Dublado", "Dual.Audio.Hindi.English", "Eng.Subs", "AKA.Otra.Pelicula")),
+    (item(M, "Some Film", 2024), "Some.Film.2024.DVDRip.XviD.MP3"),
+    (item(M, "Some Film", 2024), "Some.Film.2024.1080p.BluRay.FLAC"),
+    # --- an article on one side only, with the year or the season
+    (item(M, "The Matrix", 1999), "Matrix.1999.1080p"),
+    (item(M, "Faro de papel", 2020), "El.Faro.de.papel.2020.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "The.Some.Show.S02.1080p"),
+    # --- both names, known
+    (item(M, "El faro inventado", 2019, tmdb="The Invented Lighthouse"),
+     "The.Invented.Lighthouse.AKA.El.faro.inventado.1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.AKA.Otra.Serie.2024.S02.1080p"),
+    # --- seasons in words, and an episode by its number alone
+    (item(S, "Some Show", 2024, "S02"), "Some Show Season Two 1080p"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show Temporada Dos 1080p"),
+    (item(S, "Some Show", 2024, None), "Some.Show.COMPLETE.SERIES.1080p"),
+    (item(S, "Some Show", 2024, None), "Some Show Serie Completa 1080p"),
+    (item(S, "Some Show", 2024, "S01", episode="S01E01"), "[KITE] Some Show - 01 [1080p].mkv"),
+    # --- who reads it is not who wrote it
+    (item(A, "The Quiet Pier - Jane Example"), "Jane Example - The Quiet Pier (read by Otto Sample) MP3"),
+    (item(A, "The Quiet Pier - Jane Example"), "The Quiet Pier - Jane Example - Narrado por Otto Sample [MP3]"),
+    (item(A, "The Quiet Pier"), "The Quiet Pier (Narrated by Otto Sample).m4b"),
+    # --- months in the languages a magazine comes in
+    *((item(Z, "Workshop Monthly - March 2025", 2025), f"Workshop Monthly - {month} 2025.pdf")
+      for month in ("März", "Mars", "Marzo", "Março")),
     # --- music, and a type that could not be read
     (item(U, "The Paper Boats - Low Tide Sessions"), "The Paper Boats - Low Tide Sessions (2020) [FLAC]"),
     (item(U, "The Paper Boats - Low Tide Sessions"), "The_Paper_Boats-Low_Tide_Sessions-CD-FLAC-2020-KITE"),
@@ -173,7 +200,42 @@ OTHER = [
     (item(M, "Some Film", 2024), "Some Film (2024) [EPUB]"),
     (item(S, "Some Show", 2024, "S02"), "Some.Show.S02.Extras.1080p"),
     (item(E, "The Quiet Pier"), "The.Quiet.Pier.2020.1080p.WEB-DL"),
+    *((item(M, "Some Film", 2024), name) for name in (
+        "Some.Film.2024.1080p.SAMPLE", "Some.Film.2024.1080p-SAMPLE.mkv", "[Sample] Some Film 2024 1080p", "Some.Film.2024.1080p.Parody")),
+    # --- the title goes on after the year
+    *((item(M, "Some Film", 2024), f"Some.Film.2024.{words}.1080p") for words in (
+        "Reloaded", "The.Way.Home", "A.Kite.Fan.Edit", "and.Arrival", "XXX.Parody", "2", "Collection", "Behind.the.Scenes")),
+    (item(S, "Some Show", 2024, "S02"), "Some.Show.2024.The.Return.S02.1080p"),
+    # --- a file of another kind
+    *((item(kind, "Dune", 2021, season), f"Dune.2021.{end}") for kind, season in ((M, None), (S, "S01"))
+      for end in ("EPUB", "pdf", "m4b", "mp3", "cbz")),
+    *((item(kind, title), f"{title}{end}") for kind, title in (
+        (E, "Frank Herbert - Dune"), (A, "Frank Herbert - Dune"), (C, "Dune #1"), (Z, "Dune Monthly #1"), (U, "Dune - Dune"))
+      for end in (".mkv", ".mp4", ".avi")),
+    (item(E, "Frank Herbert - Dune"), "Frank Herbert - Dune.m4b"),
+    (item(A, "Frank Herbert - Dune"), "Frank Herbert - Dune.epub"),
+    # --- the other name says it is something else, or no year says it is this one
+    (item(M, "Some Film", 2024), "Some Film XXX Parody AKA Some Film 2024 1080p"),
+    (item(M, "Some Film", 2024), "Fan Edit AKA Some Film 2024 1080p"),
+    (item(M, "Some Film", 2024), "Trailer AKA Some Film 2024"),
+    (item(M, "Some Film", 2024), "Otra Pelicula AKA Some Film 1080p"),
+    (item(M, "Some Film", 2024), "Some Film AKA Otra Pelicula 1080p"),
+    (item(M, "Some Film", 2024), "Otra Pelicula AKA Some Film 2010 1080p"),
+    (item(M, "El faro inventado", 2019, tmdb="The Invented Lighthouse"), "El faro inventado AKA Het Andere Huis 2019 1080p"),
+    (item(M, "El faro inventado", 2019, tmdb="The Invented Lighthouse"), "Het Andere Huis AKA The Invented Lighthouse 2019 1080p"),
+    # --- an article, and nothing else that agrees
+    (item(M, "The Matrix", 1999), "Matrix.1080p"),
+    (item(M, "The Matrix", 1999), "Matrix.2000.1080p"),
+    (item(M, "The Father", 2020), "A.Father.2020.1080p"),
+    (item(S, "The Some Show", 2024), "Some.Show.Complete.1080p"),
     # --- series: another season, an episode, a part, a remake
+    (item(S, "Fargo", 2014), "Fargo.2014.1080p"),
+    (item(S, "Some Show", 2024, None), "Some.Show.1080p.WEB-DL"),
+    (item(S, "Some Show", 2024, "S02"), "Some Show Season Three 1080p"),
+    (item(S, "Some Show", 2024, "S01"), "[KITE] Some Show - 01 [1080p]"),
+    (item(S, "Some Show", 2024, None), "[KITE] Some Show - 01 [1080p]"),
+    (item(S, "Some Show", 2024, "S01", episode="S01E01"), "[KITE] Some Show - 02 [1080p]"),
+    (item(S, "Some Show", 2024, "S02", episode="S02E01"), "[KITE] Some Show - 01 [1080p]"),
     (item(S, "Some Show", 2024, "S02"), "Some.Show.S01.1080p"),
     (item(S, "Some Show", 2024, "S02"), "Some.Show.S02E05.1080p"),
     (item(S, "Some Show", 2024, "S02"), "Some.Show.S02E01-E04.1080p"),
@@ -204,7 +266,11 @@ OTHER = [
     (item(E, "The Quiet Pier"), "The Quiet Pier - The Return [EPUB]"),
     (item(E, "Harbour Cycle"), "Harbour Cycle (Book 2) - Jane Example.epub"),
     (item(A, "The Quiet Pier - Jane Example"), "The Loud Pier - Jane Example [M4B]"),
+    (item(A, "The Quiet Pier"), "The Quiet Pier Read by Candle Light [M4B]"),
+    (item(A, "The Quiet Pier - Jane Example"), "The Quiet Pier - Otto Sample (Narrated by Jane Example) [M4B]"),
     # --- magazines and comics: another issue
+    *((item(Z, "Workshop Monthly - March 2025", 2025), f"Workshop Monthly - {month} 2025.pdf")
+      for month in ("Avril", "Mai", "Maggio", "Dezember")),
     (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly - Octubre 2025 [PDF]"),
     (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly - November 2026 [PDF]"),
     (item(Z, "Workshop Monthly - Octubre", 2026), "Workshop Monthly Extra - October 2026 [PDF]"),
@@ -249,6 +315,10 @@ class FitsTable(unittest.TestCase):
             (item(M, "Some Film", 2024), "Other.2024.1080p", "it is another title"),
             (item(S, "Some Show", None, "S02"), "Some.Show.S01.1080p", "it is S01, without S02"),
             (item(S, "Some Show", None, "S02"), "Some.Show.1080p", "it does not name S02"),
+            (item(S, "Some Show", 2024), "Some.Show.2024.1080p", "it does not say that it is a series"),
+            (item(M, "Some Film", 2024), "Some.Film.2024.epub", "it is a book"),
+            (item(M, "Some Film", 2024), "Some.Film.2024.mp3", "it is sound only"),
+            (item(E, "Dune"), "Dune.mkv", "it is a video"),
             (item(S, "Some Show", None, "S02"), "Some.Show.S02E05.1080p", "it is one episode (S02E05), not the season"),
             (item(E, "The Quiet Pier - Jane Example"), "The Quiet Pier - Otto Sample", "it is by Otto Sample, not Jane Example"),
             (item(C, "Lanternjaw #4"), "Lanternjaw #5 [CBZ]", "it is another issue"),

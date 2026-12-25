@@ -1246,7 +1246,7 @@ class ReviewGrabTests(HookCase):
         item = self.taken(request_id)
         # A search a person ran stored a release.
         self.store.put(TorrentSearch(
-            media_item_id=item.id, result_count=1,
+            media_item_id=item.id, result_count=1, best_match_title="Some.Film.1999.1080p",
             prowlarr_results=[{"title": "Some.Film.1999.1080p", "magnet_url": "magnet:?xt=urn:btih:abc"}],
         ))
         add_release = mock.AsyncMock()
