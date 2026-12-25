@@ -17,9 +17,10 @@ import test_sources as sources
 from vettarr import actions, ingest, pipeline, search_jobs
 from vettarr.bot import handlers
 from vettarr.checker import gather
-from vettarr.checker.policy import act, evaluate, unread_torrent
+from vettarr.checker.policy import act, evaluate, unread_reason, unread_torrent
 from vettarr.config.schema import Policy
 from vettarr.models import ItemStatus, MediaItem, MediaType, Recommendation
+from vettarr.searcher import search_service
 from vettarr.searcher.prowlarr_client import SearchResult
 from vettarr.web import cards
 
@@ -92,6 +93,36 @@ class UnreadCase(test_actions.ActionTestCase):
         # A row shows `failed`, else the lead reason; the card and the panel show both.
         self.assertIn(WHY, card.failed or card.lead.text)
         self.assertEqual(" ".join([card.failed or "", *(r.text for r in card.reasons)]).count(WHY), 1)
+
+
+class NoTitleTests(UnreadCase):
+    def test_every_place_says_what_a_person_can_do_with_it(self) -> None:
+        """Its name could not be read either: there is no title to approve, and no format to teach."""
+        item = test_actions.make_item(
+            self.store, 1, title=None, raw_text="https://tracker-a.example/details.php?id=1",
+            media_type=MediaType.UNKNOWN, status=ItemStatus.PENDING_REVIEW,
+            reasons=[unread_reason("it holds too many entries").to_json()],
+        )
+        card = cards.Card(item)
+        self.assertFalse(card.can_approve)
+        self.assertTrue(card.can_reject)
+        result = self.run_(actions.approve(item.id))
+        self.assertFalse(result.ok)
+        for said in (card.failed, self.bot_says(item), result.message):
+            self.assertIn(actions.NO_TITLE_UNREAD, said)
+
+    def test_the_link_with_a_title_reads_the_same_torrent_and_the_title_alone_does_not(self) -> None:
+        """Why the advice is to send the title without the link."""
+        link = "https://tracker-a.example/details.php?id=42"
+        film = {"results": [{"id": 9, "media_type": "movie", "title": "Some Film", "release_date": "2024-03-01"}]}
+        for text, title in ((f"Some Film 2024\n{link}", None), ("Some Film 2024", "Some Film")):
+            tmdb, _calls = sources.tmdb_answers({"/search/multi": film})
+            with self.subTest(text=text), sources.Harness() as h, tmdb, \
+                    mock.patch.object(search_service, "fetch_linked_torrent", mock.AsyncMock(
+                        return_value=SimpleNamespace(data=sources.torrent("x" * 5000)))), \
+                    mock.patch.object(ingest.bencode, "name_of", return_value=None), \
+                    mock.patch.object(ingest, "held_for_review", mock.AsyncMock()):
+                self.assertEqual(h.run("films", ingest.Incoming(sources.GROUP, 12, text)).title, title)
 
 
 class NeverDecidedTests(UnreadCase):

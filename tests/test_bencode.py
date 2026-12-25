@@ -266,6 +266,13 @@ class FileListTests(unittest.TestCase):
                 self.assert_files(both, torrent(name=plain, name_utf8=utf8, length=1))
                 self.assertIn("exe", gather.file_signals(both)["file_extensions"])
 
+    def test_an_old_encoding_that_names_another_title_is_a_second_name(self) -> None:
+        """Both end in "mkv", and only one of them is the title that was checked."""
+        utf8, plain = "Dune.2021.1080p.BluRay.mkv", b"Completely.Different.Film.2024.\xe9.mkv"
+        both = [utf8, plain.decode("utf-8", "replace")]
+        self.assert_files(both, torrent(name=plain, name_utf8=utf8, length=1))
+        self.assertEqual(sorted(bencode.names_and_size(torrent(name=plain, name_utf8=utf8, length=1))[0]), sorted(both))
+
     def test_a_name_that_is_all_extension_does_not_hide_one_that_has_it(self) -> None:
         """".exe" has no extension to a rule, "\\xff.exe" has."""
         for data in (

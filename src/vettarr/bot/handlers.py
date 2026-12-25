@@ -29,7 +29,7 @@ from vettarr.bot.keyboards import (
     review_keyboard,
     torrent_keyboard,
 )
-from vettarr.checker.policy import unread_torrent
+from vettarr.checker.policy import legacy_reasons, unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
@@ -133,15 +133,25 @@ _AUTO_LABELS = {
 def _auto_decision_line(item: MediaItem) -> str | None:
     """One line saying what the policy decided about this item, and why.
 
-    Or that nothing did, because its .torrent was not read.
+    Or that nothing did, because its .torrent was not read. What held the item
+    at the download came after the decision, and is what a person now answers.
     """
+    held = [
+        r.text for r in legacy_reasons(item.reasons, None)
+        if r.kind == delivery.REASON_KIND and item.status is ItemStatus.PENDING_REVIEW
+    ]
     unread = unread_torrent(item.reasons)
     if unread:
-        return f"\n\u26a0\ufe0f {_h(unread)}"
-    if item.auto_decision is None:
+        more = "; ".join(held) if actions.approvable(item) else actions.NO_TITLE_UNREAD
+        return f"\n\u26a0\ufe0f {_h(f'{unread} {more}'.strip())}"
+    decision, reasons = item.auto_decision, item.auto_reasons or []
+    if held:
+        reasons = held if decision in (None, AutoDecision.AUTO_APPROVE) else [*reasons, *held]
+        decision = AutoDecision.NEEDS_REVIEW
+    if decision is None:
         return None
-    label = _AUTO_LABELS.get(item.auto_decision, item.auto_decision.value)
-    reasons = "; ".join(words.reason(r) for r in item.auto_reasons or [])
+    label = _AUTO_LABELS.get(decision, decision.value)
+    reasons = "; ".join(words.reason(r) for r in reasons)
     return f"\n{label}" + (f"\n{_h(reasons)}" if reasons else "")
 
 
@@ -222,9 +232,9 @@ async def _send_review(chat_id: int, item: MediaItem) -> None:
     if is_flagged and item.error_message and item.error_message not in (item.auto_reasons or []):
         parts.append(f"\n\u26a0\ufe0f <b>Flagged:</b> {_h(words.reason(item.error_message))}")
 
-    # Where approving sends it, when that is not the download client.
+    # Where approving sends it, when that is not the download client. What held it is said above.
     going = delivery.where(item)
-    if going:
+    if going and _h(going) not in (auto_line or ""):
         parts.append(f"\n\U0001f4e6 <b>Delivery:</b> {_h(going)}")
 
     # Approving a direct add downloads what the post carried, not a search

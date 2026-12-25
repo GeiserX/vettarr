@@ -12,6 +12,7 @@ decides, and answers 409 when the item has moved since the page was drawn.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -403,6 +404,8 @@ class Card:
         unread = policy.unread_torrent(self.item.reasons)
         if unread and unread not in said and self.item.status in REVIEWABLE_STATUSES:
             said.insert(0, unread)
+            if not actions.approvable(self.item):
+                said.append(actions.NO_TITLE_UNREAD)
         return " ".join(said) or None
 
     @property
@@ -467,9 +470,11 @@ class Card:
     def guide_expected(self) -> bool:
         return self.media_type in (MediaType.MOVIE.value, MediaType.SERIES.value) and self.check is not None
 
-    @property
+    @functools.cached_property
     def best(self) -> dict[str, Any] | None:
-        return self.search if self.search and self.search.get("title") else None
+        found = self.search or {}
+        ours = search_service.still_best(found.get("title"), found.get("size"), self.item, self.check)
+        return self.search if ours else None
 
     # What the item offers. `actions` holds the same conditions and is the judge.
 
