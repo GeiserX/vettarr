@@ -303,11 +303,17 @@ def main(argv: list[str] | None = None) -> None:
     if raw[:1] == ["demo-seed"]:
         from vettarr.demo import main as demo_main
         raise SystemExit(demo_main(raw[1:]))
+    if raw[:1] == ["library-check"]:
+        from vettarr.library_check import main as library_main
+        raise SystemExit(library_main(raw[1:], _load_config))
     parser = argparse.ArgumentParser(prog="vettarr")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("config", help="check, import or print the config file (config --help)")
     commands.add_parser("web", help="hash the web password, or run the web UI alone (web --help)")
     commands.add_parser("demo-seed", help="fill the database with fake items for screenshots and UI work")
+    commands.add_parser(
+        "library-check", help="print which titles already in Jellyfin your rules would stop (library-check --help)",
+    )
     commands.add_parser(
         "rerun",
         help="re-decide items the policy sent to review without a flag, then exit",

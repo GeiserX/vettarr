@@ -71,7 +71,7 @@ The IMDb signals (`imdb.violence`, `imdb.nudity`, `imdb.profanity`, `imdb.fright
 ## What it does not do
 
 - **No download client but qBittorrent.** For Transmission, Deluge or anything else, deliver through Radarr, Sonarr or Seerr and let them hand the download over.
-- **No writes to a Jellyfin or Plex library.** Jellyfin is read only, to tell whether you already have a title.
+- **No writes to a Jellyfin or Plex library.** Jellyfin is read only, to tell whether you already have a title and to check the ones you have.
 - **No public tracker presets.** The example config has commented templates per tracker software (xbtit, NexusPHP, UNIT3D), never per tracker. Some trackers forbid automation, including thanking uploaders and keeping a session alive; both are off unless you turn them on. Read your tracker's rules first.
 - **No Telegram account management.** A userbot source logs in as your account. Telegram may limit accounts that automate too much.
 
@@ -85,8 +85,11 @@ vettarr config example           print config.example.yaml
 vettarr web hash-password        print the line for web.auth.password_hash
 vettarr web serve                run the web UI alone
 vettarr rerun                    re-decide what the policy held only for a setting
+vettarr library-check            print which titles already in Jellyfin your rules would stop
 vettarr demo-seed                fill an empty database with fake items
 ```
+
+Your rules guard the door, but the library was filled before you wrote them. `vettarr library-check --scope kids` checks the films and series already in Jellyfin against the rules for the kids. It prints what they would refuse, what they would ask you about, what nobody could check, and what is clear. It changes nothing. [What it checks](https://github.com/GeiserX/vettarr/blob/main/docs/CONFIG.md#library-check).
 
 `media-triage`, the command's old name, still runs the same program and says it has been renamed.
 
