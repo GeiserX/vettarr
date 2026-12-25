@@ -885,11 +885,14 @@ class BulkTests(PageCase):
             self.assertEqual(toast(self.send("approve"))["text"], "Would have queued 2 for download.")
 
     def test_what_was_left_out_is_said(self) -> None:
-        with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids[:1])):
-            self.assertEqual(
-                toast(self.send("approve"))["text"],
-                "Queued 1 for download. 1 was left as it is: already decided or being processed.",
-            )
+        for data, said in (
+            ({}, "1 left out: this page is out of date. Reload it and try again."),
+            ({"shown": [f"{item.id}:{actions.seen(item)}" for item in self.items]},
+             "1 was left as it is: already decided or being processed."),
+        ):
+            with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=self.ids[:1])):
+                resp = self.post("/bulk/approve", data={"ids": [str(i) for i in self.ids], **data}, headers=FROM_INBOX)
+                self.assertEqual(toast(resp)["text"], f"Queued 1 for download. {said}")
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=[])):
             self.assertEqual(toast(self.send("approve"))["kind"], "error")
 

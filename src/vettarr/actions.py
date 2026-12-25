@@ -255,7 +255,8 @@ async def _without_title(item_ids: list[int]) -> dict[int, str]:
 
 
 CARD_CHANGED = "This item has changed. Look at it again before you approve it."
-#: What `approve` takes for "nobody was shown a card that is kept".
+
+
 def seen(item: MediaItem) -> str:
     """A short stamp of what a card says of the item, which its Approve button carries.
 
@@ -307,7 +308,7 @@ async def approve_many(
     Never one the policy rejected: overruling it is a decision about that one item (`approve`).
     One that waits for data only when it is in `waiting`: the ids the person
     was told are approved without that data. ``shown`` is the ``seen``
-    stamp each was drawn with: one that says something else since is left. So is one
+    stamp each was drawn with: one that says something else since, or has none, is left. So is one
     episode that would order its whole series: its own card says that, a row does not.
     """
     ids = [int(i) for i in item_ids]
@@ -318,11 +319,11 @@ async def approve_many(
     if not ids:
         return []
     async with async_session() as session:
-        if shown:
+        if shown is not None:
             now = (await session.execute(
                 select(MediaItem).where(MediaItem.id.in_(ids)).order_by(MediaItem.id).with_for_update()
             )).scalars().all()
-            ids = [item.id for item in now if shown.get(item.id, seen(item)) == seen(item)]
+            ids = [item.id for item in now if shown.get(item.id) == seen(item)]
         rows = (await session.execute(_approve_statement(ids, overrule=False).where(MediaItem.signals[META_EPISODE].as_string().is_(None), or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
         )))).all()
@@ -475,9 +476,7 @@ async def search(
             releases = list(ts.prowlarr_results or []) if ts is not None else []
     except BaseException as exc:
         # Nothing else takes the item out of the claim before a restart. Shielded: a cancelled request ends here too.
-        await asyncio.shield(_put_back(
-            item_id, before, error_before, MediaItem.status == ItemStatus.SEARCHING, MediaItem.error_message == op,
-        ))
+        await asyncio.shield(_let_go(item_id, op, before, error_before))
         if not isinstance(exc, Exception):
             raise
         log.exception("What the search for item %d found could not be stored", item_id)
@@ -603,10 +602,7 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
                 await session.commit()
     except BaseException as exc:
         # Nothing else takes the item out of the claim before a restart. Shielded: a cancelled request ends here too.
-        await asyncio.shield(_put_back(
-            item_id, ItemStatus.ERROR, PICK_UNKNOWN,
-            MediaItem.status == ItemStatus.SEARCHING, MediaItem.error_message == OP_MANUAL_DOWNLOAD,
-        ))
+        await asyncio.shield(_let_go(item_id, OP_MANUAL_DOWNLOAD, ItemStatus.ERROR, PICK_UNKNOWN))
         if not isinstance(exc, Exception):
             raise
         log.exception("The release picked for item %d could not be added", item_id)
@@ -725,6 +721,17 @@ async def _put_back(item_id: int, status: ItemStatus, error_message: str | None,
             .values(status=status, error_message=error_message)
         )
         await session.commit()
+
+
+async def _let_go(item_id: int, op: str, status: ItemStatus, error_message: str | None) -> None:
+    """Take an item out of a claim whose work broke off. Never raises: the hourly pass tries again."""
+    from vettarr import pipeline
+
+    try:
+        await _put_back(item_id, status, error_message, MediaItem.status == ItemStatus.SEARCHING, MediaItem.error_message == op)
+    except Exception:
+        log.exception("Item %d could not be put back; the next re-check does", item_id)
+        pipeline.give_back_later(item_id, status, error_message, held=(ItemStatus.SEARCHING, op))
 
 
 async def rerun(item_id: int) -> ActionResult:

@@ -48,7 +48,9 @@ WRONG_HOSTS = (
     "https://evil.example/?u=themoviedb.org/movie/%d", "https://evil.example/#themoviedb.org/movie/%d",
     "https://evil.example/a,themoviedb.org/movie/%d", "evil.example?u=themoviedb.org/movie/%d",
     "https://evil.example/?url=https://www.themoviedb.org/movie/%d", "https://evil.example/https://themoviedb.org/movie/%d",
-    "evil.example/a,https://themoviedb.org/movie/%d", "evil.example#themoviedb.org/movie/%d",
+    "evil.example#themoviedb.org/movie/%d", "https://web.archive.org/web/2025/https://themoviedb.org/movie/%d",
+    "redirect.example/?u=https://themoviedb.org/movie/%d", "redirect.example/https://themoviedb.org/movie/%d",
+    "https://evil.example/a:https://themoviedb.org/movie/%d",
 )
 FILM_LINK = f"https://www.themoviedb.org/movie/{NAMED}-harbour-light"
 SHOW_LINK = f"https://www.themoviedb.org/tv/{SHOW}"
@@ -604,6 +606,8 @@ class WrongHostTests(unittest.TestCase):
             f"IMDb/TMDB:https://themoviedb.org/movie/{NAMED}", f"<https://other.example/x><https://themoviedb.org/movie/{NAMED}>",
             f"[Other](https://other.example/x)[TMDB](https://www.themoviedb.org/movie/{NAMED})",
             f"Harbour Light\nhttp://themoviedb.org/movie/{NAMED}?language=en",
+            *(f"https://other.example/x{sep}https://themoviedb.org/movie/{NAMED}" for sep in (",", ";", ")(")),
+            *(f"{lead}https://themoviedb.org/movie/{NAMED}" for lead in ("8.5/10:", "#movie:", "Seen?", "tmdb/imdb:")),
         ):
             with self.subTest(text=text):
                 self.assertEqual(ingest._id_link(text), ("movie", str(NAMED)))

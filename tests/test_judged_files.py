@@ -182,6 +182,17 @@ class LinkTests(JudgedCase):
         self.assertTrue(any("were not checked" in r for r in self.held_reasons(item)), item.reasons)
         self.assertNotIn("_torrent_hash", item.signals)
 
+    def test_a_refused_certificate_is_a_person_s_at_once(self) -> None:
+        tracker = SimpleNamespace(
+            name="tracker-a", outage=lambda: None, session=SimpleNamespace(certificate="self-signed certificate"))
+        item = self.approved()
+        self.linked = None
+        with mock.patch.object(search_service, "_trackers", [tracker]):
+            self.turn()
+        self.search.assert_not_awaited()
+        self.assert_held(item, "certificate of")
+        self.assertEqual((item.retry_count, item.retry_after), (None, None))
+
     def test_a_tracker_known_to_be_down_uses_up_no_try(self) -> None:
         tracker = SimpleNamespace(name="tracker-a", outage=lambda: 120.0, session=None)
         item = self.approved()
@@ -370,6 +381,32 @@ class OwnTorrentTests(JudgedCase):
         ingest._save_torrent(1, LOADED)
         self.turn()
         self.assert_held(item, "exe")
+
+    def test_a_file_put_in_its_place_is_added_once_a_person_saw_that_one(self) -> None:
+        item = self.posted(CLEAN)
+        ingest._save_torrent(1, LOADED)
+        self.turn()
+        self.assert_held(item, "exe", torrent_info_hash(LOADED)[:16])
+        ingest._save_torrent(1, OTHER_LOADED)
+        self.approve(item)
+        self.qbt.add_torrent_file.assert_not_awaited()
+        self.assertEqual(item.status, ItemStatus.PENDING_REVIEW)
+        self.approve(item)
+        self.assertEqual(self.file_added(), OTHER_LOADED)
+
+    def test_an_item_with_no_title_is_judged_by_its_files_and_not_by_that(self) -> None:
+        item = self.posted(CLEAN)
+        item.signals = {**item.signals, "_no_title": True}
+        ingest._save_torrent(1, OTHER_CLEAN)
+        self.turn()
+        self.assertEqual(self.file_added(), OTHER_CLEAN)
+
+    def test_file_rules_are_none_where_the_type_reads_no_rules(self) -> None:
+        item = self.posted(CLEAN)
+        for mode, rules in ("rules", ["no-exe"]), ("always", []), ("never", []):
+            with self.subTest(mode=mode):
+                self.use(policy(NO_EXE, mode=mode))
+                self.assertEqual(gather.file_rules(item, self.config), rules)
 
     def test_a_magnet_of_another_torrent_does_not_stand_in_for_the_file(self) -> None:
         for magnet, status in (

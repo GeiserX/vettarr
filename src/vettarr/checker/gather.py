@@ -845,12 +845,12 @@ async def _search_signals(
     links = list(getattr(item, "external_links", None) or [])
     if ingest.direct_add_of(item, cfg) or providers.linked_torrent(cfg.providers, links) is not None:
         return gap(missing("the post's own torrent is what downloads, and no search describes it"))
+    if (identity(tmdb, item) or {}).get("ok") is False:
+        # As the worker: never by a match the policy doubts.
+        asked = replace(asked, tmdb_id=None, imdb_id=None, tmdb_title=None, tmdb_original_title=None)
     stored = await _latest_search(session, item.id) if stored_search else None
     if stored is not None and _still_new(stored) and (stored.best_match_title or stored.prowlarr_results):
-        # As the worker judges a release: by the size too, and never by a match the policy doubts.
-        doubted = (identity(tmdb, item) or {}).get("ok") is False
-        ours = replace(asked, tmdb_title=None, tmdb_original_title=None) if doubted else asked
-        if _doubt(stored.best_match_title, stored.best_match_size, ours) is not None:
+        if _doubt(stored.best_match_title, stored.best_match_size, asked) is not None:
             return none_fits
         seeders, size = stored.best_match_seeders, stored.best_match_size
     else:
@@ -961,6 +961,8 @@ def file_rules(item: Any, cfg: Any) -> list[str]:
     if not isinstance(signals, Mapping) or not _TORRENT_SIGNALS & signals.keys():
         return []
     scope = applying_scope(cfg.policy, signals)
+    if cfg.policy.type_policy(_media_type(item), scope).mode != "rules":
+        return []
     return [
         rule.id for rule in applicable_rules(cfg.policy, _media_type(item), scope)
         if any(leaf.check in _TORRENT_SIGNALS for leaf in rule.leaves())

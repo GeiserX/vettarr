@@ -252,6 +252,28 @@ class SameWorkTests(unittest.TestCase):
         self.both_ways(self.let_through, [
             (media_item(name, M), both[0]) for name in ("Dino", "海岸の物語", "Lumo 海岸の物語", "Lumo 2 架空の灯台", "架空の灯台 2")])
 
+    def test_one_episode_with_no_season_is_not_the_series(self) -> None:
+        def show(text: str, season: str | None = None):
+            item = media_item("Harbor Watch", S, season=season)
+            item.raw_text = text
+            return item
+
+        lone, series = show("[Kite] Harbor Watch - 05 [1080p].mkv"), show("Harbor Watch")
+        work = pipeline._stored_work(S, lone.title, None, None, lone.raw_text, None, None, None, False)
+        self.assertEqual((work.pieces, work.episodes), (frozenset({(None, 5)}), None))
+        whole = pipeline._stored_work(S, series.title, None, None, series.raw_text, None, None, None, False)
+        self.assertFalse(pipeline.all_of_it(whole, work))
+        self.both_ways(self.held, [(lone, series), (lone, show("[Kite] Harbor Watch - 05 [720p].mkv"))])
+        self.both_ways(self.let_through, [
+            (lone, show("[Kite] Harbor Watch - 06 [1080p].mkv")),
+            (show("Harbor Watch S02E05 1080p", "S02"), show("Harbor Watch S02E06 1080p", "S02")),
+        ])
+        self.both_ways(self.held, [
+            (show("Harbor Watch S02E05 1080p", "S02"), show("Harbor Watch S02E05 720p", "S02")),
+            (show("Harbor Watch S02E05-E07 1080p", "S02"), show("Harbor Watch S02E06 1080p", "S02")),
+            (show("Harbor Watch S02E05 1080p", "S02"), show("Harbor Watch S02 1080p", "S02")),
+        ])
+
     def test_a_number_or_an_article_is_not_a_name_two_scripts_share(self) -> None:
         self.both_ways(self.let_through, [(media_item(a, M), media_item(b, M)) for a, b in (
             ("Movie 2", "Кино 2"), ("Film 3", "映画 3"), ("A (日本語)", "A (한국어)"), ("The (海岸)", "The (등대)"))])

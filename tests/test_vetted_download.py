@@ -368,6 +368,23 @@ class SearchChoiceTests(WorkerCase):
         self.approve(item)
         self.assert_held(item, "Some.Film.2024.1080p", "only 2 MB")
 
+    def test_the_rules_search_by_no_match_they_doubt_as_the_worker_does(self) -> None:
+        """An id lends the search another title's releases, and the rule read the seeders of one of those."""
+        from vettarr.checker.tmdb_client import TMDBResult
+
+        item, asked = self.film(), []
+
+        async def searched(what, _cfg=None):
+            asked.append((what.tmdb_id, what.imdb_id, what.tmdb_title, what.tmdb_original_title))
+            return SearchResult(results=[hit("Some.Film.2024.1080p")])
+
+        for title, given in ("Another Work", (None,) * 4), ("Some Film", (7, "tt0000007", "Some Film", "Some Film")):
+            match = TMDBResult(tmdb_id=7, imdb_id="tt0000007", title=title, original_title=title, year=2024)
+            gather.forget_kept()
+            with self.subTest(title=title), mock.patch.object(search_service, "search_for", searched):
+                out = run(gather._search_signals(None, item, match, {"seeders"}, CONFIG, stored_search=False))
+                self.assertEqual((asked.pop(), out), (given, {"seeders": 5}))
+
     def test_nothing_that_fits_goes_to_a_person_with_every_release(self) -> None:
         names = [f"Some.Other.Film.{n}.2019.1080p" for n in range(1, 13)]
         self.search.return_value = SearchResult(results=[hit(n) for n in names])

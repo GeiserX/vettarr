@@ -49,7 +49,7 @@ from sqlalchemy.sql.elements import (
 )
 from sqlalchemy.sql.schema import Column
 
-from vettarr import actions, review
+from vettarr import actions, pipeline, review
 from vettarr.config import runtime
 from vettarr.config.schema import Config
 from vettarr.models import (
@@ -584,6 +584,20 @@ class SearchTests(ActionTestCase):
                         with self.assertRaises(asyncio.CancelledError):
                             self.run_(actions.search(1))
                 self.assertEqual((item.status, item.error_message), (ItemStatus.ERROR, "as before"))
+
+    def test_one_that_cannot_be_put_back_is_by_the_next_recheck(self) -> None:
+        """The database went away with it: the error of the way back hid the first one, and the item stayed "searching"."""
+        item = make_item(self.store, 1, status=ItemStatus.ERROR, error_message="as before", reviewed_at=T0)
+        with (
+            mock.patch.object(search_service, "store_search", mock.Mock(side_effect=ValueError("no room"))),
+            mock.patch.object(actions, "_put_back", mock.AsyncMock(side_effect=ConnectionError("away"))),
+        ):
+            result = self.run_(actions.search(1))
+        self.assertEqual((result.status, result.message), (actions.Status.FAILED, actions.SEARCH_NOT_STORED))
+        self.assertEqual(item.status, ItemStatus.SEARCHING)
+        with mock.patch.object(pipeline, "async_session", self.store.session):
+            self.run_(pipeline._give_back(*pipeline._unreleased))
+        self.assertEqual((item.status, item.error_message, pipeline._unreleased), (ItemStatus.ERROR, "as before", {}))
 
     def test_a_search_that_did_not_complete_stores_nothing(self) -> None:
         """An empty row stored for an outage became the item's latest search:

@@ -690,6 +690,13 @@ def _claimed(item_id: int):
     )
 
 
+async def _end(session: Any, item: Any, **values: Any) -> None:
+    """Write the end of the approval the worker holds. ``ClaimLost`` when somebody decided meanwhile: then nothing is told."""
+    moved = await session.execute(_claimed(item.id).values(**values, **retry.CLEARED).returning(MediaItem.id))
+    if moved.scalar_one_or_none() is None:
+        raise retry.ClaimLost(f"item {item.id}")
+
+
 def _emit(kind: str, item: Any, target: str, **payload: Any) -> None:
     events.emit(
         kind, item.id, title=getattr(item, "title", None),
@@ -726,9 +733,7 @@ async def _no_target(item: Any, why: str) -> str:
         "decided), then approve the item again"
     )
     async with async_session() as session:
-        await session.execute(_claimed(item.id).values(
-            status=ItemStatus.ERROR, error_message=message, **retry.CLEARED,
-        ))
+        await _end(session, item, status=ItemStatus.ERROR, error_message=message)
         await session.commit()
     _emit(events.DELIVERY_FAILED, item, NONE, reason=why)
     _emit(events.NEEDS_YOU, item, NONE, reasons=[message])
@@ -741,12 +746,8 @@ async def _not_delivered(item: Any) -> str:
     why = f"not delivered: deliver says none for {name}"
     async with async_session() as session:
         row = await session.get(MediaItem, item.id)
-        await session.execute(
-            _claimed(item.id).values(
-                status=ItemStatus.COMPLETED, error_message=None, reasons=_with_reasons(row, [why]),
-                **retry.CLEARED,
-            )
-        )
+        await _end(
+            session, item, status=ItemStatus.COMPLETED, error_message=None, reasons=_with_reasons(row, [why]))
         await session.commit()
     # The post's own torrent is not needed: nothing is added anywhere.
     ingest.forget_torrent(item.id)
@@ -760,9 +761,7 @@ async def _failed(item: Any, target: str, problem: str, **values: Any) -> str:
     # The download client's path asks Prowlarr and the trackers too, and the problem names which it was.
     message = f"{'Download' if target == QBITTORRENT else f'{LABELS[target]} delivery'} failed: {problem}"
     async with async_session() as session:
-        await session.execute(_claimed(item.id).values(
-            status=ItemStatus.ERROR, error_message=message, **retry.CLEARED, **values,
-        ))
+        await _end(session, item, status=ItemStatus.ERROR, error_message=message, **values)
         await forget_marks(session, [item.id])
         await session.commit()
     _emit(events.DELIVERY_FAILED, item, target, reason=problem)

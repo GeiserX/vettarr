@@ -26,6 +26,7 @@ from vettarr.checker.gather import (
 from vettarr.checker.imdb_client import ParentsGuide, fetch_parents_guide
 from vettarr.checker.policy import (
     APPROVE,
+    META_COPY_SINCE,
     META_DUPLICATE,
     META_FILM_OR_SERIES,
     META_IDENTITY,
@@ -272,12 +273,25 @@ class Work:
         return frozenset(range(min(span), max(span) + 1) if named else column) or None
 
     @functools.cached_property
+    def _named(self) -> list:
+        return [releases._seasons(releases._ascii_dashes(line)) for line in self.text.splitlines()]
+
+    @functools.cached_property
+    def pieces(self) -> frozenset[tuple[int | None, int]] | None:
+        """The single episodes it is, each with its season or None ("Show - 05"). None when it names one nobody can read."""
+        found: set[tuple[int | None, int]] = {e for r in self._named for e in r.episodes}
+        # An item's text starts with its title.
+        lone = releases.one_episode(self.title, self.text.partition("\n")[2] or self.text) if self.text else None
+        if not found and lone and lone.startswith("E"):
+            found.add((min(delivery.seasons_of(self.season) or [None]), int(lone[1:])))
+        if not found and any(r.piece for r in self._named):
+            return None
+        return frozenset(found)
+
+    @functools.cached_property
     def episodes(self) -> frozenset[tuple[int, int]] | None:
         """The single episodes its text names, or None for one of a season nobody knows."""
-        read = [releases._seasons(releases._ascii_dashes(line)) for line in self.text.splitlines()]
-        if any(r.piece and not r.episodes for r in read):
-            return None
-        return frozenset(e for r in read for e in r.episodes)
+        return None if self.pieces is None or any(season is None for season, _ in self.pieces) else self.pieces
 
     @functools.cached_property
     def squeezed(self) -> str:
@@ -374,6 +388,13 @@ def _years_apart(a: Work, b: Work) -> bool:
         x.years - {int(y) for y in _YEAR.findall(other.title) if x.from_client} for x, other in ((a, b), (b, a)))
 
 
+def _other_episodes(a: Work, b: Work) -> bool:
+    """Whether each is single episodes and nothing more, and none of them may be in both."""
+    if not a.pieces or not b.pieces or any(r.whole for work in (a, b) for r in work._named):
+        return False
+    return all(n != m or (s is not None and t is not None and s != t) for s, n in a.pieces for t, m in b.pieces)
+
+
 def same_work(ours: Work, theirs: Work) -> bool:
     """Whether `theirs` may be a copy of `ours`. Every duplicate check asks this.
 
@@ -389,7 +410,9 @@ def same_work(ours: Work, theirs: Work) -> bool:
     same_id = ours.tmdb_id is not None and ours.tmdb_id == theirs.tmdb_id
     if not (same_id or titles_match(dated, theirs.title, media_type) or _named_alike(ours, theirs)):
         return False
-    if media_type == MediaType.SERIES and ours.seasons and theirs.seasons and not ours.seasons & theirs.seasons:
+    if media_type == MediaType.SERIES and (
+        (ours.seasons and theirs.seasons and not ours.seasons & theirs.seasons) or _other_episodes(ours, theirs)
+    ):
         return False
     if same_id:
         return True
@@ -823,10 +846,11 @@ async def copy_of_waiting(session, item: MediaItem) -> tuple[str, str] | None:
     A copy is what every duplicate check calls one. Not for a person who
     approved the item with a settled copy in sight: they want both.
     """
-    known = (item.signals or {}).get(META_DUPLICATE)
-    if not _comparable(item) or (
-        known and known != CONCURRENT_DUPLICATE and delivery._approved_by_a_person(item)
-    ):
+    signals = item.signals or {}
+    known, since = signals.get(META_DUPLICATE), signals.get(META_COPY_SINCE)
+    in_sight = known and known != CONCURRENT_DUPLICATE and (
+        since is None or item.reviewed_at > datetime.fromisoformat(since))
+    if not _comparable(item) or (in_sight and delivery._approved_by_a_person(item)):
         return None
     check = (
         await session.execute(select(ContentCheck).where(ContentCheck.media_item_id == item.id))
@@ -866,22 +890,24 @@ async def ask_or_leave(session, due: list[MediaItem]) -> tuple[int, Callable[[],
     """
     now, asked = _now(), 0
     held: list[tuple[MediaItem, Verdict]] = []
-    left: list[tuple[MediaItem, str]] = []
+    left: list[tuple[MediaItem, str, bool]] = []
     for media_type in sorted({item.media_type for item in due if _comparable(item)}, key=list(MediaType).index):
         await _approve_alone(session, media_type)
     for item in due:
         copy = await copy_of_waiting(session, item)
         if copy is None:
             if not delivery._approved_by_a_person(item) and META_DUPLICATE in (item.signals or {}):
-                item.signals = {k: v for k, v in item.signals.items() if k != META_DUPLICATE}
+                item.signals = {k: v for k, v in item.signals.items() if k not in (META_DUPLICATE, META_COPY_SINCE)}
             item.status, item.error_message, item.retry_after = ItemStatus.APPROVED, None, None
             asked += 1
             continue
         title, what = copy
         settled = f"Already approved in vettarr: {title}"
-        # A person who approves it from here on has seen that there is a copy.
         first = (item.signals or {}).get(META_DUPLICATE) != settled
         signals = {**(item.signals or {}), META_DUPLICATE: settled}
+        if first:
+            # A person who approves it from here on has seen that there is a copy. One who did before has not.
+            signals[META_COPY_SINCE] = now.isoformat()
         if what == _PART:
             verdict = _judge(item, signals, now)
             values = {**outcome_values(verdict, now, duplicate_of=settled), **retry.CLEARED}
@@ -895,17 +921,17 @@ async def ask_or_leave(session, due: list[MediaItem]) -> tuple[int, Callable[[],
             )
             values |= {"error_message": f"{why[0].upper()}{why[1:]}", "signals": signals}
             if first or last:
-                left.append((item, why))
+                left.append((item, why, last and what != _HERE))
         for column, value in values.items():
             setattr(item, column, value)
 
     async def tell() -> None:
-        for item, why in left:
-            # `retrying` keeps it from the reviewers: nothing failed, and nobody has to do anything.
+        for item, why, over in left:
+            # `retrying` keeps it from the reviewers: nobody has to do anything while it goes on, or once the copy is here.
             events.emit(
                 events.DELIVERY_FAILED, item.id, title=item.title, media_type=item.media_type.value,
                 target=delivery.request_kind(item.origin_key) or delivery.QBITTORRENT,
-                reason=why, retrying=True, no_release=True,
+                reason=why, retrying=not over, no_release=True,
             )
         for item, verdict in held:
             emit_decision(item, verdict)
@@ -1299,6 +1325,7 @@ async def _claim_waiting_item(session, item_id: int) -> MediaItem | None:
 
 async def _release_waiting_item(
     item_id: int, status: ItemStatus = ItemStatus.AWAITING_DATA, error_message: str | None = None,
+    held: tuple[ItemStatus, str] = (ItemStatus.CHECKING, OP_RECHECK),
 ) -> None:
     """Put a claim back after a failed re-check, if it is still ours."""
     async with async_session() as session:
@@ -1306,8 +1333,8 @@ async def _release_waiting_item(
             update(MediaItem)
             .where(
                 MediaItem.id == item_id,
-                MediaItem.status == ItemStatus.CHECKING,
-                MediaItem.error_message == OP_RECHECK,
+                MediaItem.status == held[0],
+                MediaItem.error_message == held[1],
             )
             .values(status=status, error_message=error_message)
         )
@@ -1316,13 +1343,13 @@ async def _release_waiting_item(
 
 _WAITING = (ItemStatus.AWAITING_DATA, None)
 # Claims that could not be put back because the database did not answer, and
-# the status and the message each is put back with.
-_unreleased: dict[int, tuple[ItemStatus, str | None]] = {}
+# the status and the message each is put back with, and is held by when another action took it.
+_unreleased: dict[int, tuple] = {}
 
 
-def give_back_later(item_id: int, status: ItemStatus, error_message: str | None) -> None:
+def give_back_later(item_id: int, status: ItemStatus, error_message: str | None, **held) -> None:
     """The next re-check puts this claim back to where it was before it starts."""
-    _unreleased[item_id] = (status, error_message)
+    _unreleased[item_id] = (status, error_message, *held.values())
 
 
 async def _give_back(*item_ids: int) -> None:

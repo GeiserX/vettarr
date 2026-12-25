@@ -575,7 +575,7 @@ class SameSearchAsTheDownloadTests(GatherCase):
         found = SimpleNamespace(error=None, results=[SimpleNamespace(title="Some.Film.2024.1080p", seeders=7, size=3 * 1024 ** 3)])
         search = mock.AsyncMock(return_value=found)
         cfg = without(policy_fixture.config(), "prowlarr")
-        tmdb = TMDBResult(tmdb_id=99, imdb_id="tt99", title="Una Pelicula")
+        tmdb = TMDBResult(tmdb_id=99, imdb_id="tt99", title="Una Pelicula", original_title="Some Film", year=2024)
         with mock.patch.object(search_service, "search_for", search):
             out = costly({"seeders", "size_gb"}, cfg=cfg, tmdb=tmdb, size_known=False)
         self.assertEqual(out, {"seeders": 7, "size_gb": 3.0})

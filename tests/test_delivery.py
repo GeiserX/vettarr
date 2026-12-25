@@ -714,6 +714,19 @@ class DownloadClientPathTests(DeliveryCase):
         )
 
 
+    def test_a_failure_the_item_no_longer_waits_for_is_told_to_nobody(self) -> None:
+        """A person rejected it while qBittorrent was asked: the rejection stands, and no "failed" is sent."""
+        item, ref = self.claimed()
+
+        async def rejected_meanwhile(_ref):
+            item.status, item.error_message = ItemStatus.REJECTED, None
+            raise retry.HandoverError("no room", again=False)
+
+        self.search_and_download.side_effect = rejected_meanwhile
+        self.work(ref)
+        self.assertEqual((item.status, item.error_message, drain()), (ItemStatus.REJECTED, None, []))
+
+
 class NotDeliveredTests(DeliveryCase):
     DELIVER = {"movie": "none"}
 

@@ -633,8 +633,12 @@ class ChosenTests(SetMatchCase):
             await actions.set_match(item_id, str(RIGHT))
         shown[looked] = actions.seen(await self.row(looked))
         done = await actions.approve_many([changed, looked, plain, unsaid], shown=shown)
-        self.assertEqual(sorted(done), sorted([looked, plain, unsaid]))
-        self.assertEqual((await self.row(changed)).status, S.PENDING_REVIEW)
+        self.assertEqual(sorted(done), sorted([looked, plain]))
+        # A page from before an update sends no stamp: nobody knows what its row said.
+        for item_id in (changed, unsaid):
+            self.assertEqual((await self.row(item_id)).status, S.PENDING_REVIEW)
+        self.assertEqual(await actions.approve_many([unsaid], shown={}), [])
+        self.assertEqual(await actions.approve_many([unsaid]), [unsaid])
 
     async def test_several_at_once_leave_an_episode_that_would_order_its_series(self) -> None:
         self.use(config(auto="shadow"))

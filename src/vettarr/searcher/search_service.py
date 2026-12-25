@@ -862,9 +862,12 @@ async def own_torrent_doubt(item: ItemRef, row: MediaItem, data: bytes | None, m
         if (known and known == _magnet_info_hash(magnet or "")) or not await _only_that_torrent(item, row):
             return None
         return await hold(item, _FILES_GONE)
-    against, files = await gather.judge_files(row, data, settings.config, seen=_seen(row))
-    if against:
-        return await hold(item, f"its .torrent is not the one that was checked, and {'; '.join(against)}. {_APPROVE_AGAIN}", files)
+    seen = _seen(row)
+    against, files = await gather.judge_files(row, data, settings.config, seen=seen)
+    which = (torrent_info_hash(data) or "none")[:16]
+    reason = f"{_HELD_REASON}its .torrent (hash {which}) is not the one that was checked, and {'; '.join(against)}. {_APPROVE_AGAIN}"
+    if against and reason not in (seen or []):
+        return await hold(item, reason, files)
     if files:
         await _keep_files(item, files)
     return None
@@ -944,7 +947,8 @@ def _not_handed_over(item: ItemRef) -> retry.HandoverError | None:
     refused = _certificate(linked.provider, client) if client is not None else None
     return retry.HandoverError(
         f"{key} did not hand over the torrent whose files were checked" + (f": {refused}" if refused else ""),
-        again=True, retry_after=wait, down=key if wait is not None else None, hold=_TAKE_ANOTHER,
+        # A certificate that is refused today is refused in an hour.
+        again=refused is None, retry_after=wait, down=key if wait is not None else None, hold=_TAKE_ANOTHER,
     )
 
 
@@ -1060,7 +1064,9 @@ async def search_and_download(item: ItemRef) -> str:
     if await _only_that_torrent(item, row):
         # The rules let the files of one torrent through, not of whatever a search finds.
         if silent := _not_handed_over(item):
-            raise silent
+            if silent.again:
+                raise silent
+            return await hold(item, f"{silent}. {silent.hold}")
         return await hold(item, _FILES_GONE)
 
     retry.not_while_down(_THE_SEARCH)

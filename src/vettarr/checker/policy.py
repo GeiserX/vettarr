@@ -135,6 +135,8 @@ SETTINGS_KINDS = frozenset({SETTING, SHADOW, TYPE})
 
 META_DUPLICATE = "_duplicate"
 META_IDENTITY = "_identity"
+#: When the daily search first found a copy (``META_DUPLICATE``) of an item that was approved without one.
+META_COPY_SINCE = "_copy_since"
 META_NO_TITLE = "_no_title"
 #: Why the .torrent this item downloads was not read, when it is over a limit.
 META_UNREAD = "_unread"

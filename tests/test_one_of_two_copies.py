@@ -434,6 +434,37 @@ class TwoCopiesTests(unittest.TestCase):
             with self.subTest(case):
                 asyncio.run(go(signals, expected))
 
+    def test_an_approval_from_before_the_copy_was_found_did_not_see_it(self) -> None:
+        """Day two asked for it, because day one had noted the copy on an item a person had approved."""
+        async def go():
+            a = await self.waiting(person=True)
+            b = await self.add(status=S.DOWNLOADING, reviewed_at=now())
+            for _ in range(3):
+                await self.day_later(a)
+                self.assertEqual(await self.statuses(a), [S.NO_MATCH])
+            # They approve it again, with the copy named on its page.
+            await self.write(a, reviewed_at=now(), retry_count=100, retry_after=now() - timedelta(seconds=1))
+            self.assertEqual(await delivery.ask_for_releases(), 1)
+            self.assertEqual(await self.statuses(a, b), [S.APPROVED, S.DOWNLOADING])
+
+        asyncio.run(go())
+
+    def test_a_copy_that_never_arrives_is_said_to_a_person_and_one_that_did_is_not(self) -> None:
+        async def go(copy, told):
+            a = await self.waiting(retry_count=100 * (retry.ASKS - 1))
+            b = await self.add(status=copy, reviewed_at=now())
+            events._drain(1000)
+            await delivery.ask_for_releases()
+            row = await self.row(a)
+            self.assertEqual((row.status, row.retry_after), (S.NO_MATCH, None))
+            self.assertEqual(self.asked_a_person(), told)
+            for item_id in (a, b):
+                await self.write(item_id, status=S.REJECTED)
+
+        for copy, told in (S.DOWNLOADING, True), (S.COMPLETED, False):
+            with self.subTest(copy=copy.value):
+                asyncio.run(go(copy, told))
+
 
 if __name__ == "__main__":
     unittest.main()

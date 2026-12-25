@@ -148,7 +148,13 @@ def _not_approved(
     untitled = sum(card.item.status in REVIEWABLE_STATUSES and not card.can_approve for card in left)
     waiting = sum(card.held == "wait" and card.can_approve and card.id not in confirmed for card in left)
     whole = sum(card.held == "episode" for card in left)
+    # Without a stamp nobody knows what the row said: the page is from before an update.
+    old = sum(
+        card.can_approve and card.id not in shown and (not card.held or (card.held == "wait" and card.id in confirmed))
+        for card in left)
     said = ""
+    if old:
+        said += f" {old} left out: this page is out of date. Reload it and try again."
     if changed:
         said += f" {len(changed)} left out: changed since this page was drawn. Look at it again."
     if waiting:
@@ -162,7 +168,7 @@ def _not_approved(
         said += f" {whole} left out: one episode that would order its whole series. Use Approve on the item itself."
     if untitled:
         said += f" {untitled} left out: no title to search for."
-    return said + _left_out(len(ids) - len(changed) - waiting - rejected - whole - untitled, len(done))
+    return said + _left_out(len(ids) - len(changed) - old - waiting - rejected - whole - untitled, len(done))
 
 
 @router.post("/bulk/approve", response_class=HTMLResponse)
