@@ -305,6 +305,43 @@ class DetailFieldTests(unittest.TestCase):
         self.assertEqual(result.certifications, {"US": "TV-MA"})
         self.assertIs(result.collection, False)
 
+    def test_a_film_s_ratings_are_trimmed_and_blank_ones_skipped(self) -> None:
+        """A blank rating says nothing, so it neither counts nor replaces one."""
+        payload = {**self.MOVIE, "release_dates": {"results": [
+            {"iso_3166_1": "ES", "release_dates": [
+                {"certification": "18 ", "type": 3, "release_date": "2024-06-07T00:00:00.000Z"},
+                {"certification": "  ", "type": 4, "release_date": "2024-05-20T00:00:00.000Z"}]},
+            {"iso_3166_1": "DE", "release_dates": [{"certification": " "}, {"certification": None}]},
+            {"iso_3166_1": "US", "release_dates": [{"certification": "\tPG-13\n"}]},
+        ]}}
+        result, _ = self._details(payload)
+        self.assertEqual(result.certifications, {"ES": "18", "US": "PG-13"})
+        self.assertEqual(result.released_on, "2024-05-20", "a release with no rating still counts")
+
+    def test_a_series_ratings_are_trimmed_and_blank_ones_skipped(self) -> None:
+        payload = {**self.SERIES, "content_ratings": {"results": [
+            {"iso_3166_1": "ES", "rating": " 18 "}, {"iso_3166_1": "ES", "rating": " "},
+            {"iso_3166_1": "DE", "rating": "  "}, {"iso_3166_1": "FR", "rating": None},
+            {"iso_3166_1": "US", "rating": "TV-MA "},
+        ]}}
+        result, _ = self._details(payload, series=True)
+        self.assertEqual(result.certifications, {"ES": "18", "US": "TV-MA"})
+
+    def test_a_padded_rating_meets_a_rule_on_it(self) -> None:
+        from vettarr.checker.gather import title_signals
+        from vettarr.checker.policy import check_rule
+        from vettarr.config.schema import Rule
+
+        film = {**self.MOVIE, "release_dates": {"results": [
+            {"iso_3166_1": "ES", "release_dates": [{"certification": "18 "}]}]}}
+        series = {**self.SERIES, "content_ratings": {"results": [{"iso_3166_1": "ES", "rating": "18 "}]}}
+        for payload, is_series in ((film, False), (series, True)):
+            for operator in ({"at_least": "ES:18"}, {"any_of": ["ES:18"]}):
+                with self.subTest(series=is_series, operator=operator):
+                    result, _ = self._details(payload, series=is_series)
+                    rule = Rule.model_validate({"id": "r", "check": "certification", "on_hit": "review", **operator})
+                    self.assertIs(check_rule(rule, title_signals(result)["certification"], {}, 0)[0], True)
+
     def test_a_film_is_released_on_its_first_viewable_date(self) -> None:
         """A festival premiere is not a release: nobody outside the festival saw it."""
         payload = {**self.MOVIE, "release_dates": {"results": [

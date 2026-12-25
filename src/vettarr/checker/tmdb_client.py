@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import unicodedata
@@ -10,11 +11,18 @@ import httpx
 
 from vettarr.config import settings
 from vettarr.models import MediaType
+from vettarr.searcher.tracker_guard import parse_retry_after
 
 log = logging.getLogger(__name__)
 
 _BASE = "https://api.themoviedb.org/3"
 _IMG_BASE = "https://image.tmdb.org/t/p"
+
+# A request that failed in passing gets one more attempt. Its pause and the
+# attempt itself together take no more than _RETRY_SECONDS.
+_RETRY_SECONDS = 3.0
+_RETRY_PAUSE = 0.5
+_PASSING_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 # How the TMDB record was found. A record found only after the year was
 # dropped is never trusted enough to approve by itself.
@@ -87,6 +95,9 @@ class TMDBResult:
     #: confirmed when that number is 1: "Suspiria" returns two films called
     #: Suspiria, and nothing in the post says which one it is.
     exact_title_hits: int = 0
+    #: The lookup got no usable answer: a timeout, a refused key, a rate limit
+    #: or a server error. An empty result without it is a real "no match".
+    lookup_failed: bool = False
 
 
 def _exact_title_hits(results: list, title: str, fields: tuple[str, str]) -> int:
@@ -125,6 +136,33 @@ def _year_of(date_text: object) -> int | None:
     return None
 
 
+def _rating(value: object) -> str:
+    """A rating without the spaces around it; "" when there is none."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _status_of(exc: httpx.HTTPError) -> int | None:
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def _retry_pause(exc: httpx.HTTPError) -> float | None:
+    """Seconds to wait before asking again, or None when asking again is no use."""
+    if isinstance(exc, httpx.TransportError):
+        return _RETRY_PAUSE
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in _PASSING_STATUSES:
+        return None
+    asked = parse_retry_after(exc.response.headers.get("Retry-After"))
+    pause = max(_RETRY_PAUSE, asked or 0.0)
+    return pause if pause < _RETRY_SECONDS else None
+
+
+@dataclass
+class _Lookup:
+    """One title lookup, however many requests it takes. It has one retry in all."""
+
+    retried: bool = False
+
+
 class TMDBClient:
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(timeout=15)
@@ -144,29 +182,62 @@ class TMDBClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def _get(self, path: str, params: dict, lookup: _Lookup | None = None) -> httpx.Response:
+        """A successful answer from TMDB, asking once more after a passing failure.
+
+        Raises the failure that stands otherwise. Never from inside an
+        ``except`` block: a chained error would carry the first one's address,
+        and with it the API key, into a logged traceback.
+        """
+        lookup = lookup or _Lookup()
+        try:
+            return await self._ask(path, params)
+        except httpx.HTTPError as exc:
+            failure = exc
+        pause = None if lookup.retried else _retry_pause(failure)
+        if pause is None:
+            raise failure
+        lookup.retried = True
+        try:
+            async with asyncio.timeout(_RETRY_SECONDS):
+                await asyncio.sleep(pause)
+                return await self._ask(path, params)
+        except TimeoutError:
+            pass
+        raise failure
+
+    async def _ask(self, path: str, params: dict) -> httpx.Response:
+        resp = await self._client.get(f"{_BASE}{path}", params=params)
+        resp.raise_for_status()
+        return resp
+
     async def search(self, title: str, year: int | None, media_type: MediaType) -> TMDBResult:
         result = TMDBResult()
+        lookup = _Lookup()
         try:
             if media_type == MediaType.SERIES:
-                tmdb_id, mode, exact_hits = await self._search_tv(title, year)
+                tmdb_id, mode, exact_hits = await self._search_tv(title, year, lookup)
                 if tmdb_id:
-                    result = await self._get_tv_details(tmdb_id)
+                    result = await self._get_tv_details(tmdb_id, lookup)
             else:
-                tmdb_id, mode, exact_hits = await self._search_movie(title, year)
+                tmdb_id, mode, exact_hits = await self._search_movie(title, year, lookup)
                 if tmdb_id:
-                    result = await self._get_movie_details(tmdb_id)
+                    result = await self._get_movie_details(tmdb_id, lookup)
             if result.tmdb_id:
                 result.match_mode = mode
                 result.exact_title_hits = exact_hits
         except httpx.HTTPError as exc:
             # Never the error's own text or a traceback: both carry the
             # request URL, and the URL carries the API key.
-            status = getattr(getattr(exc, "response", None), "status_code", None)
+            status = _status_of(exc)
+            # An unknown id is an answer; everything else is none.
+            result.lookup_failed = status != 404
             log.warning(
                 "TMDB search failed for '%s' (%s): %s", title, year,
                 f"HTTP {status}" if status else type(exc).__name__,
             )
         except Exception:
+            result.lookup_failed = True
             log.exception("TMDB search failed for '%s' (%s)", title, year)
         return result
 
@@ -186,22 +257,24 @@ class TMDBClient:
             result.exact_title_hits = 1
         except httpx.HTTPError as exc:
             # As in `search`: the error's own text carries the API key.
-            status = getattr(getattr(exc, "response", None), "status_code", None)
+            status = _status_of(exc)
+            # An unknown id is an answer; everything else is none.
+            result.lookup_failed = status != 404
             log.warning(
                 "TMDB lookup of id %s failed: %s", tmdb_id, f"HTTP {status}" if status else type(exc).__name__,
             )
         except Exception:
+            result.lookup_failed = True
             log.exception("TMDB lookup of id %s failed", tmdb_id)
         return result
 
     async def _search_movie(
-        self, title: str, year: int | None
+        self, title: str, year: int | None, lookup: _Lookup | None = None
     ) -> tuple[int | None, str, int]:
         params: dict = {"api_key": self._api_key, "query": title, "language": self._language}
         if year:
             params["year"] = year
-        resp = await self._client.get(f"{_BASE}/search/movie", params=params)
-        resp.raise_for_status()
+        resp = await self._get("/search/movie", params, lookup)
         results = resp.json().get("results", [])
         if results:
             return (
@@ -212,8 +285,7 @@ class TMDBClient:
         if not year:
             return None, MATCH_NONE, 0
         del params["year"]
-        resp = await self._client.get(f"{_BASE}/search/movie", params=params)
-        resp.raise_for_status()
+        resp = await self._get("/search/movie", params, lookup)
         results = resp.json().get("results", [])
         if not results:
             return None, MATCH_NONE, 0
@@ -224,13 +296,12 @@ class TMDBClient:
         )
 
     async def _search_tv(
-        self, title: str, year: int | None
+        self, title: str, year: int | None, lookup: _Lookup | None = None
     ) -> tuple[int | None, str, int]:
         params: dict = {"api_key": self._api_key, "query": title, "language": self._language}
         if year:
             params["first_air_date_year"] = year
-        resp = await self._client.get(f"{_BASE}/search/tv", params=params)
-        resp.raise_for_status()
+        resp = await self._get("/search/tv", params, lookup)
         results = resp.json().get("results", [])
         if results:
             return (
@@ -241,8 +312,7 @@ class TMDBClient:
         if not year:
             return None, MATCH_NONE, 0
         del params["first_air_date_year"]
-        resp = await self._client.get(f"{_BASE}/search/tv", params=params)
-        resp.raise_for_status()
+        resp = await self._get("/search/tv", params, lookup)
         results = resp.json().get("results", [])
         if not results:
             return None, MATCH_NONE, 0
@@ -252,14 +322,13 @@ class TMDBClient:
             _exact_title_hits(results, title, _TV_TITLE_FIELDS),
         )
 
-    async def _get_movie_details(self, tmdb_id: int) -> TMDBResult:
+    async def _get_movie_details(self, tmdb_id: int, lookup: _Lookup | None = None) -> TMDBResult:
         params = {
             "api_key": self._api_key,
             "language": self._language,
             "append_to_response": "keywords,release_dates,external_ids,credits",
         }
-        resp = await self._client.get(f"{_BASE}/movie/{tmdb_id}", params=params)
-        resp.raise_for_status()
+        resp = await self._get(f"/movie/{tmdb_id}", params, lookup)
         data = resp.json()
 
         genres = [g["name"] for g in data.get("genres", [])]
@@ -270,7 +339,7 @@ class TMDBClient:
         for rd in data.get("release_dates", {}).get("results", []):
             country = rd.get("iso_3166_1", "")
             for rel in rd.get("release_dates", []):
-                cert = rel.get("certification", "")
+                cert = _rating(rel.get("certification"))
                 if cert:
                     certs[country] = cert
                 day = _day_of(rel.get("release_date"))
@@ -314,14 +383,13 @@ class TMDBClient:
         resp.raise_for_status()
         return _int(resp.json().get("tvdb_id"))
 
-    async def _get_tv_details(self, tmdb_id: int) -> TMDBResult:
+    async def _get_tv_details(self, tmdb_id: int, lookup: _Lookup | None = None) -> TMDBResult:
         params = {
             "api_key": self._api_key,
             "language": self._language,
             "append_to_response": "keywords,content_ratings,external_ids,credits",
         }
-        resp = await self._client.get(f"{_BASE}/tv/{tmdb_id}", params=params)
-        resp.raise_for_status()
+        resp = await self._get(f"/tv/{tmdb_id}", params, lookup)
         data = resp.json()
 
         genres = [g["name"] for g in data.get("genres", [])]
@@ -330,7 +398,7 @@ class TMDBClient:
         certs: dict[str, str] = {}
         for cr in data.get("content_ratings", {}).get("results", []):
             country = cr.get("iso_3166_1", "")
-            rating = cr.get("rating", "")
+            rating = _rating(cr.get("rating"))
             if rating:
                 certs[country] = rating
 
