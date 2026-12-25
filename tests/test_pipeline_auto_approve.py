@@ -11,7 +11,6 @@ import logging
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest import mock
 
 from sqlalchemy.sql import Update

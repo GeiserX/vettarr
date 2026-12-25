@@ -830,13 +830,3 @@ class QBittorrentClient:
             return False
         log.info("Removed torrent %s from qBittorrent", torrent_hash)
         return True
-
-    async def list_active(self) -> list[dict]:
-        await self._login()
-        resp = await self._request(
-            "GET",
-            "/api/v2/torrents/info",
-            params={"filter": "downloading"},
-        )
-        resp.raise_for_status()
-        return resp.json()

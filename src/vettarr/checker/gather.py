@@ -588,27 +588,6 @@ def forget_kept() -> None:
     _kept.clear()
 
 
-def _torrent_files(data: bytes) -> list[str] | None:
-    """``torrent_files``, but a torrent over a limit raises ``bencode.TooLarge`` saying which."""
-    try:
-        meta = bencode.decode(data)
-    except bencode.TooLarge:
-        raise
-    except ValueError:
-        return None
-    # The file may be one a stranger posted: every shape is checked.
-    info = meta.get(b"info") if isinstance(meta, dict) else None
-    return bencode.file_names(info) if isinstance(info, dict) else None
-
-
-def torrent_files(data: bytes) -> list[str] | None:
-    """The file names a .torrent holds; None when it cannot be read."""
-    try:
-        return _torrent_files(data)
-    except bencode.TooLarge:
-        return None
-
-
 def _extension(name: str) -> str | None:
     stem, dot, ext = name.rpartition(".")
     return ext.lower() if dot and stem and 1 <= len(ext) <= 5 else None
@@ -901,9 +880,11 @@ def _read_before(item: Any) -> dict[str, Any] | None:
 
 async def _listed(data: bytes | None, which: str) -> dict[str, Any]:
     """The file signals of a torrent, and ``META_UNREAD`` when it is over a limit."""
+    from vettarr import ingest
+
     out: dict[str, Any] = {}
     try:
-        names = await asyncio.to_thread(_torrent_files, data) if data else None
+        names = (await asyncio.to_thread(ingest.read_torrent, data))[1] if data else None
     except bencode.TooLarge as exc:
         names, out[META_UNREAD] = None, str(exc)
     if names:

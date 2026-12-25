@@ -1196,25 +1196,6 @@ async def _give_back(*item_ids: int) -> None:
             _unreleased.setdefault(item_id, _WAITING)
 
 
-async def recover_stranded_rechecks() -> int:
-    """Put back items a restart left mid-re-check. Run once at start-up.
-
-    Only rows carrying this worker's own marker, so an item the ingestion
-    pipeline was checking is left exactly where the pipeline left it.
-    """
-    async with async_session() as session:
-        result = await session.execute(
-            update(MediaItem)
-            .where(
-                MediaItem.status == ItemStatus.CHECKING,
-                MediaItem.error_message == OP_RECHECK,
-            )
-            .values(status=ItemStatus.AWAITING_DATA, error_message=None)
-        )
-        await session.commit()
-        return result.rowcount or 0
-
-
 async def _write_recheck_result(
     session,
     item_id: int,

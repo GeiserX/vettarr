@@ -38,7 +38,6 @@ from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.tmdb_client import TMDBResult
 from vettarr.models import (
     OP_RECHECK,
-    AutoDecision,
     ContentCheck,
     ItemStatus,
     MediaItem,
@@ -406,15 +405,6 @@ class KeepMatchTests(unittest.TestCase):
 
 
 class RestartTests(unittest.TestCase):
-    def test_a_restart_puts_stranded_claims_back(self) -> None:
-        session = ScriptedSession(None, ids=(ITEM_ID,))
-        with mock.patch.object(pipeline, "async_session", lambda: session):
-            asyncio.run(pipeline.recover_stranded_rechecks())
-        recovery = session.updates()[0]
-        self.assertEqual(where_of(recovery).get("status"), ItemStatus.CHECKING)
-        self.assertEqual(where_of(recovery).get("error_message"), OP_RECHECK)
-        self.assertEqual(set_of(recovery).get("status"), ItemStatus.AWAITING_DATA)
-
     def test_the_search_worker_recovers_them_at_start_up(self) -> None:
         """The recovery has to happen somewhere that actually runs on boot."""
         session = ScriptedSession(None, ids=())
@@ -431,9 +421,12 @@ class RestartTests(unittest.TestCase):
     def test_recovery_does_not_sweep_every_checking_row(self) -> None:
         """An item the ingestion pipeline is checking is not this worker's."""
         session = ScriptedSession(None, ids=())
-        with mock.patch.object(pipeline, "async_session", lambda: session):
-            asyncio.run(pipeline.recover_stranded_rechecks())
-        self.assertIn("error_message", where_of(session.updates()[0]))
+        with mock.patch.object(search_jobs, "async_session", lambda: session):
+            asyncio.run(search_jobs._recover_interrupted_jobs())
+        checking = [where_of(s) for s in session.updates() if where_of(s).get("status") is ItemStatus.CHECKING]
+        self.assertTrue(checking)
+        for where in checking:
+            self.assertIn("error_message", where)
 
 
 class RejectWhileCheckingTests(unittest.TestCase):

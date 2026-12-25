@@ -33,7 +33,6 @@ from vettarr import actions, delivery, events, notify, retry, scheduler, search_
 from vettarr.bot import handlers
 from vettarr.config import settings
 from vettarr.models import (
-    OP_APPROVAL,
     OP_MANUAL_DOWNLOAD,
     ContentCheck,
     Download,

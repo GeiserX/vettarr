@@ -48,6 +48,7 @@ from vettarr import ingest, pipeline
 from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import unread_torrent
 from vettarr.bot import handlers
+from vettarr.config import runtime
 from vettarr.config.schema import Config
 from vettarr.ingester import telegram_reader
 from vettarr.models import ItemStatus, MediaType
@@ -1580,8 +1581,8 @@ class RejectWordingTests(unittest.TestCase):
 
     def _effect(self, source_key, status=ItemStatus.PENDING_REVIEW):
         item = make_item("x", status=status, source_key=source_key, telegram_chat_id=GROUP)
-        with mock.patch.object(ingest, "async_session", session_factory(FakeSession(item))):
-            return asyncio.run(ingest.reject_effect(item.id, config()))
+        with mock.patch.object(runtime, "_config", config()):
+            return cards.Card(item, on_reject=cards._handed(item)[1]).post_effect
 
     def test_the_effect_is_the_source_s_on_reject(self) -> None:
         self.assertEqual(self._effect("films"), "react")

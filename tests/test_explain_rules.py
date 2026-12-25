@@ -6,10 +6,8 @@ refuses to show today's limits when the policy changed), checks HTML escaping
 and list shortening, and checks that the inbox leads with a rule's own name.
 """
 
-import re
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 from test_web_foundation import WebCase  # sets required env vars first
 
@@ -17,7 +15,7 @@ import policy_fixture
 import test_policy_engine
 from vettarr import demo
 from vettarr.checker import policy as pol
-from vettarr.config.schema import Policy, Rule
+from vettarr.config.schema import Policy
 from vettarr.models import ItemStatus, MediaItem, MediaType
 from vettarr.web import cards
 
@@ -903,8 +901,6 @@ class GuardCoverageTests(unittest.TestCase):
     """Cover every guard branch in explain, cards, and real routes + DB loaders."""
 
     def test_load_detail_and_cards_pass_the_policy_through_real_routes(self) -> None:
-        import pathlib
-        import tempfile
         from unittest import mock
         from fastapi.testclient import TestClient
         from sqlalchemy import create_engine

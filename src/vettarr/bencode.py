@@ -219,12 +219,12 @@ def names_and_size(data: bytes) -> tuple[list[str], int]:
     return [_text(name) for name in _names(info)], max(listed, in_tree)
 
 
-def file_names(info: dict, *, strict: bool = False) -> list[str] | None:
+def file_names(info: dict) -> list[str] | None:
     """The name of every file any client could see in this torrent, without folders.
 
     The v1 list under both its encodings and the v2 tree, each file once; else
     the torrent's own name. None when it names nothing. An entry of the v1
-    list with no readable path is left out, or raises ValueError if ``strict``.
+    list with no readable path raises ValueError: a list with a gap would say less than the torrent holds.
     """
     found: list[bytes] = []
     # A folder is a number, by its parent's and its name, so that a path
@@ -236,13 +236,13 @@ def file_names(info: dict, *, strict: bool = False) -> list[str] | None:
         return folders.setdefault((parent, name), len(folders) + 1)
 
     entries = info.get(b"files")
-    if strict and entries is not None and not isinstance(entries, list):
+    if entries is not None and not isinstance(entries, list):
         raise ValueError("a file list that is not a list")
     if isinstance(entries, list):
         for entry in entries:
             paths = [entry.get(b"path.utf-8"), entry.get(b"path")] if isinstance(entry, dict) else []
             paths = [p for p in paths if isinstance(p, list) and p and isinstance(p[-1], bytes)]
-            if strict and not paths:
+            if not paths:
                 raise ValueError("a file with no path")
             for path in paths:
                 parent = 0

@@ -741,7 +741,7 @@ async def _no_target(item: Any, why: str) -> str:
     return ERROR
 
 
-async def _not_delivered(item: Any, config: Config) -> str:
+async def _not_delivered(item: Any) -> str:
     name = _type_name(item.media_type)
     why = f"not delivered: deliver says none for {name}"
     async with async_session() as session:
@@ -920,7 +920,7 @@ async def deliver(
         unlisted = no_target_reason(item.media_type, config)
         if unlisted:
             return await _no_target(item, unlisted)
-        return await _not_delivered(item, config)
+        return await _not_delivered(item)
     return await _deliver_remote(item, target, config)
 
 

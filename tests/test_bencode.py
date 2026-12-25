@@ -35,6 +35,10 @@ def torrent(**info) -> bytes:
     })
 
 
+def files_of(data: bytes) -> list[str] | None:
+    return ingest.torrent_name(data)[1] or None
+
+
 def leaf(length: int = 1) -> dict:
     return {"": {"length": length, "pieces root": b"\x07" * 32}}
 
@@ -159,7 +163,7 @@ class InfoHashTests(unittest.TestCase):
         data = b"d4:info" + first + b"4:info" + second + b"e"
         self.assertEqual(torrent_info_hash(data), hashlib.sha1(first).hexdigest())
         self.assertEqual(ingest.torrent_name(data)[0], "setup.exe")
-        self.assertEqual(gather.torrent_files(data), ["setup.exe"])
+        self.assertEqual(files_of(data), ["setup.exe"])
 
 
 class LimitTests(unittest.TestCase):
@@ -201,7 +205,7 @@ class LimitTests(unittest.TestCase):
         self.assertLess(len(data), ingest.MAX_TORRENT_BYTES)
         self.assertIsNotNone(torrent_info_hash(data))
         self.assertEqual(ingest.torrent_name(data)[0], "Photos")
-        self.assertEqual(gather.file_signals(gather.torrent_files(data)), {
+        self.assertEqual(gather.file_signals(files_of(data)), {
             "file_count": 2 * count, "file_extensions": ["jpg"],
         })
 
@@ -209,7 +213,7 @@ class LimitTests(unittest.TestCase):
         with mock.patch.object(bencode, "MAX_NODES", 10):
             data = GENERATED["multi file"]
             self.assertEqual(ingest.torrent_name(data), (None, []))
-            self.assertIsNone(gather.torrent_files(data))
+            self.assertIsNone(files_of(data))
             self.assertEqual(torrent_info_hash(data), _recursive_hash(data))
 
 
@@ -217,14 +221,13 @@ class FileListTests(unittest.TestCase):
     """A file rule reads every file any client could see."""
 
     def assert_files(self, expected: list[str], data: bytes) -> None:
-        self.assertEqual(gather.torrent_files(data), expected)
         self.assertEqual(ingest.torrent_name(data)[1], expected)
 
     def test_the_generated_ones(self) -> None:
         self.assert_files(["Book.epub"], GENERATED["single file"])
         for what in ("multi file", "v2", "hybrid"):
             with self.subTest(what=what):
-                names = gather.torrent_files(GENERATED[what])
+                names = files_of(GENERATED[what])
                 self.assertEqual(sorted(names), ["a.mkv", "b.mkv"])
 
     def test_a_setup_only_the_utf8_path_names_is_seen(self) -> None:
@@ -280,7 +283,7 @@ class FileListTests(unittest.TestCase):
             torrent(**{"name": b"\xff.exe", "name.utf-8": b".exe", "length": 1}),
         ):
             with self.subTest(data=data[:40]):
-                self.assertEqual(gather.file_signals(gather.torrent_files(data))["file_extensions"], ["exe"])
+                self.assertEqual(gather.file_signals(files_of(data))["file_extensions"], ["exe"])
 
     def test_the_same_name_in_two_folders_is_two_files(self) -> None:
         files = [{"length": 1, "path": [d, "cover.jpg"]} for d in ("A", "B")]

@@ -320,7 +320,7 @@ def source_for(source_key: str | None, chat_id: int, config: Config | None = Non
 # ---------------------------------------------------------------------------
 
 
-def _read_torrent(data: bytes) -> tuple[str | None, list[str]]:
+def read_torrent(data: bytes) -> tuple[str | None, list[str]]:
     """``torrent_name``, but a torrent over a limit raises ``bencode.TooLarge`` saying which."""
     try:
         meta = bencode.decode(data)
@@ -330,7 +330,7 @@ def _read_torrent(data: bytes) -> tuple[str | None, list[str]]:
             return None, []
         if len(name) > MAX_NAME_CHARS:
             raise bencode.TooLarge(f"its name has {len(name):,} characters, over the {MAX_NAME_CHARS:,} this app reads")
-        return name, bencode.file_names(info, strict=True) or [name]
+        return name, bencode.file_names(info) or [name]
     except bencode.TooLarge:
         raise
     except ValueError:
@@ -344,7 +344,7 @@ def torrent_name(data: bytes) -> tuple[str | None, list[str]]:
     file that is bencode but not a torrent reads as (None, []), never raises.
     """
     try:
-        return _read_torrent(data)
+        return read_torrent(data)
     except bencode.TooLarge:
         return None, []
 
@@ -657,7 +657,7 @@ async def _read_link(text: str) -> tuple[Kind, str, Resolved | None] | None:
         if providers.linked_torrent(settings.config.providers, urls) is not None:
             raise LookupFailed(TRACKER_SILENT)
     try:
-        name, files = await asyncio.to_thread(_read_torrent, data) if data else (None, [])
+        name, files = await asyncio.to_thread(read_torrent, data) if data else (None, [])
     except bencode.TooLarge as exc:
         exc.name = await asyncio.to_thread(bencode.name_of, data, MAX_NAME_CHARS)
         raise
@@ -909,7 +909,7 @@ async def _fetch_torrent(message: Incoming) -> tuple[bytes | None, str | None]:
     try:
         is_torrent = (
             len(data) <= MAX_TORRENT_BYTES
-            and (await asyncio.to_thread(_read_torrent, data))[0] is not None
+            and (await asyncio.to_thread(read_torrent, data))[0] is not None
         )
     except bencode.TooLarge as exc:
         log.warning("The .torrent of message %d was not read: %s", message.message_id, exc)
@@ -1085,22 +1085,6 @@ async def _load_post(item_id: int) -> tuple[int, int, str | None] | None:
         if item is None:
             return None
         return item.telegram_chat_id, item.telegram_message_id, item.source_key
-
-
-async def reject_effect(item_id: int, config: Config | None = None) -> Literal["delete", "react", "none"]:
-    """What rejecting the item would do to its post: its source's ``on_reject``.
-
-    ``none`` as well for an item whose post is never touched (one the app
-    could not read) and for one whose source is no longer configured.
-    """
-    from vettarr.models import DELETABLE_ON_REJECT
-
-    async with async_session() as session:
-        item = await session.get(MediaItem, item_id)
-    if item is None or item.status not in DELETABLE_ON_REJECT:
-        return "none"
-    source = source_for(item.source_key, item.telegram_chat_id, config)
-    return source.on_reject if source is not None else "none"
 
 
 class PostActions:

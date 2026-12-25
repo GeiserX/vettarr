@@ -14,17 +14,15 @@ from types import SimpleNamespace
 from unittest import mock
 
 import httpx
-import policy_fixture
 import test_actions
 import test_no_request_lost as lost
 import test_web_foundation as web
 from sqlalchemy import select, update
 
-from vettarr import actions, delivery, events, ingest, notify, pipeline, review, search_jobs
+from vettarr import actions, delivery, events, notify, pipeline, search_jobs
 from vettarr.checker import gather, policy
-from vettarr.checker.content_rules import SET_BY_A_PERSON
 from vettarr.checker.imdb_client import ParentsGuide
-from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
+from vettarr.checker.tmdb_client import TMDBClient
 from vettarr.config import runtime, settings
 from vettarr.config.schema import Config
 from vettarr.models import (
@@ -767,7 +765,7 @@ class RaceTests(SetMatchCase):
         ):
             await actions.set_match(item_id, str(RIGHT))
         self.assertEqual((await self.row(item_id)).error_message, OP_RECHECK)
-        await pipeline.recover_stranded_rechecks()
+        await search_jobs._recover_interrupted_jobs()
         after = await self.everything(item_id)
         self.assertEqual(after[0]["status"], S.AWAITING_DATA)
         self.assertEqual(after[1:], before[1:])

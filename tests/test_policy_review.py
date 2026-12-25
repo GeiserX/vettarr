@@ -42,8 +42,8 @@ from vettarr import __main__ as cli
 from vettarr import actions, events, ingest, notify, pipeline, review
 from vettarr.checker import gather, tmdb_client
 from vettarr.checker import policy as engine
-from vettarr.checker.policy import APPROVE, REJECT, REVIEW, WAIT, Decision, Reason
-from vettarr.checker.tmdb_client import MATCH_WITH_YEAR, TMDBResult
+from vettarr.checker.policy import APPROVE, REVIEW, WAIT, Decision, Reason
+from vettarr.checker.tmdb_client import TMDBResult
 from vettarr.config import runtime
 from vettarr.config import schema as config_schema
 from vettarr.config.schema import Policy, Rule, Source

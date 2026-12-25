@@ -19,7 +19,6 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock

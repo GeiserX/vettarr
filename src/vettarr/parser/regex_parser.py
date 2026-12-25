@@ -45,7 +45,6 @@ _GROUP_RE = re.compile(r"-(\w+)\s*$", re.MULTILINE)
 _URL_RE = re.compile(r"https?://\S+")
 _SEASON_RE = re.compile(r"\bS(\d{2})", re.IGNORECASE)
 _PACK_RE = re.compile(r"\[PACK\]", re.IGNORECASE)
-_FREELEECH_RE = re.compile(r"(?<!\d)(\d+)%\s*Free", re.IGNORECASE)
 
 _OPEN_PAREN_END = re.compile(r"(?<![\s(])[\s(]+$")
 _DASH_END = re.compile(r"(?<!\s)\s*(?<![-–])[-–]+\s*$")
@@ -420,7 +419,7 @@ def _extract_structured_fields(fmt: Format, text: str, item: ParsedItem) -> None
             item.title = _OPEN_PAREN_END.sub("", link_text.strip())
 
     if not item.title:
-        item.title = _fallback_title(fmt, text, item.media_type)
+        item.title = _fallback_title(fmt, text)
 
 
 def _extract_header_fields(fmt: Format, text: str, item: ParsedItem) -> None:
@@ -455,7 +454,7 @@ def _extract_header_fields(fmt: Format, text: str, item: ParsedItem) -> None:
             item.season = f"S{sm.group(1)}"
 
     if not item.title:
-        item.title = _fallback_title(fmt, text, item.media_type)
+        item.title = _fallback_title(fmt, text)
 
 
 def _extract_type_line_fields(fmt: Format, text: str, item: ParsedItem) -> None:
@@ -558,10 +557,10 @@ def _extract_release_fields(fmt: Format, text: str, item: ParsedItem) -> None:
         item.size_text = m.group(1)
 
     if not item.title:
-        item.title = _fallback_title(fmt, text, item.media_type)
+        item.title = _fallback_title(fmt, text)
 
 
-def _fallback_title(fmt: Format, text: str, media_type: MediaType) -> str | None:
+def _fallback_title(fmt: Format, text: str) -> str | None:
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
     for line in lines:
         clean = fmt.strip.sub("", line).strip()

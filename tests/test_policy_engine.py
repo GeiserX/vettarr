@@ -7,7 +7,6 @@ and the webhook receiver are faked or local.
 """
 
 import asyncio
-import contextlib
 import http.server
 import json
 import logging
@@ -37,7 +36,7 @@ for name, value in {
 import httpx
 
 import policy_fixture
-from vettarr import events, notify, pipeline
+from vettarr import events, ingest, notify, pipeline
 from vettarr.checker import gather, imdb_client
 from vettarr.checker.book_client import BookVerdict
 from vettarr.checker.imdb_client import ParentsGuide
@@ -69,7 +68,7 @@ from vettarr.checker.policy import (
     worth_rerunning,
 )
 from vettarr.checker.tmdb_client import MATCH_WITH_YEAR, TMDBResult
-from vettarr.config.schema import Config, Policy, Rule, Scope, TypePolicy
+from vettarr.config.schema import Policy, Rule, Scope, TypePolicy
 from vettarr.config.signals import SIGNALS
 from vettarr.models import (
     ItemStatus,
@@ -95,6 +94,10 @@ def policy(*rules, lists=None, types=None, **fields) -> Policy:
     return Policy.model_validate({
         "auto_approve": "on", "rules": list(rules), "lists": lists or {}, "types": types or {}, **fields,
     })
+
+
+def files_of(data: bytes) -> list[str] | None:
+    return ingest.torrent_name(data)[1] or None
 
 
 def movie(**fields):
@@ -1118,25 +1121,32 @@ class TorrentFileTests(unittest.TestCase):
         ]}})
 
     def test_a_multi_file_torrent(self) -> None:
-        names = gather.torrent_files(self.multi())
+        names = files_of(self.multi())
         self.assertEqual(names, ["a.mkv", "b.MKV", "setup.exe"])
         self.assertEqual(gather.file_signals(names), {"file_count": 3, "file_extensions": ["exe", "mkv"]})
 
     def test_a_single_file_torrent(self) -> None:
         single = self._bencode({"info": {"name": "Book.epub", "length": 5}})
-        self.assertEqual(gather.torrent_files(single), ["Book.epub"])
+        self.assertEqual(files_of(single), ["Book.epub"])
 
     def test_garbage_is_unreadable(self) -> None:
-        self.assertIsNone(gather.torrent_files(b"not a torrent"))
-        self.assertIsNone(gather.torrent_files(b"d4:infod4:name5:xe"))
+        self.assertIsNone(files_of(b"not a torrent"))
+        self.assertIsNone(files_of(b"d4:infod4:name5:xe"))
 
     def test_bencode_that_is_no_torrent_is_unreadable_not_an_error(self) -> None:
         """The file can be one a stranger posted; no shape of it may raise."""
         deep = b"d4:info" + b"l" * 200_000 + b"e" * 200_000 + b"e"
-        self.assertIsNone(gather.torrent_files(deep))
-        self.assertIsNone(gather.torrent_files(b"d4:infoi5ee"))
-        self.assertIsNone(gather.torrent_files(b"d4:infodl1:ae1:b4:name1:xee"))
-        self.assertEqual(gather.torrent_files(b"d4:infod5:filesld4:pathli5eeeeee"), [])
+        self.assertIsNone(files_of(deep))
+        self.assertIsNone(files_of(b"d4:infoi5ee"))
+        self.assertIsNone(files_of(b"d4:infodl1:ae1:b4:name1:xee"))
+        self.assertIsNone(files_of(b"d4:infod5:filesld4:pathli5eeeeee"))
+
+    def test_a_file_it_cannot_name_makes_the_list_unknown_not_shorter(self) -> None:
+        """A rule on extensions would be told of the film alone, and never of the file beside it."""
+        info = {"name": "Pack", "files": [{"length": 1, "path": ["a.mkv"]}, {"length": 1, "path": [5]}]}
+        found = asyncio.run(gather._listed(self._bencode({"info": info}), "the torrent"))
+        self.assertEqual(set(found["file_count"]), {"missing"})
+        self.assertEqual(set(found["file_extensions"]), {"missing"})
 
 
 class _Rows:

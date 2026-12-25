@@ -145,7 +145,6 @@ class SameResultTests(unittest.TestCase):
             (r"(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB)\b", gather._SIZE, size),
             (r"(\d+(?:[.,]\d+)?\s*(?:GiB|GB|MiB|MB|TiB|TB))", regex_parser._SIZE_RE, size),
             (r"(\d+)\s*%\s*free|\bfree-?leech\b", gather._FREELEECH, free),
-            (r"(\d+)%\s*Free", regex_parser._FREELEECH_RE, free),
         ):
             with self.subTest(old=old):
                 self.compare(self.first(re.compile(old, re.IGNORECASE)), self.first(new), pieces)

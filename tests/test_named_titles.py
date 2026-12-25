@@ -31,7 +31,6 @@ from test_sources import CLUB, GROUP, HASH, INBOX_USER_CHAT, REVIEWER, STRANGER
 from vettarr import actions, ingest, pipeline, seerr_source
 from vettarr.bot import handlers
 from vettarr.checker import gather
-from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.policy import APPROVE, IDENTITY, REVIEW, WAIT, evaluate, unread_torrent
 from vettarr.checker.tmdb_client import TMDBClient, TMDBResult
 from vettarr.config.schema import Policy
