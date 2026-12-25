@@ -133,7 +133,7 @@ class InfoHashTests(unittest.TestCase):
         self.assertEqual(torrent_info_hash(data), hashlib.sha1(info).hexdigest())
 
     def test_what_is_malformed_before_the_end_of_info_has_none(self) -> None:
-        for data in (b"", b"i1e", b"d4:infoe", b"d4:infod4:nameee", b"d4:infodi1ei2eee", b"d4:infol1:ae", b"d4:info9:xe",
+        for data in (b"", b"i1e", b"d4:infoe", b"d4:infod4:nameee", KEYED_BY_A_LIST, b"d4:infol1:a", b"d4:info9:xe",
                      b"di1e4:infodee", b"<html>", b"d1:a1:be"):
             with self.subTest(data=data):
                 self.assertIsNone(torrent_info_hash(data))
