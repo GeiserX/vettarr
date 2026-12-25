@@ -75,14 +75,17 @@ async def _left_to_another(session, download: Download) -> bool:
     # rejections at once, the second sees what the first one passed on to it.
     rows = (
         await session.execute(
-            select(Download).where(Download.qbittorrent_hash == download.qbittorrent_hash)
-            .order_by(Download.id).with_for_update().execution_options(populate_existing=True)
+            select(Download, MediaItem.status).join(MediaItem, MediaItem.id == Download.media_item_id)
+            .where(Download.qbittorrent_hash == download.qbittorrent_hash)
+            .order_by(Download.id).with_for_update(of=Download).execution_options(populate_existing=True)
         )
-    ).scalars().all()
+    ).all()
     if not download.created_torrent:
         return False
+    # An item that failed can keep a row that was never settled. It wants nothing until it is approved again.
     wanted = (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED)
-    other = next((d for d in rows if d is not download and d.status in wanted), None)
+    live = (ItemStatus.APPROVED, ItemStatus.SEARCHING, ItemStatus.DOWNLOADING, ItemStatus.COMPLETED)
+    other = next((d for d, item in rows if d is not download and d.status in wanted and item in live), None)
     if other is None:
         return False
     pass_torrent_on(download, other)

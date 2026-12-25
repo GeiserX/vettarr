@@ -979,6 +979,16 @@ class DecidedElsewhereTests(SourceCase):
                 self.assertIn("Declined in Seerr", past)
                 self.assertNotIn("Rejected by a person", past)
 
+    def test_an_approval_made_in_seerr_is_not_called_a_person_s_approval_here(self) -> None:
+        request_id, item = self.held()
+        self.seerr.set_request(request_id, fakes.REQUEST_APPROVED)
+        self.poll()
+        self.assertEqual(item.status, ItemStatus.APPROVED)
+        self.seerr.set_request(request_id, fakes.REQUEST_DECLINED)
+        self.work()
+        self.assertEqual(cards.Card(item).status[0], "Declined in Seerr")
+        self.assertNotIn("a person had approved it here before that", self.reasons(item))
+
     def test_an_approval_that_arrives_after_a_decline_in_seerr_sends_nothing(self) -> None:
         """The policy approved, and before the worker got there somebody declined in Seerr."""
         request_id = self.ask()

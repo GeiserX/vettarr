@@ -849,6 +849,7 @@ class RejectedTorrentTests(OneDeliveryCase):
 
     async def test_a_row_that_is_over_keeps_nothing(self) -> None:
         first = await self.put(S.DOWNLOADING, self.torrent())
+        await self.put(S.ERROR, self.torrent(created_torrent=False, status=D.PENDING))  # Its add failed for good.
         await self.put(S.REJECTED, self.torrent(created_torrent=False, status=D.CANCELLED))
         await self.put(S.DOWNLOADING, self.torrent(qbittorrent_hash=OTHER_HASH))
         await self.reject(first)
@@ -860,6 +861,40 @@ class RejectedTorrentTests(OneDeliveryCase):
             await asyncio.gather(*(self.reject(i) for i in both))
             self.qbt.remove_torrent.assert_awaited_once_with(HASH)
             self.qbt.remove_torrent.reset_mock()
+
+    async def test_an_add_that_was_never_sent_leaves_what_it_was_given_meanwhile(self) -> None:
+        for held, ours in (True, True), (False, False):
+            with self.subTest(held=held):
+                first = await self.put(S.DOWNLOADING, self.torrent())
+                second = await self.put(S.SEARCHING, None, error_message=OP_APPROVAL)
+                never_sent = await search_jobs._remember_add(second, HASH, held)
+                if held:
+                    await self.reject(first)
+                await never_sent()
+                self.assertEqual((await self.download(second)).created_torrent, ours)
+                self.qbt.remove_torrent.assert_not_awaited()
+                await self.set_item(second, status=S.APPROVED, error_message=None)  # To be tried again.
+                await self.reject(second)
+                self.assertEqual(self.qbt.remove_torrent.await_count, held)
+                self.qbt.remove_torrent.reset_mock()
+
+    async def test_a_request_declined_after_it_was_handed_over_says_where(self) -> None:
+        """Every way the poll can learn it, with a person's approval here kept on the item."""
+        from vettarr.web import cards
+
+        for origin, app, problem in (
+            ("seerr:abc:7", "Seerr", "the request was removed in Seerr"),
+            ("seerr:abc:7", "Seerr", "the request was declined in Seerr"),
+            ("seerr:abc:7", "Seerr", "Seerr has no open request for it any more"),
+        ):
+            with self.subTest(problem=problem):
+                item_id = await self.put(
+                    S.DOWNLOADING, {"delivery_target": "seerr", "remote_id": "7"}, origin_key=f"{origin}{next(self.numbers)}")
+                await delivery.stalled(await self.download(item_id), delivery.RemoteState(problem=problem, declined=True))
+                item = await self.item(item_id)
+                self.assertEqual((item.status, delivery.declined_there(item)), (S.REJECTED, app))
+                self.assertIn("a person had approved it here before that", await self.reasons(item_id))
+                self.assertNotIn("Rejected by a person", [m.text for m in cards.history(item, [], None)])
 
     async def test_a_client_that_is_away_is_said_on_the_item(self) -> None:
         for answer in ({"return_value": False}, {"side_effect": RuntimeError("away")}):

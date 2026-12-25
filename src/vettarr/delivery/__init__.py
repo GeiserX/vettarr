@@ -1192,7 +1192,8 @@ def _decided(status: int | None) -> str:
 
 def _approved_before(row: Any) -> list[str]:
     """What an item keeps of a person's approval once the request's own app declined it: `reviewed_at` is then about that."""
-    return ["a person had approved it here before that"] if _approved_by_a_person(row) else []
+    elsewhere = {_APPROVED_IN_SEERR, _ABREQ_DOWNLOADED_THERE} & {r["text"] for r in _with_reasons(row, [])}
+    return ["a person had approved it here before that"] if _approved_by_a_person(row) and not elsewhere else []
 
 
 async def _answer_request(item: Any, request_id: int, config: Config) -> str:
@@ -1548,11 +1549,10 @@ _ABREQ_NOTHING = (
 def declined_there(row: Any) -> str | None:
     """The app a request came from, for an item that is rejected because it was declined or removed there."""
     said = str(getattr(row, "error_message", None) or "").lower()
-    if row.status != ItemStatus.REJECTED or not said:
+    if row.status != ItemStatus.REJECTED:
         return None
-    if said in (_decided(None).lower(), _decided(seerr_api.REQUEST_DECLINED).lower()):
-        return LABELS[SEERR]
-    return LABELS[ABREQ] if said == _ABREQ_REMOVED.lower() else None
+    by = ((DECIDED_IN_SEERR, SEERR), (DECIDED_IN_ABREQ, ABREQ))
+    return next((LABELS[app] for start, app in by if said.startswith(f"{start.lower()}:")), None)
 
 
 def deleted_here(row: Any) -> bool:
@@ -2020,7 +2020,7 @@ async def stalled(download: Any, state: RemoteState) -> None:
             reason = f"{DECIDED_IN_ABREQ if kind == ABREQ else DECIDED_IN_SEERR}: {state.problem}"
             values = {
                 "status": ItemStatus.REJECTED, "error_message": reason[0].upper() + reason[1:],
-                "reviewed_at": datetime.now(timezone.utc), "reasons": _with_reasons(item, [reason]),
+                "reviewed_at": datetime.now(timezone.utc), "reasons": _with_reasons(item, [*_approved_before(item), reason]),
             }
         live = await session.execute(
             update(Download)

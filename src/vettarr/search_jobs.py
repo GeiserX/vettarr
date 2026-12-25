@@ -292,7 +292,8 @@ async def _remember_add(item_id: int, info_hash: str, held_before: bool, **relea
         if dl is None:
             dl = Download(media_item_id=item_id)
             session.add(dl)
-        was_ours = bool(dl.created_torrent and dl.qbittorrent_hash == info_hash)
+        # What this call writes is all `never_sent` takes back: a rejection meanwhile can pass a held torrent on to this item.
+        claimed = not held_before and not (dl.created_torrent and dl.qbittorrent_hash == info_hash)
         record_torrent_origin(dl, still_ours(dl, AddOutcome(hash=info_hash, created=not held_before)))
         for name in ("download_url", "magnet_url", "torrent_search_id"):
             setattr(dl, name, release.get(name))
@@ -300,11 +301,13 @@ async def _remember_add(item_id: int, info_hash: str, held_before: bool, **relea
         await session.commit()
 
     async def never_sent() -> None:
+        if not claimed:
+            return
         async with async_session() as session:
             await session.execute(
                 update(Download)
                 .where(Download.media_item_id == item_id, Download.qbittorrent_hash == info_hash)
-                .values(created_torrent=was_ours)
+                .values(created_torrent=False)
             )
             await session.commit()
 
