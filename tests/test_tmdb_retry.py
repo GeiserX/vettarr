@@ -264,14 +264,19 @@ class NoRetryTests(unittest.TestCase):
                 self.assertTrue(Tmdb(status).by_id().lookup_failed)
         self.assertTrue(Tmdb(httpx.Response(200, text="not json")).by_id().lookup_failed)
 
-    def test_a_search_answer_without_results_is_no_answer(self) -> None:
+    def test_a_search_that_is_not_found_is_no_answer(self) -> None:
         """TMDB answers a search that finds nothing with an empty list, never a 404."""
-        for step in (404, {}, {"results": None}):
-            for media_type in (MediaType.MOVIE, MediaType.SERIES):
-                with self.subTest(step=step, media_type=media_type):
-                    self.assertTrue(Tmdb(step).search(media_type=media_type).lookup_failed)
-                    if step != 404:
-                        self.assertTrue(Tmdb(NOTHING, step).search(media_type=media_type).lookup_failed)
+        for media_type in (MediaType.MOVIE, MediaType.SERIES):
+            with self.subTest(media_type=media_type):
+                self.assertTrue(Tmdb(404).search(media_type=media_type).lookup_failed)
+
+    def test_an_answer_without_results_still_searches_without_the_year(self) -> None:
+        """A match found that way is never confirmed, so a person can still be asked."""
+        for media_type, payload in ((MediaType.MOVIE, FILM), (MediaType.SERIES, SERIES)):
+            for answer in ({}, {"results": None}):
+                with self.subTest(media_type=media_type, answer=answer):
+                    result = Tmdb(answer, FOUND, payload).search(media_type=media_type)
+                    self.assertEqual((result.tmdb_id, result.match_mode), (5, MATCH_YEAR_DROPPED))
 
     def test_a_cancelled_lookup_stops_at_once(self) -> None:
         """During the first request, during the pause, and during the second request."""
