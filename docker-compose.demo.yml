@@ -1,0 +1,38 @@
+# A look at vettarr with invented items. No account, no key, no config:
+#
+#   docker compose -f docker-compose.demo.yml up
+#
+# Then open http://localhost:4850. It runs the web UI alone: no source is read,
+# nothing is searched or downloaded, and every write to another service is only
+# recorded. Nothing is kept. To stop it and remove it:
+#
+#   docker compose -f docker-compose.demo.yml down
+name: vettarr-demo
+services:
+  app:
+    image: drumsergio/vettarr:1.6.0
+    command: ["vettarr", "demo-seed", "--serve"]
+    ports:
+      - "127.0.0.1:4850:4850"
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_USER=vettarr
+      - POSTGRES_PASSWORD=demo          # no port is published for this database
+      - POSTGRES_DB=vettarr
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      - POSTGRES_USER=vettarr
+      - POSTGRES_PASSWORD=demo
+      - POSTGRES_DB=vettarr
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vettarr -d vettarr"]
+      interval: 2s
+      timeout: 3s
+      retries: 15

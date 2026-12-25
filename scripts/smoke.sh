@@ -2,7 +2,7 @@
 # Start the app as the README's quick start does, and check that it answers.
 #
 #   scripts/smoke.sh --build       # builds the image first
-#   scripts/smoke.sh --no-build    # the image named <compose project>-app is there
+#   scripts/smoke.sh --no-build    # the image docker-compose.yml names is there
 #
 # An image can build and still not start, or start without its stylesheet or
 # its migrations. Run it in a folder with docker-compose.yml and
