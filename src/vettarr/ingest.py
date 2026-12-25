@@ -482,7 +482,7 @@ async def resolve_title(text: str) -> Resolved | None:
             (result.get("name"), result.get("original_name")) if kind == "tv"
             else (result.get("title"), result.get("original_title"))
         )
-        if wanted not in {_fold(n) for n in written_names(*names)}:
+        if wanted not in {_fold(n) for n in (*names, *written_names(*names)) if n}:
             continue
         resolved = _from_tmdb(result, kind)
         if year is not None and (resolved.year is None or abs(resolved.year - year) > 1):

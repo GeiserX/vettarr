@@ -46,6 +46,8 @@ class RuleTermTests(unittest.TestCase):
     def test_case_accents_and_width_do_not_count(self) -> None:
         self.assertIs(check(["ДРАМА"], any_of=["драма"]), True)
         self.assertIs(check(["ΔΡΑΜΑ"], any_of=["δράμα"]), True)
+        self.assertIs(check(["ΟΣ"], any_of=["οσ"]), True, "a last sigma is the same letter")
+        self.assertIs(check(["οσ"], any_of=["ΟΣ"]), True)
         self.assertIs(check(["ＳＦ"], any_of=["sf"]), True)
         self.assertIs(check(["ﾎﾞｸｼﾝｸﾞ"], any_of=["ボクシング"]), True)
         self.assertEqual(fold("Música: C++ / Rock-'n'-Roll"), "musica: c++ rock- n -roll")
@@ -77,7 +79,8 @@ class RuleTermTests(unittest.TestCase):
         self.assertIs(check(["Søren"], matches_any=["ren"]), False)
 
     def test_a_latin_word_beside_another_script_still_hits(self) -> None:
-        for value, word in (("SF映画", "sf"), ("1ª temporada", "1"), ("alien³", "alien"), ("映画SF", "映画")):
+        for value, word in (("SF映画", "sf"), ("1ª temporada", "1"), ("alien³", "alien"), ("映画SF", "映画"), ("映画3", "映画"),
+                            ("映画\u0663", "映画")):
             with self.subTest(value=value):
                 self.assertIs(check([value], matches_any=[word]), True)
 
@@ -147,9 +150,20 @@ class TitleTests(unittest.TestCase):
 
     def test_a_translation_the_record_does_not_list_contradicts_nothing(self) -> None:
         name = "The Invented Lighthouse Chronicles of the Harbour"
-        for original in (name, "架空の灯台"):
-            with self.subTest(original=original):
-                self.assertIsNone(identity_problem(record(name, original), f"{name} (Маяк)", 2001))
+        for title in (name, "Lumo"):
+            for original in (title, "架空の灯台"):
+                with self.subTest(title=title, original=original):
+                    self.assertIsNone(identity_problem(record(title, original), f"{title} (Маяк)", 2001))
+                    self.assertIn("alike", identity_problem(record(title, original), "Маяк", 2001))
+
+    def test_a_wrong_latin_name_beside_a_long_right_one_is_seen(self) -> None:
+        original = "架空の灯台と海岸の長い物語の続き"
+        for post in (f"Bad {original}", f"{original} 2"):
+            with self.subTest(post=post):
+                self.assertIn("alike", identity_problem(record("Good", original), post, 2001))
+        self.assertIsNone(identity_problem(record("Good 2", f"{original} 2"), f"{original} 2", 2001))
+        self.assertIn("alike", identity_problem(record("灯台"), "Bad 灯台", 2001), "also when TMDB lists no Latin one")
+        self.assertIsNone(identity_problem(record("Good", original), f"Good {original}", 2001))
 
     def test_two_latin_names_in_a_row_name_nothing(self) -> None:
         found = record("Invented Light", "Luz Inventada")
@@ -175,6 +189,20 @@ class TitleTests(unittest.TestCase):
     def test_duplicates_compare_the_whole_title(self) -> None:
         self.assertTrue(titles_match("架空の灯台物語", "架空の灯台物語", MediaType.MOVIE))
         self.assertFalse(titles_match("Lumora 架空の灯台", "Lumora 海岸の物語", MediaType.MOVIE))
+        self.assertTrue(titles_match("灯台物語", "灯台物語", MediaType.MOVIE), "four signs are a whole title")
+        self.assertFalse(titles_match("灯台物語", "海岸物語", MediaType.MOVIE))
+        self.assertFalse(titles_match("Lumo", "Lumo", MediaType.MOVIE), "four Latin letters are too few")
+
+    def test_a_name_in_a_second_script_does_not_hide_a_duplicate(self) -> None:
+        both = "Lumora 架空の灯台"
+        for name in ("Lumora", "架空の灯台"):
+            with self.subTest(name=name):
+                self.assertTrue(titles_match(name, both, MediaType.MOVIE))
+                self.assertTrue(titles_match(both, name, MediaType.MOVIE))
+        self.assertTrue(titles_match("Lumora", "Lumora काल्पनिक दीप", MediaType.MOVIE), "vowel signs go with their letters")
+        self.assertFalse(titles_match("Dinora", both, MediaType.MOVIE))
+        self.assertFalse(titles_match("Lumora", "架空の灯台", MediaType.MOVIE))
+        self.assertFalse(titles_match("架空の灯台 2", "架空の灯台 Lumora", MediaType.MOVIE), "a number still counts")
 
 
 class TypedTitleTests(unittest.TestCase):
@@ -202,7 +230,8 @@ class TypedTitleTests(unittest.TestCase):
         self.assertIsNone(self.resolve("架空の灯台 1990", self.film("Invented Light", "架空の灯台")))
 
     def test_the_spellings_a_typed_title_may_use_still_match(self) -> None:
-        for typed, title in (("Die Strasse", "Die Straße"), ("Edición No 5", "Edicion Nº 5"), ("ＬＵＭＯ", "Lumo")):
+        for typed, title in (("Die Strasse", "Die Straße"), ("Edición No 5", "Edicion Nº 5"), ("ＬＵＭＯ", "Lumo"),
+                             ("ß", "ß")):
             with self.subTest(typed=typed):
                 self.assertIsNotNone(self.resolve(typed, self.film(title, title)))
 

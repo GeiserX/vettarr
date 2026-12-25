@@ -25,6 +25,7 @@ from vettarr.models import ContentCheck, Download, ItemStatus, MediaType, Torren
 from vettarr.searcher import search_service
 from vettarr.searcher.prowlarr_client import ProwlarrClient, SearchResult, TorrentResult
 from vettarr.searcher.qbittorrent_client import AddOutcome
+from vettarr.web import cards
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
@@ -242,6 +243,11 @@ class LinkedTorrentTests(WorkerCase):
             self.assertEqual(self.store.all(Download), [])
             self.assertEqual(item.status, ItemStatus.ERROR)
             self.assertIn("could not be fetched", item.error_message)
+            # The reviewers are told, with the words of its page, where approving it again is a button.
+            self.assertIn(events.DELIVERY_FAILED, [kind for kind, _payload in self.drain()])
+            card = cards.Card(item)
+            self.assertIn("could not be fetched", card.failed)
+            self.assertEqual((card.can_approve, card.approve_label), (True, "Retry"))
         # The tracker is back: the approval still stands for that torrent.
         self.linked = body
         self.approve(item)
@@ -295,6 +301,15 @@ class LinkedTorrentTests(WorkerCase):
         item = self.film(external_links=[LINK], reasons=[unread_reason("it is over 20 MB").to_json()])
         self.approve(item)
         self.qbt.add_torrent_file.assert_awaited_once()
+
+    def test_what_was_not_read_and_now_names_another_title_is_asked_about(self) -> None:
+        """The person approved a torrent nobody could read, not this one."""
+        from vettarr.checker.policy import unread_reason
+
+        self.linked = torrent("Some.Other.Film.2019.1080p")
+        item = self.film(external_links=[LINK], reasons=[unread_reason("it is over 20 MB").to_json()])
+        self.approve(item)
+        self.assert_held(item, "Some.Other.Film.2019.1080p", "it is another title")
 
     def test_an_episode_is_added_when_the_post_is_that_episode(self) -> None:
         self.linked = torrent("Some.Show.S02E05.1080p")
@@ -364,6 +379,66 @@ class SearchChoiceTests(WorkerCase):
              stored.best_match_seeders, stored.best_match_url), (None,) * 5)
         self.assertTrue(run(actions.grab(item.id, stored.id, 2)).ok)
         self.assertEqual(self.added(), names[2])
+
+    def test_a_person_s_search_that_finds_only_other_titles_stores_no_best_one(self) -> None:
+        self.search.return_value = SearchResult(results=[hit("Some.Other.Film.2019.1080p")])
+        item = self.film()
+        self.assertTrue(run(actions.search(item.id)).ok)
+        [stored] = self.store.all(TorrentSearch)
+        self.assertEqual(len(stored.prowlarr_results), 1)
+        self.assertEqual((stored.best_match_guid, stored.best_match_title, stored.best_match_url), (None,) * 3)
+
+    def test_the_best_release_of_an_older_search_is_checked_again(self) -> None:
+        """Searches were stored with their first release as the best one, whatever its title."""
+        for name, size, expected in (
+            ("Some.Other.Film.2019.1080p", 4 * GIB, False), ("Some.Film.2024.1080p", 2 * MIB, False),
+            ("Some.Film.2024.1080p", 4 * GIB, True),
+        ):
+            with self.subTest(name=name, size=size):
+                self.setUp()
+                item = self.film()
+                stored = self.store.put(TorrentSearch(
+                    media_item_id=item.id, result_count=1, best_match_title=name, best_match_size=size,
+                    prowlarr_results=[{"title": name, "size": size, "magnet_url": f"{MAGNET}1"}],
+                ))
+                self.assertEqual(cards.Card(item, search=cards.search_summary(stored)).best is not None, expected)
+                result = run(actions.grab_best(item.id))
+                if expected:
+                    self.assertTrue(result.ok)
+                    self.assertEqual(self.added(), name)
+                else:
+                    self.assertIsNone(result)
+                    self.qbt.add_torrent.assert_not_awaited()
+
+    def test_a_prowlarr_that_failed_does_not_hide_what_a_tracker_answered(self) -> None:
+        wrong = SimpleNamespace(
+            name="Some.Other.Film.2019.1080p", size_bytes=4 * GIB, seeders=1, leechers=0, torrent_id="1",
+            detail_url="d", download_url="u")
+        client = SimpleNamespace(search_with_status=mock.Mock(return_value=([wrong], None)))
+        config = CONFIG.model_copy(update={
+            "providers": [CONFIG.providers[0].model_copy(update={"search": "nexusphp"})]})
+        self.search.return_value = SearchResult(error="Prowlarr did not answer")
+        item = search_service.SearchItem("Some Film", 2024, None, MediaType.MOVIE)
+        with mock.patch.object(search_service, "_with_session", mock.AsyncMock(return_value=client)):
+            result = run(search_service.search_for(item, config))
+        self.assertEqual(([r.title for r in result.results], result.error), ([wrong.name], None))
+
+    def test_a_list_where_nothing_fits_still_ends_with_what_is_too_small(self) -> None:
+        small, large = hit("Some.Other.Film.2019.720p", 2 * MIB), hit("Some.Other.Film.2019.1080p")
+        item = search_service.SearchItem("Some Film", 2024, None, MediaType.MOVIE, tmdb_title="The Invented Lighthouse")
+        self.search.side_effect = [SearchResult(results=[small]), SearchResult(results=[large])]
+        self.assertEqual(run(search_service.search_for(item, CONFIG)).results, [large, small])
+
+        found = [SimpleNamespace(
+            name=r.title, size_bytes=r.size, seeders=1, leechers=0, torrent_id=r.title, detail_url="d", download_url=r.title,
+        ) for r in (small, large)]
+        client = SimpleNamespace(search_with_status=mock.Mock(return_value=(found, None)))
+        config = CONFIG.model_copy(update={
+            "providers": [CONFIG.providers[0].model_copy(update={"search": "nexusphp"})]})
+        self.search.side_effect = [SearchResult(), SearchResult()]
+        with mock.patch.object(search_service, "_with_session", mock.AsyncMock(return_value=client)):
+            result = run(search_service.search_for(item, config))
+        self.assertEqual([r.title for r in result.results], [large.title, small.title])
 
     def test_a_release_that_does_not_fit_does_not_end_the_search(self) -> None:
         """TMDB's title, then each provider, are asked once each as when nothing was found."""

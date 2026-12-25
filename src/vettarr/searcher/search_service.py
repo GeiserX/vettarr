@@ -39,7 +39,7 @@ from vettarr.models import (
     record_torrent_origin,
 )
 from vettarr.searcher import providers
-from vettarr.searcher.fits import UNREADABLE, fits, too_small
+from vettarr.searcher.fits import UNREADABLE, episode_asked, fits, too_small
 from vettarr.searcher.prowlarr_client import (
     ProwlarrClient,
     SearchResult,
@@ -136,6 +136,19 @@ class SearchItem:
     imdb_id: str | None = None
     tmdb_original_title: str | None = None
     episode: str | None = None
+
+
+def asked_of(row: Any, check: Any) -> SearchItem:
+    """What is searched for, and what a release is compared with, for an item's row and its content check."""
+    from vettarr import delivery
+
+    if check is not None and delivery._doubted_match(row) is not None:
+        check = None
+    return SearchItem(
+        row.title, row.year, row.season, row.media_type,
+        **{name: getattr(check, name, None) for name in ("tmdb_title", "tmdb_id", "imdb_id", "tmdb_original_title")},
+        episode=episode_asked(row.season, row.raw_text),
+    )
 
 
 # --- providers -------------------------------------------------------------
@@ -387,6 +400,11 @@ def _doubt(name: str | None, size: Any, item: Any) -> str | None:
     if ok and too_small(size, item.media_type):
         return f"it is only {max(1, size // 1024 ** 2)} MB"
     return None if ok else why
+
+
+def still_best(title: str | None, size: Any, row: Any, check: Any) -> bool:
+    """Whether a stored ``best_match_*`` is the item's title. An older version stored the first one found."""
+    return bool(title) and _doubt(title, size, asked_of(row, check)) is None
 
 
 def first_that_fits(result: SearchResult, item: Any) -> TorrentResult | None:

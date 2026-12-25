@@ -113,6 +113,8 @@ def _matches(criterion, row) -> bool:
             return left is right
         if op is operators.is_not:
             return left is not right
+        if op is operators.is_not_distinct_from:
+            return left == right
         if left is None or right is None:
             return False
         return bool(op(left, right))
@@ -263,6 +265,17 @@ class FakeSession:
             row for row in self.store.rows[entity].values()
             if statement.whereclause is None or _matches(statement.whereclause, row)
         ]
+        if entity is MediaItem and statement._setup_joins:
+            # The duplicate check: each item beside its content check, if it has one.
+            [(target, _, _, how)] = statement._setup_joins
+            assert target.name == ContentCheck.__tablename__ and how["isouter"]
+            checks = {c.media_item_id: c for c in self.store.all(ContentCheck)}
+            return _Result([
+                (*(getattr(checks.get(r.id), d["name"], None) if d["entity"] is ContentCheck else getattr(r, d["name"])
+                   for d in described[:-1]),
+                 ((r.signals or {}).get("_identity") or {}).get("ok"))
+                for r in rows
+            ])
         for clause in reversed(statement._order_by_clauses):
             descending = False
             if isinstance(clause, UnaryExpression):

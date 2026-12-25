@@ -44,8 +44,11 @@ def too_small(size: Any, media_type: MediaType) -> bool:
     return isinstance(size, int) and 0 < size < _SMALLEST.get(media_type, 0)
 
 
-def fits(name: str | None, item: Any) -> tuple[bool, str]:
+def fits(name: str | None, item: Any, *, copy: bool = False) -> tuple[bool, str]:
     """Whether a release of this name is the item, and why not when it is not.
+
+    ``copy`` is for the duplicate check, never for a download: it asks whether the name may be a copy,
+    so an article more or less, the season and the year of a series are no reason for a no.
 
     ``item`` is an ``ItemRef`` or a ``SearchItem``. Its ``episode`` says that
     the request asked for that episode, not for the season.
@@ -53,6 +56,8 @@ def fits(name: str | None, item: Any) -> tuple[bool, str]:
     text = _prepared(name or "")
     if len(text) > _LONGEST_NAME or not fold(text):
         return False, UNREADABLE
+    if _PROGRAM.search((name or "").rstrip(" .")):
+        return False, "it is a program"
     file = _FILE.search((name or "").strip())
     kind, wanted = _KIND.get(file[1].lower()) if file else None, _WANTED.get(item.media_type)
     # A film's name may end in its sound: "Some.Film.1080p.FLAC".
@@ -64,16 +69,16 @@ def fits(name: str | None, item: Any) -> tuple[bool, str]:
         return _fits_issue(text, item)
     if item.media_type in (MediaType.EBOOK, MediaType.AUDIOBOOK, MediaType.MUSIC):
         return _fits_book(text, item)
-    return _fits_video(text, item)
+    return _fits_video(text, item, copy)
 
 
 def episode_asked(season: str | None, raw_text: str | None) -> str | None:
     """The episodes a post names, when it names no whole season: an item keeps only the season of "S02E05"."""
-    asked, named = _seasons(_ascii_dashes(season or "")), _seasons(_ascii_dashes(raw_text or ""))
-    episodes = sorted((s, e) for s, e in named.episodes if s in asked.whole)
-    if named.whole or not episodes:
-        return None
-    return " ".join(f"S{s:02d}E{e:02d}" for s, e in episodes)
+    asked, text = _seasons(_ascii_dashes(season or "")), (raw_text or "").strip()
+    # With no season it may be the day of a daily show. Further down, a day is when something was posted.
+    named = _seasons(_ascii_dashes(text if asked else text.partition("\n")[0]))
+    episodes = sorted((s, e) for s, e in named.episodes if s in asked.whole or (not asked and s > 99))
+    return " ".join(_called(*e) for e in episodes) if episodes and not named.whole else None
 
 
 # --- reading words ----------------------------------------------------------
@@ -89,9 +94,12 @@ _WANTED = {
     MediaType.MOVIE: _VIDEO, MediaType.SERIES: _VIDEO, MediaType.AUDIOBOOK: _SOUND, MediaType.MUSIC: _SOUND,
     MediaType.EBOOK: _BOOK, MediaType.MAGAZINE: _BOOK, MediaType.COMIC: _BOOK,
 }
-_EXTENSION = re.compile(rf"\.(?:{'|'.join(_KIND)}|torrent|iso|zip|rar)$", re.IGNORECASE)
+_EXTENSION = re.compile(rf"(?:[\s.]true)?\.(?:{'|'.join(_KIND)}|torrent|iso|zip|rar)$", re.IGNORECASE)
 # ".epub", "[EPUB]", ".EPUB-KITE"
 _FILE = re.compile(rf"[.\[(]({'|'.join(_KIND)})[\])]?(?:-\w+)?$", re.IGNORECASE)
+_PROGRAM = re.compile(r"\.(?:exe|msi|bat|cmd|scr|com|lnk|apk|dmg|pkg|jse?|vb[es]?|wsf|hta|ps1|pif|jar)$", re.IGNORECASE)
+# "(ES)": a language. "(US)" is not here: it may be another country's version.
+_MARK = re.compile(r"[(\[](?:es|en|fr|de|it|pt|nl|pl|ru|ja|jp|ko|ca|sv|cs|hu|tr|zh)[)\]]", re.IGNORECASE)
 _LETTERS = str.maketrans({
     "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ß": "ss", "đ": "d", "Đ": "D", "ł": "l", "Ł": "L",
     "ı": "i", "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "²": " 2", "³": " 3", "™": "", "®": "", "©": "",
@@ -103,6 +111,8 @@ _COUNT = {word: str(n) for n, words in enumerate((
     "nine nueve", "ten diez"), 1) for word in words.split()}
 # "&" is dropped as punctuation, so the word is too.
 _AND = frozenset(("and", "y", "und"))
+# One word for each of these, in front of a number.
+_MARKERS = {"volume": "vol", "volumen": "vol", "parte": "part", "libro": "book"}
 _JOINERS = re.compile(r"(?<=\w)[-·•*](?=\w)")
 # Where a word of a release name ends. An apostrophe is inside one.
 _WORD = re.compile(r"[^\s\-._,:;!?¡¿()\[\]{}/\\|+&~…–—\"“”«»*#·•=【】]+")
@@ -110,7 +120,7 @@ _WORD = re.compile(r"[^\s\-._,:;!?¡¿()\[\]{}/\\|+&~…–—\"“”«»*#·�
 
 def _prepared(text: str) -> str:
     text = unicodedata.normalize("NFC", text.strip().translate(_LETTERS))
-    return _EXTENSION.sub("", text).replace("_", " ")
+    return _MARK.sub(" ", _EXTENSION.sub("", text)).replace("_", " ").strip()
 
 
 def _token(word: str) -> str:
@@ -141,7 +151,9 @@ def _forms(text: str) -> frozenset[tuple[str, ...]]:
         for ws in (words, _join_letters(words)):
             kept = [w for w in ws if w not in _AND] or ws
             if kept:
-                out.add(tuple(_token(w) for w in kept))
+                kept = [_token(w) for w in kept]
+                out.add(tuple(
+                    _MARKERS.get(w, w) if after.isdecimal() else w for w, after in zip(kept, [*kept[1:], ""], strict=True)))
     return frozenset(out)
 
 
@@ -176,35 +188,42 @@ _TAG = re.compile(
     r"|web-?dl|web-?rip|blu-?\s?ray|b[dr]-?(?:rip|remux|mux)|bd(?:25|50)?|microhd|hdtv|pdtv|dsr|tvrip|satrip|vhsrip"
     r"|dvd(?:rip|scr|[59])?|hdrip|hdcam|hdts|telesync|telecine|screener|remux|amzn|nf|dsnp|hmax|atvp|hulu|pcok"
     r"|[xh][\s-]?26[456]|hevc|avc|av1|xvid|divx|(?:8|10)[\s-]?bits?|hdr\d*|dolby|dv|e?ac3|aac|dts|ddp?\d?|truehd|atmos"
-    r"|flac|mp3|opus|ogg|alac|\d{2,3}\s?kbps|epub|pdf|mobi|azw3?|fb2|djvu|cb[zr7]|m4[ab]|cd|vinyl)(?!\w)")
+    r"|flac|mp3|opus|ogg|alac|\d{2,3}\s?kbps|epub|(?:true\s)?pdf|mobi|azw3?|fb2|djvu|cb[zr7]|m4[ab]|cd|vinyl)(?!\w)")
 # Words a release puts between the title and those tags, languages and cuts of the film.
 _LOOSE = re.compile(
-    r"(?:spanish|espanol|castellano|latino|english|ingles|eng|esp|spa|v[om]?s?e|vos?|french|truefrench|vostfr|vff?"
-    r"|german|deutsch|italian|italiano|ita|japanese|korean|russian|portuguese|nordic|swedish|norwegian|danish|finnish"
-    r"|dutch|polish|hindi|catalan|multi\w*|dual(?:\saudio)?|dl|dubbed|subbed|subs?|subtitled|subtitulado|audio"
+    r"(?:(?:spanish|castellano|latino|english|french|german|italian|japanese|korean|russian|portuguese|nordic|swedish"
+    r"|norwegian|danish|finnish|dutch|polish|hindi|catalan)(?:\sedition)?|espanol|ingles|eng|esp|spa|v[om]?s?e|vos?"
+    r"|truefrench|vostfr|vff?|deutsch|italiano|ita|hq|hc|tpb|hoe?rbuch|multi\w*|dual(?:\saudio)?|dl|dubbed|subbed|subs?|subtitled|subtitulado|audio"
     r"|(?:(?:the\s)?(?:director'?\s?s|final|extended|theatrical|international)\s(?:cut|edition|version))|extended|unrated"
     r"|uncut|theatrical|uncensored|(?:\d+(?:st|nd|rd|th)\s)?(?:anniversary|special|collector'?\s?s|deluxe|limited|revised"
     r"|updated|expanded|unabridged|kindle|digital|illustrated)\sedition|(?:\d+(?:st|nd|rd|th)|first|second|third)\sedition"
     r"|remaster(?:ed)?|restored|criterion|imax|open\smatte|3d|hybrid|custom|proper|repack|rerip|internal|limited|retail"
-    r"|the\scomplete\sseries|complet[ea]|(?:mini|limited|tv)[\s-]?series|miniserie|full|pack|v\d|unabridged|audiobook"
-    r"|audiolibro|ebook|digital|scan|deluxe|lp|ep|ost)(?!\w)")
+    r"|complet[ea]|(?:mini|limited|tv)[\s-]?series|miniserie|full|pack|v\d|unabridged|audiobook"
+    r"|audiolibro|ebook|digital|scan|deluxe|lp|ep)(?!\w)")
 # The same, but only after the year: in front of it they may be words of a longer title.
 _LOOSE_LATER = re.compile(
-    r"(?:cam|ts|tc|hdtc|hc|hq|md|dc|dovi|v\so\ss(?:\se)?|pal|ntsc|redux|rip|colorized|criterion\scollection|cast|ing|ger|fra|jpn|kor|rus|por|hin"
+    r"(?:cam|ts|tc|hdtc|real|md|dc|dovi|v\so\ss(?:\se)?|pal|ntsc|redux|rip|colorized|criterion\scollection|cast|ing|ger|fra|jpn|kor|rus|por|hin"
     r"|turkish|arabic|thai|chinese|mandarin|cantonese|greek|czech|hungarian|romanian|ukrainian|hebrew|tamil|telugu|indonesian"
     r"|\w*subs?|legendado|\w*dub|dublado|doblad[ao]|lektor|(?:h|half|full)?[\s-]?(?:sbs|ou)"
     r"|(?:ultimate|diamond|platinum|alternate|rogue|producer'?\s?s)\s(?:cut|edition|version)"
     r"|(?:ma|ip|it|max|cr|stan|pmtp|hbo|now)(?=[\s-]web)|(?:tmdb|imdb|tvdb)(?:id)?[\s-]\w+)(?!\w)")
-_WHOLE_SERIES = re.compile(r"(?:the\s)?complete\sseries(?!\w)|(?:la\s)?serie\scompleta(?!\w)")
+_WHOLE_SERIES = re.compile(
+    r"(?:(?:the\s)?complete\s(?:series|collection)|(?:the\s)?(?:complete\s)?box[\s-]?set|all\s(?:the\s)?seasons"
+    r"|(?:la\s)?(?:mini)?series?\scomplet[ea]|todas\slas\stemporadas|integrale)(?!\w)")
+_BATCH = re.compile(r"batch(?!\w)")
 _SERIES_WORD = re.compile(r"(?<!\w)(?:mini)?series?(?!\w)")
-# "COMPLETE.BLURAY" is a whole disc, of a film as well.
-_COMPLETE = re.compile(r"(?<!\w)complet[ea](?!\w|[\s-]+(?:uhd|blu|bd|dvd))")
+# "COMPLETE.BLURAY" is a whole disc, and "Complete Collection" a set, of films as well.
+_COMPLETE = re.compile(r"(?<!\w)(?:batch|complet[ea])(?!\w|[\s-]+(?:uhd|blu|bd|dvd|box|collection))")
 # A remake of another country bears the same name.
 _COUNTRY = re.compile(r"(us|uk|au|nz)(?!\w)")
 _AKA = re.compile(r"(?<=\S)[\s.(\[]+aka[\s.]+", re.IGNORECASE)
 _ARTICLE = re.compile(r"^(?:the|an?|el|la|los|las)[\s.]+(?=\S)", re.IGNORECASE)
 # "[Group] Some Show - 01 [1080p]"
-_NUMBER_ONLY = re.compile(r"^\s+-\s+(\d{1,3})(?:v\d)?(?!\w)")
+_NUMBER_ONLY = re.compile(r"^\s+-\s+(\d{1,3}|(?!19|20)\d{4})(?:v\d)?(?!\w)")
+# "Some Show (01-26)": all of a season, not its first few.
+_ALL_EPISODES = re.compile(r"^[\s(\[-]+0*1\s?[-~]\s?[1-9]\d{1,2}(?![\w-])")
+# "Some.Film.2024-KiTE": who made it, by its capitals. "2024-Reloaded" may be more of the title.
+_GROUP = re.compile(r"(?:19|20)\d\d[)\]]?-(?![IVX]+\b)(\w*[A-Z]\w*[A-Z]\w*)")
 _PART = re.compile(rf"(?<!\w)(?:part|parte|vol|volume|volumen)\s?{_N}(?!\w)")
 _GAP = re.compile(r"[\s-]*")
 _ANY_TAG = re.compile(rf"(?<!\w){_TAG.pattern}")
@@ -227,6 +246,8 @@ _EPISODE = re.compile(r"(?<!\w)s(\d{1,2})[\s-]?((?:[\s-]?e\d{1,4})+)(?:-(\d{1,4}
 _EPISODE_X = re.compile(r"(?<!\w)(\d{1,2})x(\d{1,3})(?:-(\d{1,3}))?(?!\w)")
 _EPISODE_ONLY = re.compile(
     r"(?<!\w)(?:episode|episodio|ep|cap|capitulo|e)\s?\d{1,4}(?!\w)|(?<=\d) - \d{1,4}(?!\w)")
+# A daily show names its episodes by their day: kept as season 2024, episode 315.
+_DAY = re.compile(r"(?<!\w)((?:19|20)\d\d)[\s-](0[1-9]|1[0-2])[\s-]([0-3]\d)(?!\w)")
 _RANGE_SPAN = 60
 
 
@@ -250,14 +271,6 @@ def _seasons(text: str) -> _Seasons:
             numbers = list(range(numbers[0], min(int(last) if last else numbers[-1], numbers[0] + 400) + 1)) or numbers
         out.episodes.update((season, n) for n in numbers)
 
-    def read_episodes(m: re.Match[str]) -> str:
-        episodes(int(m[1]), [int(n) for n in re.findall(r"\d+", m[2])], m[3], "-" in m[2].strip(" -"))
-        return " "
-
-    def read_x(m: re.Match[str]) -> str:
-        episodes(int(m[1]), [int(m[2])], m[3], False)
-        return " "
-
     def seasons(first: str, last: str | None) -> None:
         a, b = (int(_COUNT.get(n, n)) for n in (first, last or first))
         out.whole.update(range(a, b + 1) if a <= b <= a + _RANGE_SPAN else (a, b))
@@ -270,15 +283,18 @@ def _seasons(text: str) -> _Seasons:
         seasons(numbers[-1], last.lstrip("s") or None)
         return "s"
 
-    def read_named(m: re.Match[str]) -> str:
-        seasons(m[1], m[2])
-        return "s"
-
-    text = _EPISODE_X.sub(read_x, _EPISODE.sub(read_episodes, text))
-    out.piece = bool(_EPISODE_ONLY.search(text))
+    for m in _EPISODE.finditer(text):
+        episodes(int(m[1]), [int(n) for n in re.findall(r"\d+", m[2])], m[3], "-" in m[2].strip(" -"))
+    for m in _EPISODE_X.finditer(text):
+        episodes(int(m[1]), [int(m[2])], m[3], False)
+    text = _EPISODE_X.sub(" ", _EPISODE.sub(" ", text))
+    days = {(int(y), int(m + d)) for y, m, d in _DAY.findall(text)}
+    out.episodes |= days
+    out.piece = bool(days or _EPISODE_ONLY.search(text))
     text = _WHOLE.sub(read_whole, re.sub(r"(s\d{1,2}) - (?=s\d)", r"\1-", text))
-    text = _SEASON_NAMED.sub(read_named, text)
-    for m in _SEASON_NTH.finditer(text):
+    for m in _SEASON_NAMED.finditer(text):
+        seasons(m[1], m[2])
+    for m in _SEASON_NTH.finditer(_SEASON_NAMED.sub("s", text)):
         seasons(m[1], None)
     return out
 
@@ -296,7 +312,7 @@ class _Rest:
 
 
 def _is_season(rest: str) -> bool:
-    patterns = (_EPISODE, _EPISODE_X, _WHOLE, _SEASON_NAMED, _SEASON_NTH, _EPISODE_ONLY)
+    patterns = (_EPISODE, _EPISODE_X, _WHOLE, _SEASON_NAMED, _SEASON_NTH, _EPISODE_ONLY, _DAY)
     return any(p.match(rest) for p in patterns)
 
 
@@ -315,32 +331,29 @@ def _rest(raw: str, others: Iterable[str], series: bool) -> _Rest | None:
         if end:
             raw = raw[end:]
             break
-    text = _ascii_dashes(raw)
+    text, groups = _ascii_dashes(raw), {fold(group) for group in _GROUP.findall(raw)}
     at, lead, country, loose = _GAP.match(text).end(), [], None, False
     while at < len(text):
         rest = text[at:]
-        year = _year_at(rest)
-        if year is not None:
+        if _TAG.match(rest) or _is_season(rest) or _EXTRA.match(rest) or _EXTRA_FIRST.match(rest):
+            break
+        if (year := _year_at(rest)) is not None:
             lead.append(year)
             at += 4
-        elif _TAG.match(rest) or _is_season(rest):
-            break
-        elif _EXTRA.match(rest) or _EXTRA_FIRST.match(rest):
-            break
-        elif (m := (series and _WHOLE_SERIES.match(rest)) or (lead and _LOOSE_LATER.match(rest)) or _LOOSE.match(rest)):
+        elif (m := (series and (_WHOLE_SERIES.match(rest) or _BATCH.match(rest))) or (lead and _LOOSE_LATER.match(rest)) or _LOOSE.match(rest)):
             loose = True
             at += m.end()
         elif (m := _COUNTRY.match(rest)) is not None:
             country, at = m[1], at + m.end()
-        elif loose and re.fullmatch(r"\w+", rest) and text[at - 1] == "-":
-            break  # "Some.Film.SPANISH-GROUP"
+        elif text[at - 1] == "-" and (m := re.match(r"\w+", rest)) and (m[0] in groups or (loose and m[0] == rest)):
+            at += m.end()  # "Some.Film.SPANISH-GROUP"
         else:
             return None
         at += _GAP.match(text[at:]).end()
     tail = text[at:]
     if len(set(lead)) > 1 and not series:
         return None  # "Wonder Woman" is not "Wonder Woman 1984 (2020)".
-    later = [int(y) for y in re.findall(r"(?<!\w)(?:18[89]|19\d|20\d)\d(?!\w)", tail)]
+    later = [int(y) for y in re.findall(r"(?<!\w)(?:18[89]|19\d|20\d)\d(?!\w)", _DAY.sub(" ", tail))]
     named = _seasons(text)
     return _Rest(lead + (later if series or not lead else []), named, bool(_PART.search(text)), country, text)
 
@@ -370,7 +383,7 @@ def _own_names(item: Any) -> list[str]:
     title = item.title or ""
     names = [title, re.sub(r"\s*\((?:19|20)\d{2}\)\s*$", "", title)]
     if item.media_type == MediaType.SERIES:
-        names.append(re.sub(rf"[\s\-–:,(]+(?:(?:{_SEASON_WORDS})\s?\d{{1,2}}|S\d{{1,2}})\)?\s*$", "", title, flags=re.IGNORECASE))
+        names.append(re.sub(rf"[\s\-–:,(]+(?:(?:{_SEASON_WORDS})\s?\d{{1,2}}|S\d{{1,2}}|(?:19|20)\d\d(?:[-. ]\d\d){{2}})\)?\s*$", "", title, flags=re.IGNORECASE))
     return [n for n in dict.fromkeys(map(_prepared, names)) if fold(n)]
 
 
@@ -400,7 +413,7 @@ def _readings(text: str) -> Iterator[tuple[str, list[str]]]:
         yield f"{name} {tail}", names[:n] + names[n + 1:]
 
 
-def _fits_video(text: str, item: Any) -> tuple[bool, str]:
+def _fits_video(text: str, item: Any, copy: bool) -> tuple[bool, str]:
     why, own, series = ANOTHER, _own_names(item), item.media_type == MediaType.SERIES
     checked = [_prepared(n) for n in written_names(getattr(item, "tmdb_title", None), getattr(item, "tmdb_original_title", None))]
     names = list(dict.fromkeys(own + [n for n in checked if fold(n)]))
@@ -415,16 +428,18 @@ def _fits_video(text: str, item: Any) -> tuple[bool, str]:
                 pairs.append((bare, bare_name, True))
             for begin, wanted, article in pairs:
                 for end, exact in _starts(begin, wanted):
-                    after = _NUMBER_ONLY.sub(r" S01E\1", begin[end:]) if series else begin[end:]
+                    after = begin[end:]
+                    if series:
+                        after = _NUMBER_ONLY.sub(r" S01E\1", _ALL_EPISODES.sub(" S01 ", after))
                     rest = _rest(after, (n for n in names if n != name), series)
                     if rest is None:
                         continue
                     # Not quite the name: something else has to agree.
                     if not exact and not (rest.years and item.year):
                         continue
-                    if article and item.year not in rest.years and not (item.season and rest.seasons):
+                    if article and not copy and item.year not in rest.years and not (item.season and rest.seasons):
                         continue
-                    problem = _problem(rest, item, aside)
+                    problem = _problem(rest, item, aside, copy)
                     if problem is None and strange and (translated or not (rest.years and item.year)):
                         problem = (
                             "its other name is not one of the title's" if translated
@@ -435,9 +450,10 @@ def _fits_video(text: str, item: Any) -> tuple[bool, str]:
     return False, why
 
 
-def _problem(rest: _Rest, item: Any, aside: str) -> str | None:
+def _problem(rest: _Rest, item: Any, aside: str, copy: bool) -> str | None:
     """What a name that has the title still says against it. ``aside`` is what was skipped to find the title."""
-    if not _near(rest.years, item.year):
+    any_season = copy and item.media_type == MediaType.SERIES
+    if not any_season and not _near(rest.years, item.year):
         return f"it is from {rest.years[0]}, not {item.year}"
     if rest.country and not (rest.years and item.year):
         return f"it is the {rest.country.upper()} version, which may be another one"
@@ -450,6 +466,8 @@ def _problem(rest: _Rest, item: Any, aside: str) -> str | None:
         if rest.seasons or _SERIES_WORD.search(rest.text):
             return "it is a series"
         return ANOTHER if rest.part else None
+    if any_season:
+        return None
     asked = _seasons(_ascii_dashes(getattr(item, "episode", None) or item.season or ""))
     if not asked:
         if item.media_type != MediaType.SERIES:
@@ -463,18 +481,20 @@ def _said(seasons: Iterable[int]) -> str:
     return ", ".join(f"S{n:02d}" for n in sorted(seasons)[:6])
 
 
+def _called(season: int, episode: int) -> str:
+    return f"S{season:02d}E{episode:02d}" if season < 100 else f"{season}-{episode // 100:02d}-{episode % 100:02d}"
+
+
 def _season_problem(rest: _Rest, asked: _Seasons) -> str | None:
     has = rest.seasons
     if asked.episodes:
         lacking = [(s, e) for s, e in sorted(asked.episodes) if (s, e) not in has.episodes and s not in has.whole]
         if not lacking and not (rest.part and not has.episodes):
             return None
-        s, e = lacking[0] if lacking else min(asked.episodes)
-        return f"it does not name S{s:02d}E{e:02d}"
+        return f"it does not name {_called(*(lacking or sorted(asked.episodes))[0])}"
     if has.episodes and not asked.whole <= has.whole or (has.episodes and not has.whole):
-        s, e = min(has.episodes)
         more = "episodes" if len(has.episodes) > 1 else "one episode"
-        return f"it is {more} (S{s:02d}E{e:02d}), not {'the season' if asked.whole else 'the series'}"
+        return f"it is {more} ({_called(*min(has.episodes))}), not {'the season' if asked.whole else 'the series'}"
     if has.piece:
         return f"it is one episode, not {'the season' if asked.whole else 'the series'}"
     if not asked.whole <= has.whole:
@@ -516,9 +536,8 @@ def _person(text: str) -> bool:
 
 def _agrees(author: str, segment: str) -> bool:
     record = book_client.BookRecord("", [segment])
-    if book_client._authors_agree(book_client.BookQuery("", "", author), record):
-        return True
-    return _same(author, segment) or sorted(fold(author).split()) == sorted(fold(segment).split())
+    return book_client._authors_agree(book_client.BookQuery("", "", author), record) or _same(author, segment) \
+        or sorted(fold(author).split()) == sorted(fold(segment).split())
 
 
 def _title_and_author(item: Any) -> tuple[str, str | None]:
@@ -601,7 +620,8 @@ _MONTH = {name: n for names in (
 ) for n, name in enumerate(names.split(), 1)} | MONTHS
 _ISO = re.compile(r"(?<!\d)((?:19|20)\d{2})[\s-](0[1-9]|1[0-2])(?:[\s-]([0-3]\d))?(?!\d)")
 _ISO_BACK = re.compile(r"(?<!\d)(?:([0-3]\d)[\s-])?(0[1-9]|1[0-2])[\s-]((?:19|20)\d{2})(?!\d)")
-_ISSUE_WORD = re.compile(r"(?<!\w)(?:issue|numero|num|no|nº|n°|n)\s?(?=\d)|#\s*")
+_ISSUE_WORD = re.compile(r"(?<!\w)(?:issue|numero|num|nr|no|nº|n°|n)\s?(?=\d)|#\s*")
+_ALL_TAGS = re.compile(rf"(?:{_LOOSE.pattern}(?:\s+|$))*(?:{_TAG.pattern}|$)")
 _MONTHS = "|".join(sorted(_MONTH, key=len, reverse=True))
 _DAY_BEFORE = re.compile(rf"(?<![\w#])([0-3]?\d)\s(?:de\s)?({_MONTHS})(?!\w)")
 _DAY_AFTER = re.compile(rf"(?<!\w)({_MONTHS})\s([0-3]?\d)(?!\w)")
@@ -627,12 +647,7 @@ def _issue(text: str, year: int | None = None) -> _Issue:
     t = _ISO.sub(lambda m: iso(m[1], m[2], m[3]), t)
     t = _ISO_BACK.sub(lambda m: iso(m[3], m[2], m[1]), t)
     t = " ".join(t.replace("-", " ").split())
-    for word in re.finditer(r"\S+", t):
-        if word.start() and _TAG.match(t[word.start():]):
-            t = t[: word.start()].strip()
-            break
-    while (m := re.search(r"\s(\S+)$", t)) and _LOOSE.fullmatch(m[1]):
-        t = t[: m.start()]
+    t = next((t[: word.start()].strip() for word in re.finditer(r"(?<=\s)\S+", t) if _ALL_TAGS.match(t[word.start():])), t)
     t = re.sub(r"(?<!\w)(?:v|vols?|volume|volumen)\s?(?=\d)", "vol ", _ISSUE_WORD.sub("#", t))
     day = None
     if m := _DAY_BEFORE.search(t):
@@ -641,10 +656,8 @@ def _issue(text: str, year: int | None = None) -> _Issue:
         day, t = int(m[2]), f"{t[:m.start()]} {m[1]} {t[m.end():]}"
     years = [int(y) for y in re.findall(r"(?<![\w#])(?:19|20)\d{2}(?!\w)", t)]
     t = re.sub(r"(?<![\w#])(?:19|20)\d{2}(?!\w)", " ", t)
-    issue = re.search(r"#(\d{1,5})(?!\w)", t) or next(iter(list(_BARE_NUMBER.finditer(t))[-1:]), None)
-    if issue and issue.start() == 0:
-        issue = None
-    if issue:
+    numbers = [*re.finditer(r"#(\d{1,5})(?!\w)", t), *reversed(list(_BARE_NUMBER.finditer(t)))]
+    if issue := next((m for m in numbers if m.start()), None):
         t = f"{t[:issue.start()]} {t[issue.end():]}"
     month = re.search(rf"(?<!\w)({_MONTHS})(?!\w)", t)
     if month and t.strip() != month[1]:  # A comic may be called "Marco".

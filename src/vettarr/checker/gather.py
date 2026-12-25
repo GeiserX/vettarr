@@ -696,16 +696,14 @@ async def costly_signals(
         )
         if not getattr(item, "title", None):
             return {"already_requested": missing("no title to compare")}
-        return {"already_requested": bool(await pipeline._matching_title(session, item, statuses))}
+        return {"already_requested": bool(await pipeline._matching_title(session, item, statuses, tmdb=tmdb))}
 
     async def in_download_client() -> dict[str, Any]:
         if not integrations.enabled("qbittorrent"):
             return {"in_download_client": unavailable("qbittorrent")}
         if not getattr(item, "title", None):
             return {"in_download_client": missing("no title to compare")}
-        title = pipeline._dup_title(item)
-        names = await pipeline._get_qbt_names(pipeline._qbt_category(item))
-        return {"in_download_client": any(pipeline.titles_match(title, n, item.media_type) for n in names)}
+        return {"in_download_client": bool(await pipeline._matching_torrent(item, tmdb=tmdb))}
 
     async def disk_free_gb() -> dict[str, Any]:
         if not integrations.enabled("qbittorrent"):

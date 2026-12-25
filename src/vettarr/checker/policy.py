@@ -244,7 +244,7 @@ def _loose(text: Any) -> str:
     A run of Latin letters and digits is a word of its own, also right beside
     another script: "SF映画" reads "sf 映画".
     """
-    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+)", r" \1 ", folding.fold(text)).split())
+    return " ".join(re.sub(f"([a-z0-9{folding.LATIN}]+|\\d+)", r" \1 ", folding.fold(text)).split())
 
 
 def _matches_pattern(words: list[str]) -> re.Pattern[str] | None:
@@ -356,6 +356,8 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
 
 #: What a release nobody rated is listed as. Beside a real rating it says nothing.
 _NOT_RATED = frozenset({"NR", "NOT RATED"})
+#: What stands where a rating would and, alone, rates nothing.
+UNRATED = _NOT_RATED | {"UNRATED", "N/A"}
 
 
 def _telling(country: str, ratings: list[str]) -> list[str]:
@@ -481,21 +483,50 @@ def _signal(name: str, signals: Mapping[str, Any]) -> Any:
     return value if "missing" in value or "unavailable" in value else {**value, **every}
 
 
+def _silence(cond: Condition, value: Any, lists: Mapping[str, list[str]]) -> str | None:
+    """Why a check that did not hit has nothing to clear a title with, or None when it has.
+
+    A decision lets an empty list pass ``any_of``: nothing listed was found in
+    it. That is TMDB's silence about the title, not an answer.
+    """
+    if cond.check == "certification" and isinstance(value, Mapping):
+        if cond.operator == "at_least":
+            return None  # it already reads a country without a rating as missing
+        named = {country for country, _ in map(_split_cert, _words(cond.value, lists))}
+        rated = {
+            str(country).upper() for country, ratings in value.items()
+            if any(r and str(r).upper() not in UNRATED for r in (ratings if isinstance(ratings, list) else [ratings]))
+        }
+        return f"certification: none for {', '.join(sorted(named))}" if named and not named & rated else None
+    if isinstance(value, list) and not any(folding.fold(v) for v in value):
+        return f"{cond.check}: TMDB lists none"
+    return None
+
+
 def _condition(
     cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int,
-    stops: bool = True,
+    stops: bool = True, silence_clears: bool = True,
 ) -> tuple[bool | None, str, Condition | None]:
-    """``check_condition``, plus the leaf whose missing data a missing outcome names."""
+    """``check_condition``, plus the leaf whose missing data a missing outcome names.
+
+    With ``silence_clears`` off, a check that found nothing in nothing
+    (``_silence``) is missing data, not False.
+    """
     if not cond.is_group:
         min_votes = cond.min_votes if cond.min_votes is not None else min_votes_default
-        hit, text = check_rule(cond, _signal(cond.check, signals), lists, min_votes, stops)
+        value = _signal(cond.check, signals)
+        hit, text = check_rule(cond, value, lists, min_votes, stops)
+        if hit is False and not silence_clears and (silence := _silence(cond, value, lists)):
+            hit, text = None, silence
         return hit, text, cond if hit is None else None
     # Every child is checked, none skipped: False settles `all` and True
     # settles `any` whatever a missing child would say, and the text needs
     # every child that hit.
     # `not` turns a hit into its opposite, so what it holds is read for the opposite effect.
     inner = stops if cond.not_ is None else not stops
-    outcomes = [_condition(child, signals, lists, min_votes_default, inner) for child in cond.children]
+    outcomes = [
+        _condition(child, signals, lists, min_votes_default, inner, silence_clears) for child in cond.children
+    ]
     first_missing = next(((text, leaf) for hit, text, leaf in outcomes if hit is None), None)
     if cond.not_ is not None:
         hit, text, leaf = outcomes[0]
@@ -556,6 +587,18 @@ def _without_votes(signals: Mapping[str, Any], why: str) -> dict[str, Any]:
             continue
         out[name] = {"missing": why}
     return out
+
+
+def _votes_that_count(
+    signals: Mapping[str, Any], now: datetime | None
+) -> tuple[Mapping[str, Any], datetime | None, bool]:
+    """The snapshot as of ``now``, when votes start to count, and whether some were left out for it."""
+    votes_from = _votes_from(signals.get(META_RELEASED_ON))
+    if votes_from is None or now is None or _as_utc(now) >= votes_from:
+        return signals, votes_from, False
+    # Votes cast before anyone could watch it say nothing about the title.
+    why = f"votes count from {votes_from.date().isoformat()}, its first full day out"
+    return _without_votes(signals, why), votes_from, True
 
 
 def _group_word(cond: Condition) -> str:
@@ -683,12 +726,8 @@ def evaluate(
         )
 
     min_votes_default = policy.min_votes if policy.min_votes is not None else default_min_votes
-    votes_from = _votes_from(signals.get(META_RELEASED_ON))
     raw_signals = signals
-    masked = votes_from is not None and now is not None and _as_utc(now) < votes_from
-    if masked:
-        # Votes cast before anyone could watch it say nothing about the title.
-        signals = _without_votes(signals, f"votes count from {votes_from.date().isoformat()}, its first full day out")
+    signals, votes_from, masked = _votes_that_count(signals, now)
     # True while every gap is a voted signal: then the wait runs from the day
     # votes start to count, not from the item's arrival.
     voted_only = True
@@ -763,6 +802,105 @@ def evaluate(
         cleared.append(Reason(CLEAR, None, str(identity["text"])))
     cleared.append(Reason(CLEAR, None, f"no rule hit ({len(rules)} checked)"))
     return done(APPROVE, *cleared, *notes)
+
+
+# --- a title already in the library -------------------------------------------
+
+# What the rules say about a title that is already there. ``CLEAR`` is the fifth.
+REFUSED = "refused"
+ASKED = "asked"
+UNCHECKED = "unchecked"
+CLEAR_WITHOUT_GUIDE = "clear_without_guide"
+#: Why a parents-guide signal is missing when the guide is there to ask and nobody did.
+GUIDE_NOT_ASKED = "parents guide not asked"
+
+
+def title_rules(policy: Policy, media_type: str, scope: Scope | None = None) -> tuple[list[Rule], list[Rule]]:
+    """The rules of this type that ``check_title`` checks, and the ones it does not.
+
+    It checks a ``review`` or ``reject`` rule whose every condition reads the
+    title or its parents guide. A title on the shelf has no post, no release
+    and no sender, and it is always in the library.
+    """
+    checked: list[Rule] = []
+    others: list[Rule] = []
+    for rule in applicable_rules(policy, media_type, scope):
+        about_title = all(SIGNALS[leaf.check].group in ("title", "parents_guide") for leaf in rule.leaves())
+        (checked if about_title and rule.on_hit in (REVIEW, REJECT) else others).append(rule)
+    return checked, others
+
+
+def _open_leaves(
+    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes: int, stops: bool = True
+) -> list[Condition]:
+    """Every leaf whose missing data leaves this condition open; a leaf in a settled part is none of them."""
+    if not cond.is_group:
+        return [cond]
+    inner = stops if cond.not_ is None else not stops
+    return [
+        leaf for child in cond.children
+        if _condition(child, signals, lists, min_votes, inner, silence_clears=False)[0] is None
+        for leaf in _open_leaves(child, signals, lists, min_votes, inner)
+    ]
+
+
+def check_title(
+    media_type: str,
+    signals: Mapping[str, Any],
+    policy: Policy,
+    scope: Scope | None = None,
+    *,
+    now: datetime | None = None,
+    default_min_votes: int = 20,
+) -> tuple[str, tuple[Reason, ...]]:
+    """What the rules about the title itself say of one already in the library.
+
+    ``REFUSED``, ``ASKED``, ``UNCHECKED``, ``CLEAR_WITHOUT_GUIDE`` or
+    ``CLEAR``, with the reasons. The hits are the ones ``evaluate`` finds.
+    Missing data is read more strictly: here nothing waits and no
+    ``when_missing`` lets a title through, so ``CLEAR`` means every one of
+    these rules had its data and none hit. ``CLEAR_WITHOUT_GUIDE`` is that,
+    but for the parents guide nobody asked for (``GUIDE_NOT_ASKED``).
+    """
+    mode = type_policy(policy, media_type, scope).mode
+    if mode == "never":
+        return ASKED, (Reason(TYPE, None, f"{media_type} is always reviewed by hand"),)
+    if mode == "always":
+        return UNCHECKED, (Reason(TYPE, None, f"{media_type} is always approved, so no rule was checked"),)
+    rules, others = title_rules(policy, media_type, scope)
+    if not rules:
+        if not others:
+            return ASKED, (Reason(TYPE, None, no_rules_text(media_type)),)
+        return UNCHECKED, (Reason(TYPE, None, f"no rule for {media_type} can be checked here"),)
+
+    min_votes = policy.min_votes if policy.min_votes is not None else default_min_votes
+    signals, _, _ = _votes_that_count(signals, now)
+    found: dict[str, list[Reason]] = {REJECT: [], REVIEW: []}
+    gaps: list[Reason] = []
+    only_the_guide = True
+    for rule in rules:
+        hit, text, _ = _condition(rule, signals, policy.lists, min_votes)
+        if hit:
+            found[rule.on_hit].append(Reason(RULE, rule.id, text))
+            continue
+        if hit is False:
+            hit, text, _ = _condition(rule, signals, policy.lists, min_votes, silence_clears=False)
+        if hit is None:
+            gaps.append(Reason(MISSING, rule.id, text))
+            only_the_guide = only_the_guide and all(
+                signals.get(leaf.check) == missing(GUIDE_NOT_ASKED)
+                for leaf in _open_leaves(rule, signals, policy.lists, min_votes)
+            )
+    if found[REJECT]:
+        return REFUSED, (*found[REJECT], *found[REVIEW])
+    if found[REVIEW]:
+        return ASKED, tuple(found[REVIEW])
+    if gaps and only_the_guide:
+        checked = f"{len(rules) - len(gaps)} of {len(rules)} checked"
+        return CLEAR_WITHOUT_GUIDE, (Reason(CLEAR, None, f"no rule hit ({checked})"),)
+    if gaps:
+        return UNCHECKED, tuple(gaps)
+    return CLEAR, (Reason(CLEAR, None, f"no rule hit ({len(rules)} checked)"),)
 
 
 @dataclass(frozen=True)
