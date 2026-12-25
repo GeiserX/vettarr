@@ -309,10 +309,10 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
     if not isinstance(items, list):
         return None, f"{rule.check}: no data"
     # A value with nothing to read is no value: it neither hits nor clears.
-    items = [i for i in items if fold(i)]
-    words = _words(rule.value, lists)
+    items = [i for i in items if folding.fold(i)]
+    words = [w for w in _words(rule.value, lists) if folding.fold(w)]
     op = rule.operator
-    if not any(fold(w) for w in words):
+    if not words:
         # An empty named list names nothing, so nothing is in it and nothing
         # is measured against it: the rule never hits. `config check` warns.
         return False, ""
@@ -335,10 +335,21 @@ def _check_terms(rule: Condition, value: Any, lists: Mapping[str, list[str]]) ->
     return False, ""
 
 
-def _strictest(country: str, ratings: list[str]) -> list[str]:
-    """The strictest of a country's ratings, or all of them when its scale orders none."""
+#: What a release nobody rated is listed as. Beside a real rating it says nothing.
+_NOT_RATED = frozenset({"NR", "NOT RATED"})
+
+
+def _telling(country: str, ratings: list[str]) -> list[str]:
+    """What decides whether a title may pass: its strictest rating, first, and each one its scale cannot order.
+
+    "Unrated" beside a PG-13 can be a stronger cut, so it is not dropped.
+    """
     ranked = [(rank, r) for r in ratings if (rank := certification_rank(country, r)) is not None]
-    return [max(ranked)[1]] if ranked else ratings
+    if not ranked:
+        return ratings
+    return [max(ranked)[1]] + [
+        r for r in ratings if certification_rank(country, r) is None and r.upper() not in _NOT_RATED
+    ]
 
 
 def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]], stops: bool) -> Outcome:
@@ -354,11 +365,11 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
             # No rating in the rule's country says nothing about the title.
             return None, f"certification: none for {country}"
         line = certification_rank(country, rating)
-        strictest = _strictest(country, have)[-1]
-        rank = certification_rank(country, strictest)
-        if rank is None or line is None:
-            return None, f"certification: {country}:{strictest} cannot be ordered against {rating}"
-        return rank >= line, f"certification: {country}:{strictest}"
+        telling = _telling(country, have)
+        rank = certification_rank(country, telling[0])
+        if rank is not None and line is not None and (rank >= line or len(telling) == 1):
+            return rank >= line, f"certification: {country}:{telling[0]}"
+        return None, f"certification: {country}:{telling[-1]} cannot be ordered against {rating}"
     wanted = [_split_cert(v) for v in _words(rule.value, lists)]
     if not wanted:
         return False, ""
@@ -366,8 +377,8 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
     found = [f"{c}:{have}" for c, r in wanted for have in certs.get(c, ()) if have.upper() == r.upper()]
     if (op == "any_of") != stops:
         # A listed rating lets the title through here, so a mild release must
-        # not speak for a strict one: the country's strictest has to be listed.
-        clear = {c for c, have in certs.items() if all((c, r.upper()) in listed for r in _strictest(c, have))}
+        # not speak for a strict one, nor for one nobody can order.
+        clear = {c for c, have in certs.items() if all((c, r.upper()) in listed for r in _telling(c, have))}
         found = [text for text in found if text.partition(":")[0] in clear]
     if op == "any_of":
         return (True, f"certification: {', '.join(found)}") if found else (False, "")

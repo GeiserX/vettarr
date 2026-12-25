@@ -57,6 +57,18 @@ class RuleTermTests(unittest.TestCase):
         self.assertIs(check(["!!", "comedy"], none_of=["drama"]), True)
         self.assertIs(check(["!!"], any_of=["★"]), False)
 
+    def test_punctuation_a_term_may_keep_is_not_a_term(self) -> None:
+        for mark in ("---", "+", ". :"):
+            with self.subTest(mark=mark):
+                self.assertIs(check([mark], any_of=[mark]), False)
+                self.assertIsNone(check([mark], none_of=["drama"]))
+                self.assertIs(check({"partial": ["drama"]}, matches_any=[mark]), False)
+        self.assertIs(check(["c++"], any_of=["c"]), False, "beside a letter it still counts")
+
+    def test_a_sign_that_is_no_letter_is_not_read_as_one(self) -> None:
+        self.assertIs(check(["映画\ufe0f"], any_of=["映画"]), True, "a variation selector only picks a glyph")
+        self.assertIs(check(["hawai\u02bbi"], any_of=["hawai i"]), True)
+
     def test_a_word_is_matched_whole(self) -> None:
         self.assertIs(check(["東京物語"], matches_any=["東京"]), False)
         self.assertIs(check(["東京 物語"], matches_any=["東京"]), True)
@@ -94,7 +106,7 @@ def record(title, original=None, year=2001, hits=1, mode=MATCH_WITH_YEAR):
 
 class TitleTests(unittest.TestCase):
     def test_a_title_is_itself_in_any_script(self) -> None:
-        for title in ("架空の灯台", "Выдуманный маяк", "가상의 등대", "काल्पनिक दीप", "Φανταστικός Φάρος"):
+        for title in ("架空の灯台", "Выдуманный маяк", "가상의 등대", "काल्पनिक दीप", "Φανταστικός Φάρος", "١٩٨٤", "१२३"):
             with self.subTest(title=title):
                 self.assertEqual(title_similarity(title, title), 1.0)
                 self.assertIsNone(identity_problem(record(title), title, 2001))
@@ -109,6 +121,26 @@ class TitleTests(unittest.TestCase):
         ):
             with self.subTest(a=a):
                 self.assertIn("alike", identity_problem(record(b), a, 2001))
+
+    def test_a_post_that_writes_both_names_is_that_title(self) -> None:
+        for local, original in (("Lumo", "架空の灯台"), ("The Invented Lighthouse", "Выдуманный маяк"), ("Лумо", "灯台")):
+            for post in (f"{local} ({original})", f"{original} / {local}", local, original):
+                with self.subTest(post=post):
+                    self.assertIsNone(identity_problem(record(local, original), post, 2001))
+                    results = [{"title": local, "original_title": original}, {"title": local, "original_title": "海岸"}]
+                    if post not in (local, original):
+                        hits = _exact_title_hits(results, post, ("title", "original_title"))
+                        self.assertEqual(hits, 1)
+                        self.assertIsNone(identity_problem(record(local, original, hits=hits, mode=MATCH_NO_YEAR), post, None))
+
+    def test_a_wrong_name_beside_the_right_one_is_not(self) -> None:
+        for local in ("Lumo", "The Invented Lighthouse Chronicles"):
+            with self.subTest(local=local):
+                self.assertIn("alike", identity_problem(record(local, "海岸"), f"{local} 灯台", 2001))
+
+    def test_two_latin_names_in_a_row_name_nothing(self) -> None:
+        found = record("Invented Light", "Luz Inventada")
+        self.assertIn("alike", identity_problem(found, "Invented Light Luz Inventada", 2001))
 
     def test_a_number_in_a_title_of_another_script_counts(self) -> None:
         self.assertNotEqual(normalise("架空の灯台Ⅱ"), normalise("架空の灯台"))
@@ -147,6 +179,11 @@ class TypedTitleTests(unittest.TestCase):
         self.assertIsNone(self.resolve("★ 2001", self.film("Other", "!!")))
         found = self.resolve("架空の灯台 2001", other, self.film("Invented Light", "架空の灯台"))
         self.assertEqual((found.title, found.year), ("Invented Light", 2001))
+
+    def test_both_names_typed_together_are_that_film(self) -> None:
+        film = self.film("Lumo", "架空の灯台")
+        self.assertIsNotNone(self.resolve("Lumo (架空の灯台) 2001", film))
+        self.assertIsNone(self.resolve("Lumo (海岸の物語) 2001", film))
 
     def test_the_year_still_guards(self) -> None:
         self.assertIsNone(self.resolve("架空の灯台 1990", self.film("Invented Light", "架空の灯台")))

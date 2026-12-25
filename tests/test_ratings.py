@@ -22,7 +22,7 @@ for name, value in {
     os.environ.setdefault(name, value)
 
 from vettarr.checker.gather import title_signals
-from vettarr.checker.policy import APPROVE, REJECT, evaluate
+from vettarr.checker.policy import APPROVE, REJECT, REVIEW, evaluate
 from vettarr.checker.tmdb_client import TMDBClient
 from vettarr.config.schema import Policy
 
@@ -90,19 +90,25 @@ class SeveralRatingsTests(unittest.TestCase):
     def test_a_mild_release_never_lets_a_strict_one_through(self) -> None:
         mild, strict = ["US:G", "US:PG-13"], ["US:R", "US:NC-17"]
         for ratings, passes in ((("R", "PG-13"), False), (("PG-13", "R"), False), (("PG-13", "PG"), True),
-                                (("PG-13", "NR"), True), (("PG-13",), True), (("R",), False)):
+                                (("PG-13", "NR"), True), (("PG-13",), True), (("R",), False),
+                                (("PG-13", "Unrated"), None), (("Unrated", "PG-13"), None), (("PG-13", "Not Rated"), True)):
             with self.subTest(ratings=ratings):
                 signals = title_signals(fetch(*ratings))
                 # "Nothing past this list", three ways to write it.
-                for rule in ({"none_of": mild}, {"any_of": strict}):
-                    self.assertEqual(decide(signals, **rule).outcome == REJECT, not passes, rule)
+                self.assertEqual(decide(signals, none_of=mild).outcome == REJECT, not passes)
+                self.assertEqual(decide(signals, any_of=strict).outcome == REJECT, passes is False)
+                self.assertEqual(decide(signals, at_least="US:R").outcome,
+                                 {True: APPROVE, False: REJECT, None: REVIEW}[passes])
                 self.assertEqual(self.rule(signals, "reject", {"not": {"check": "certification", "any_of": mild}})
                                  == REJECT, not passes)
                 # A rule that approves, over a default that asks a person.
-                for when in ({"check": "certification", "any_of": mild}, {"check": "certification", "none_of": strict},
-                             {"not": {"check": "certification", "any_of": strict}},
+                for when in ({"check": "certification", "any_of": mild},
+                             {"not": {"check": "certification", "at_least": "US:R"}},
                              {"all": [{"check": "certification", "any_of": mild}]}):
-                    self.assertEqual(self.rule(signals, "approve", when) == APPROVE, passes, when)
+                    self.assertEqual(self.rule(signals, "approve", when) == APPROVE, passes is True, when)
+                for when in ({"check": "certification", "none_of": strict},
+                             {"not": {"check": "certification", "any_of": strict}}):
+                    self.assertEqual(self.rule(signals, "approve", when) == APPROVE, passes is not False, when)
 
     def test_the_reason_names_only_what_is_not_listed(self) -> None:
         decision = decide(title_signals(fetch("PG-13", "R")), none_of=["US:PG-13"])

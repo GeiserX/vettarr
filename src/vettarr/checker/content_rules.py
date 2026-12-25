@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 
-from vettarr.checker.folding import beyond_latin, normalise
+from vettarr.checker.folding import beyond_latin, normalise, written_names
 from vettarr.checker.tmdb_client import MATCH_YEAR_DROPPED, TMDBResult
 
 IDENTITY_UNCONFIRMED = "could not confirm this is the same title"
@@ -73,7 +73,7 @@ def _yearless_problem(tmdb: TMDBResult, post_title: str) -> str | None:
     """
     shown = tmdb.title or tmdb.original_title or "?"
     wanted = normalise(post_title)
-    if wanted not in {normalise(tmdb.title), normalise(tmdb.original_title)}:
+    if wanted not in {normalise(name) for name in written_names(tmdb.title, tmdb.original_title)}:
         return (
             f"the post carries no year, and '{post_title}' is not exactly "
             f"'{shown}'"
@@ -103,10 +103,14 @@ def identity_problem(
     if not (post_title or "").strip():
         return "the post carries no title to compare"
 
-    best = max(
-        title_similarity(post_title, tmdb.title),
-        title_similarity(post_title, tmdb.original_title),
-    )
+    names = written_names(tmdb.title, tmdb.original_title)
+    best = max((title_similarity(post_title, name) for name in names), default=0.0)
+    # A long Latin title can match on its own while the name beside it, in
+    # another script, is that of another film.
+    beside = beyond_latin(normalise(post_title))
+    known = [part for name in names if (part := beyond_latin(normalise(name)))]
+    if beside and known:
+        best = min(best, max(SequenceMatcher(None, beside, part).ratio() for part in known))
     if best < TITLE_MATCH_THRESHOLD:
         return (
             f"'{post_title}' and '{tmdb.title or tmdb.original_title or '?'}' "

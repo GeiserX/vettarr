@@ -8,7 +8,7 @@ from functools import cached_property
 
 import httpx
 
-from vettarr.checker.folding import normalise
+from vettarr.checker.folding import normalise, written_names
 from vettarr.config import settings
 from vettarr.config.signals import certification_rank
 from vettarr.models import MediaType
@@ -105,7 +105,7 @@ def _exact_title_hits(results: list, title: str, fields: tuple[str, str]) -> int
         return 0
     hits = 0
     for record in results:
-        if any(normalise(record.get(field)) == wanted for field in fields):
+        if any(normalise(name) == wanted for name in written_names(*(record.get(field) for field in fields))):
             hits += 1
     return hits
 

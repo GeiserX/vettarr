@@ -50,7 +50,7 @@ def normalise(text: str | None) -> str:
     they keep it. "" means there is nothing to compare, never a match.
     """
     t = fold(text or "")
-    if any(c.isalpha() and c >= "\u0370" and not _LATIN_LETTER.match(c) for c in t):
+    if any((c.isalpha() or c.isdecimal()) and c >= "\u0370" and not _LATIN_LETTER.match(c) for c in t):
         return t
     return " ".join(re.sub(r"[^a-z0-9]", " ", t).split())
 
@@ -58,3 +58,15 @@ def normalise(text: str | None) -> str:
 def beyond_latin(folded: str) -> str:
     """The part of a folded title that is not Latin letters or digits."""
     return " ".join(re.sub(f"[a-z0-9{LATIN}]", " ", folded).split())
+
+
+def written_names(title: str | None, original: str | None) -> list[str]:
+    """The ways a post may write a record's name: either title, or both side by side.
+
+    Both only when another script is in one of them: "Lumo (架空の灯台)" is how
+    such a film is posted, while two Latin titles in a row name nothing.
+    """
+    names = [name for name in (title, original) if normalise(name)]
+    if len(names) == 2 and normalise(title) != normalise(original) and any(beyond_latin(normalise(n)) for n in names):
+        names += [f"{title} {original}", f"{original} {title}"]
+    return names

@@ -51,7 +51,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from vettarr import dryrun, events
-from vettarr.checker.folding import normalise
+from vettarr.checker.folding import normalise, written_names
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import OP_APPROVAL, Event, ItemStatus, MediaItem, MediaType
@@ -473,7 +473,7 @@ async def resolve_title(text: str) -> Resolved | None:
             (result.get("name"), result.get("original_name")) if kind == "tv"
             else (result.get("title"), result.get("original_title"))
         )
-        if wanted not in {_fold(n) for n in names if n}:
+        if wanted not in {_fold(n) for n in written_names(*names)}:
             continue
         resolved = _from_tmdb(result, kind)
         if year is not None and (resolved.year is None or abs(resolved.year - year) > 1):
