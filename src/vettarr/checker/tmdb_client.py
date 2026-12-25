@@ -384,7 +384,7 @@ class TMDBClient:
         return result
 
     async def tvdb_id(self, tmdb_id: int) -> int | None:
-        """The TVDB id TMDB lists for a series, or None when it lists none.
+        """The TVDB id TMDB lists for a series, or None when it lists none or TMDB is off.
 
         Sonarr and Seerr know a series by it. Raises when TMDB cannot be
         asked; the caller must not log the error's text, which carries the

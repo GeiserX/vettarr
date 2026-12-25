@@ -25,7 +25,8 @@ Kinds:
 - ``completed``: the target has the files, already had them, is assumed to
   (no torrent hash), or the type is delivered nowhere (target ``none``)
 - ``delivery_failed``: the target would not take the item or lost it, or no
-  release was found (``retrying`` says whether it is asked again)
+  release was found (``retrying``: nobody has to act, because it is asked again
+  or because a copy of the title is downloaded)
 - ``declined``: a Seerr request was declined or removed there, or an
   AudioBookRequest request was removed there
 - ``match_set``: a person set the TMDB title of an item (payload: tmdb_id and
