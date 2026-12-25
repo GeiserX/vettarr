@@ -47,9 +47,9 @@
                 {% if item.kind == 'secret' %}
                 <input class="input" type="password" id="{{ item.id }}" name="{{ f.name }}" autocomplete="new-password"
                        placeholder="{{ 'Leave empty to keep it' if item.state and not ro else '' }}"{% if item.error %} aria-invalid="true" aria-describedby="{{ item.id }}-error"{% endif %}>
-                {% if item.state and block.removable and not ro %}
+                {% if item.state and (block.removable or item.error or item.clearing) and not ro %}
                 <label class="check" for="{{ item.id }}-clear">
-                    <input type="checkbox" id="{{ item.id }}-clear" name="{{ f.name }}-clear" value="1">
+                    <input type="checkbox" id="{{ item.id }}-clear" name="{{ f.name }}-clear" value="1" {% if item.clearing %}checked{% endif %}>
                     <span>Remove it from the file</span>
                 </label>
                 {% endif %}

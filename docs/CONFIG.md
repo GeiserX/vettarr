@@ -727,7 +727,7 @@ With `notify`, each row is POSTed as JSON (under `dry_run` it is a would-have in
 | `auth.trusted_header` | string, not empty | none | Header a trusted reverse proxy sets to the signed-in user, e.g. `Remote-User`. |
 | `base_url` | http(s) URL | none | The address a reviewer's phone reaches the UI at. With it, every review card the bot sends links to the item's page (`<base_url>/item/<id>`), as a link in the text and as an "Open in vettarr" button. Telegram refuses a button to `localhost` or to a host without a dot, so for such an address the card carries the text link only. When it is `https`, the session cookie is `Secure`. |
 
-No `auth` block is valid, and `config check` warns: anyone who reaches the port can approve and reject. The app logs the same warning at start and every page shows an `unprotected` badge. Running the UI for development is in [DEV.md](DEV.md).
+No `auth` block is valid, and `config check` warns: anyone who reaches the port can approve and reject, and can change the settings. The app logs the same warning at start and every page shows an `unprotected` badge. Running the UI for development is in [DEV.md](DEV.md).
 
 **A password.** `vettarr web hash-password` asks for the password twice without echo (or reads one line from stdin) and prints one line, `scrypt:<n>:<r>:<p>:<salt>:<key>`. Put it in an environment variable and reference it: `password_hash: ${WEB_PASSWORD_HASH}`. The line has no `$` in it, so a compose `.env` file leaves it alone. The password needs at least 8 characters.
 

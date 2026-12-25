@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 import requests
 from bs4 import BeautifulSoup
 
-from vettarr import dryrun
+from vettarr import dryrun, private_file
 from vettarr.searcher.providers import USER_AGENT, fill, session_allowed, shown
 from vettarr.searcher.qbittorrent_client import torrent_info_hash
 
@@ -347,7 +347,9 @@ class Unit3dClient:
         jar = MozillaCookieJar(self._cookie_path)
         for c in self.session.cookies:
             jar.set_cookie(c)
-        jar.save(ignore_discard=True, ignore_expires=True)
+        private_file.write(
+            self._cookie_path, lambda target: jar.save(target, ignore_discard=True, ignore_expires=True),
+        )
 
     def ensure_session(self) -> bool:
         """Load cookies, check session, auto-login if expired.
