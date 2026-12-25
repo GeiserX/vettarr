@@ -724,8 +724,8 @@ class LongTitleTests(unittest.TestCase):
                     steps = (lambda: build_query(asked),
                              lambda: best_match([record] * 5, BookQuery(asked, asked, AUTHOR)))
                     for step in steps:
-                        # About 40 ms on a laptop and 110 on a slow runner. A quadratic step takes a second.
-                        self.assertLess(self._seconds(step), 0.35)
+                        # About 40 ms on a laptop and 110 on a slow runner. The mildest quadratic step seen took 380.
+                        self.assertLess(self._seconds(step), 0.25)
 
     @staticmethod
     def _seconds(step) -> float:
