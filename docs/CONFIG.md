@@ -392,7 +392,7 @@ Services the operator runs. Each block is optional; a block that exists is on un
 | `abreq` | `url`, `api_key` (an admin's, sent as `Authorization: Bearer`) | `url`, `api_key` | [`abreq` sources](#audiobookrequest-requests). Never a `deliver` target. |
 | `tmdb` | `api_key`, `language` (`en-US`) | `api_key` | Title metadata: the `title` signals. TMDB answers in `language`: the title the post is compared with, and the genre names a `genre` rule can name. |
 | `imdb_guide` | `min_votes` (`20`) | none | The parents guide: the `imdb.*` signals. On without a block, because it needs no key; it runs only while a rule reads an `imdb.*` signal. A severity voted by fewer than `min_votes` people counts as missing. |
-| `google_books` | `api_key` | none | Book catalogue lookups. Without a key the shared anonymous quota is usually spent, and the lookup fails with `http 429`. A free key fixes it. `config check` warns when the block is on without one. |
+| `google_books` | `api_key` | none | Book catalogue lookups. Without a key the shared anonymous quota is usually spent, and the lookup fails with `http 429`. A free key fixes it. `config check` warns when the block is on without one. With `enabled: false` Google Books is never asked; with no block at all it is asked without a key. |
 | `jellyfin` | `url`, `api_key` | `url`, `api_key` | Library lookups (`in_library`). |
 
 The IMDb parents guide comes from IMDb's undocumented website API. IMDb's terms forbid automated use without its consent: it is for a private, single-user instance at the operator's own risk, and it can stop working without notice. The app never proxies or redistributes it. It sends no browser User-Agent, Origin or Referer, only the client-name header the API needs, and asks at most once every two seconds.
@@ -715,7 +715,8 @@ A book's signals come from a catalogue record, so the record must be the same bo
 - When both titles have a subtitle, the subtitles must agree: `X: The Red Dawn` is not `X: The Black Night`.
 - A bracket that only one title has makes it another book: `(Study Guide)`, `(Graphic Novel)`. The exceptions are a number, which the rule above reads, and an edition.
 - The exact title comes first. Next comes the exact title without its edition, or one side of `Título = Title`, which states one title in two languages. `X / Another book` is two books, so it is not `X`. Last comes a similar title, and only when no other similar title is left.
-- An exact record without subjects never takes those of a record with a subtitle, which can be a study guide. Google Books is asked instead, and without subjects there the book cannot be cleared.
+- An exact record without subjects never takes those of a record with a subtitle, which can be a study guide. Google Books is asked instead, and only its record of that same title counts. Without subjects there, the book cannot be cleared.
+- When the post and the record each name an edition, and not the same one, the subjects still count, because they describe the work. The language, the publisher and the pages are missing, because they describe the other edition.
 
 ### `notify`
 
@@ -760,7 +761,7 @@ Five wrong passwords from one address lock that address for 15 minutes, and the 
 | bot | `telegram.bot_token` is set (it serves reviewers even with no bot source) |
 | seerr source | each source of kind `seerr`: its poll always, its webhook when it has a `webhook_secret` and a `web` block exists |
 | web | a `web` block exists |
-| prowlarr, qbittorrent, radarr, sonarr, seerr, tmdb, google_books, jellyfin | the block exists and is not `enabled: false` |
+| prowlarr, qbittorrent, radarr, sonarr, seerr, tmdb, google_books, jellyfin | the block exists and is not `enabled: false`. Without a `google_books` block, Google Books is still asked, without a key |
 | imdb_guide | not `enabled: false`, and at least one rule reads an `imdb.*` signal |
 | provider `<key>` | each provider; its thank and keep-alive only when enabled |
 | delivery | `deliver` maps at least one type to something other than `none` |

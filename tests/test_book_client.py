@@ -104,7 +104,7 @@ class FormatTagTests(unittest.TestCase):
             "(MP3-Narrated)", "(MP3)", "(Full Cast)", "(M4B)", "(EPUB)",
             "(PDF)", "(MOBI)", "(AZW3)", "(CBR)", "(CBZ)", "(epub)",
             "(EPUB, PDF)", "(MP3 - Full Cast)", "[EPUB]", "[PDF/EPUB]",
-            "( mp3 )", "(Epub y Pdf)", "(full  cast)",
+            "( mp3 )", "(Epub y Pdf)", "(EPUB Y PDF)", "(MP3 AND PDF)", "(full  cast)",
         ):
             with self.subTest(tag=tag):
                 q = build_query(f"Un titulo cualquiera {tag} - Nombre Ejemplo", self.TAGS)
@@ -602,6 +602,17 @@ class JoinedTitleTests(unittest.TestCase):
         self.assertEqual(_pick("La casa 2", "La casa 2 = The house 2"), 0)
         self.assertIsNone(best_match([_listed("La casa = The house")], build_query("La casa - Distinta Persona")))
 
+    def test_each_side_of_a_translation_keeps_its_own_numbers(self) -> None:
+        asked = "Crónica Vol. 1 Parte 2"
+        self.assertEqual(_pick(asked, f"{asked} = Chronicle Vol. 1 Part 2"), 0)
+        self.assertEqual(_pick(asked, f"{asked} = Chronicle"), 0)
+        self.assertIsNone(_pick(asked, f"{asked} = Chronicle Vol. 2 Part 1"))
+
+    def test_the_same_words_as_two_works_are_not_one_with_a_subtitle(self) -> None:
+        self.assertIsNone(_pick("La casa: Otro libro", "La casa / Otro libro"))
+        self.assertIsNone(_pick("La casa / Otro libro", ("La casa", "Otro libro")))
+        self.assertEqual(_pick("La casa: Otro libro", "La casa / Otro libro", ("La casa", "Otro libro")), 1)
+
     def test_two_books_in_one_volume_are_neither_of_them(self) -> None:
         long = "Una historia bastante larga que no acaba nunca"
         for asked, listed in (
@@ -808,6 +819,46 @@ class EditionSearchTests(_LookupCase):
                 with self.subTest(code=code, before=len(before)):
                     verdict = self._check("Crónica (Spanish Edition)", *before, code)
                     self.assertEqual(verdict.error, f"http {code} from Open Library")
+
+
+class SecondOpinionTests(_LookupCase):
+    @staticmethod
+    def _volume(title, *subjects, **more):
+        return _google([{"volumeInfo": {"title": title, "authors": [AUTHOR], "categories": list(subjects), **more}}])
+
+    def test_a_held_record_takes_subjects_only_from_its_own_title(self) -> None:
+        for asked, listed, google, subjects in (
+            ("Crónica", "Crónica", "Crónica: Las noches", []),
+            ("Crónica", "Crónica", "Crónica", ["A"]),
+            ("Crónica", "Crónica: Las noches", "Crónica", ["A"]),
+            ("Crónica", "Crónica: Las noches", "Crónica: Las noches", ["A"]),
+            ("Crónica", "Crónica: Las noches", "Crónica: Los días", []),
+            ("Crónica (2nd Edition)", "Crónica", "Crónica (Second Edition)", ["A"]),
+        ):
+            with self.subTest(asked=asked, listed=listed, google=google):
+                verdict = self._check(asked, self._doc(listed), self._volume(google, "A"))
+                self.assertTrue(verdict.matched)
+                self.assertEqual(verdict.subjects, subjects)
+
+    def test_another_edition_answers_for_the_work_only(self) -> None:
+        facts = {"language": ["eng"], "publisher": ["Example House"], "number_of_pages_median": 300}
+        for asked, listed, same in (
+            ("Crónica (Spanish Edition)", "Crónica (English Edition)", False),
+            ("Crónica (Spanish Edition, 2nd Edition)", "Crónica (English Edition, 2nd Edition)", False),
+            ("Crónica (2nd Edition)", "Crónica [Second Edition]", True),
+            ("Crónica (Spanish Edition)", "Crónica", True),
+            ("Crónica", "Crónica (English Edition)", True),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                verdict = self._check(asked, self._doc(listed, "A", **facts))
+                self.assertEqual(verdict.subjects, ["A"])
+                self.assertEqual((verdict.languages, verdict.publishers, verdict.pages),
+                                 (["eng"], ["Example House"], 300) if same else ([], [], None))
+
+    def test_google_books_that_is_off_is_never_asked(self) -> None:
+        self.assertFalse(self._check("Crónica", _openlibrary([]), google_books=False).matched)
+        self.assertTrue(self._check("Crónica", self._doc("Crónica"), google_books=False).matched)
+        self.assertEqual(self._check("Crónica", 500, google_books=False).error, "http 500 from Open Library")
 
 
 class CatalogueErrorTests(_LookupCase):
