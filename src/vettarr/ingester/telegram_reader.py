@@ -240,15 +240,20 @@ def _text_of(message) -> str:
     """The message as Telethon renders it, in Markdown, with each magnet as it was sent.
 
     A delimiter around a magnet would be read as its last characters, so the
-    formatting stops where a magnet starts and goes on after it.
+    formatting stops where a magnet starts and goes on after it. A magnet hidden
+    behind a word is left out, for `_build_full_text` to add on its own line.
     """
     raw = getattr(message, "raw_text", None) or ""
     # Telegram counts an entity's place in UTF-16 units.
     magnets = [m.span() for m in intake._MAGNET.finditer(add_surrogate(raw))]
-    if not magnets:
+    shown = [
+        e for e in message.entities or []
+        if not (isinstance(e, MessageEntityTextUrl) and intake._MAGNET.match(e.url))
+    ]
+    if not magnets and len(shown) == len(message.entities or []):
         return message.text or ""
     entities = []
-    for entity in message.entities or []:
+    for entity in shown:
         spans = [(entity.offset, entity.offset + entity.length)]
         for start, end in magnets:
             # One further than the magnet: a delimiter right after it would join it.

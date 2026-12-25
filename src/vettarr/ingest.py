@@ -624,7 +624,14 @@ async def read_link_again(text: str, *, source: str | None = None) -> dict:
 
 def names_several(text: str) -> bool:
     """Whether a message holds two magnets, or two titles of one site. Only the first becomes an item."""
-    return any(len({m.group(0) for m in p.finditer(text)}) > 1 for p in (_MAGNET, _IMDB, _TMDB, _TVDB_ID))
+    from vettarr.searcher import providers
+
+    linked = (providers.linked_torrent(settings.config.providers, [url]) for url in _URL.findall(text))
+    return len({found.download_url for found in linked if found}) > 1 or any(
+        # By the id, for one title is linked in several ways; a magnet has none.
+        len({tuple(g.lower() for g in m.groups() if g) or m.group(0).lower() for m in p.finditer(text)}) > 1
+        for p in (_MAGNET, _IMDB, _TMDB, _TVDB_ID, _TVDB_SLUG)
+    )
 
 
 async def read(

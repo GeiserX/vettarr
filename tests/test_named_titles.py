@@ -489,6 +489,12 @@ class TransferTests(LinkCase):
             (f"{FILM_LINK}\n{FILM_LINK}", False),
             (f"{FILM_LINK}\n{IMDB_LINK}", False),  # one title on two sites
             (MAGNET, False),
+            (f"{MAGNET}\n{MAGNET.replace('magnet:', 'MAGNET:')}", False),
+            ("https://www.imdb.com/title/tt7654321/ https://www.IMDB.com/es-es/title/tt7654321/", False),
+            ("https://thetvdb.com/?tab=series&id=81189 https://thetvdb.com/series/81189", False),
+            ("https://thetvdb.com/series/show-a https://thetvdb.com/series/show-b", True),
+            (f"{TRACKER_LINK} {TRACKER_LINK}", False),
+            (f"{TRACKER_LINK} {TRACKER_LINK}7", True),
         ):
             with self.subTest(text=text):
                 said = self._bot_gets("private", INBOX_USER_CHAT, text, **added).await_args.args[0]
@@ -531,6 +537,13 @@ class MagnetTextTests(unittest.TestCase):
         raw = f"{odd} {MAGNET}"
         text = self.read(raw, [MessageEntityCode(0, len(raw))])
         self.assertEqual(self.magnets(text), [odd, MAGNET])
+
+    def test_a_magnet_behind_a_word_is_the_one_that_was_linked(self) -> None:
+        hidden = MAGNET.replace("a" * 40, "b" * 40)
+        self.assertEqual(self.read("Get it here", [MessageEntityTextUrl(0, 6, hidden)]), f"Get it here\n{hidden}")
+        text = self.read(f"Get it here\n{MAGNET}", [MessageEntityTextUrl(0, 6, hidden), MessageEntityBold(7, 4)])
+        self.assertEqual(self.magnets(text), [MAGNET, hidden])
+        self.assertIn("**here**", text)
 
     def test_a_magnet_that_labels_a_link_keeps_the_link(self) -> None:
         text = self.read(MAGNET, [MessageEntityTextUrl(0, len(MAGNET), TRACKER_LINK)])
