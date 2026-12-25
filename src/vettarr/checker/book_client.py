@@ -101,7 +101,7 @@ _AUTHOR_SEP = re.compile(r"\s+[-–—]\s+")
 DEFAULT_FORMAT_TAGS: tuple[str, ...] = tuple(ReleaseWords().format_tags)
 DEFAULT_EDITION_TAGS: tuple[str, ...] = tuple(ReleaseWords().edition_tags)
 DEFAULT_COMPANION_WORDS: tuple[str, ...] = tuple(ReleaseWords().companion_words)
-_TAG_JOIN = re.compile(r"\s*[-,/+&]\s*|\s+(?:y|and)\s+|\s+")
+_TAG_JOIN = re.compile(r"\s*[-,/+&]\s*|\s+(?:y|and)\s+|\s+", re.IGNORECASE)
 _CLOSED_BRACKET = re.compile(r"[(\[]([^()\[\]]*)[)\]]")
 # A longer bracket is never a list of tags, which bounds the cost of reading one.
 _LONGEST_TAG = 100
@@ -250,8 +250,7 @@ def _parts(rest: str) -> tuple[list[str], list[str], set[str]]:
 
 
 def _same_book(asked: str, listed: str) -> bool:
-    if (similarity(_BRACKET.sub(" ", asked), _BRACKET.sub(" ", listed)) < MATCH_THRESHOLD
-            or ("/" in asked) != ("/" in listed)):
+    if similarity(_BRACKET.sub(" ", asked), _BRACKET.sub(" ", listed)) < MATCH_THRESHOLD:
         return False
     (na, rest_a), (nb, rest_b) = _read(asked), _read(listed)
     (unseen_a, subs_a, brackets_a), (unseen_b, subs_b, brackets_b) = _parts(rest_a), _parts(rest_b)
@@ -267,7 +266,13 @@ def _same_book(asked: str, listed: str) -> bool:
 def _translated(asked: str, listed: str) -> bool:
     """ "Título = Title" states one title in two languages, and one of them is the title asked."""
     parts = [] if _SUBTITLE_CUT.search(listed) else " ".join(listed.split()).split(" = ")
-    return _plain(asked) in map(_plain, parts) and set(_read(asked)[0]) == set(_read(listed)[0])
+    numbers = _read(asked)[0]
+    return (
+        _plain(asked) in map(_plain, parts)
+        and set(numbers) == set(_read(listed)[0])
+        # "Vol. 1 Parte 2 = Vol. 2 Part 1" has the same numbers and is two books.
+        and all(_read(part)[0] in ((), numbers) for part in parts)
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -394,7 +399,8 @@ def _authors_agree(query: BookQuery, record: BookRecord) -> bool:
 def best_match(records: list[BookRecord], query: BookQuery) -> BookRecord | None:
     """The one record that can be told to be the book asked for, or None."""
     asked, key = query.title, _plain(query.title)
-    records = [r for r in records if key and _authors_agree(query, r)]
+    # "X / Y" is two works, whatever else agrees, and "X: Y" is one.
+    records = [r for r in records if key and _authors_agree(query, r) and ("/" in asked) == ("/" in r.full_title)]
     same = [r for r in records if _plain(r.full_title) == key]
     bare, edition = _split_tags(query.edition_tags, asked)
     if not same and _plain(bare):
@@ -620,20 +626,39 @@ def _google_failure(error: str | None, api_key: str | None) -> str | None:
     return reason
 
 
-def _unread(error: str | None, google_error: str | None, api_key: str | None) -> str | None:
+def _unread(error: str | None, google_error: str | None, api_key: str | None, google_books: bool) -> str | None:
     """Why no catalogue classified the book. A throttle is told apart from a book nobody lists."""
     if error == google_error == _THROTTLED:
         reason = "Open Library and Google Books are both limiting requests (http 429), so the book was not looked up"
         return reason if api_key else f"{reason}; a free key in integrations.google_books.api_key raises that limit"
     ours, theirs = _failure(error, "Open Library"), _google_failure(google_error, api_key)
     if error == _THROTTLED and not theirs:
-        return f"{ours}, which is limiting requests; Google Books has no confident match"
+        reason = f"{ours}, which is limiting requests"
+        return f"{reason}; Google Books has no confident match" if google_books else reason
     if ours and theirs and _THROTTLED in (error, google_error):
         return f"{ours}; {theirs}"
     return theirs if google_error == "http 403" else ours or theirs
 
 
-def _verdict_from(record: BookRecord) -> BookVerdict:
+def _edition(query: BookQuery, title: str) -> tuple[str, tuple[tuple[str, ...], str]]:
+    """The title without its edition brackets, and the edition they state."""
+    bare, edition = _split_tags(query.edition_tags, title)
+    numbers, rest = _read(edition)
+    return _plain(bare), (numbers, _plain(rest))
+
+
+def _same_title(query: BookQuery, record: BookRecord, held: BookRecord) -> bool:
+    """The record has the title asked for, or that of the record already held."""
+    return _edition(query, record.full_title)[0] in {
+        _edition(query, query.title)[0], _edition(query, held.full_title)[0],
+    }
+
+
+def _verdict_from(record: BookRecord, query: BookQuery) -> BookVerdict:
+    asked, listed = (_edition(query, title)[1] for title in (query.title, record.full_title))
+    if asked != listed and ((), "") not in (asked, listed):
+        # The work is the same, so its subjects hold. The rest describes an edition nobody asked for.
+        record = replace(record, languages=[], publishers=[], pages=None)
     return BookVerdict(
         matched=True,
         source=record.source,
@@ -658,6 +683,7 @@ def _ask_openlibrary(query: BookQuery, titles: list[str]) -> tuple[list[BookReco
 def check_book_sync(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
     edition_tags: Iterable[str] | None = None, companion_words: Iterable[str] | None = None,
+    google_books: bool = True,
 ) -> BookVerdict:
     query = build_query(raw_title, format_tags, edition_tags, companion_words)
     if not query.raw:
@@ -672,13 +698,14 @@ def check_book_sync(
 
     match = best_match(records, query)
     if match is not None and match.subjects:
-        return _verdict_from(match)
+        return _verdict_from(match, query)
 
     # Open Library had nothing useful, or takes no requests now. Google Books is the second opinion.
-    google_records, google_error = search_google_books(query, google_api_key)
-    if error == google_error == _THROTTLED:
+    google_records, google_error = search_google_books(query, google_api_key) if google_books else ([], None)
+    if error == _THROTTLED and (google_error == _THROTTLED or not google_books):
         # Nobody was asked. Wait for the first one to be back, if that is soon, and ask it once more.
-        ours, theirs = (_cooldown_left(host) for host in (_OPENLIBRARY_HOST, _GOOGLE_BOOKS_HOST))
+        ours = _cooldown_left(_OPENLIBRARY_HOST)
+        theirs = _cooldown_left(_GOOGLE_BOOKS_HOST) if google_books else math.inf
         if min(ours, theirs) <= _LONGEST_WAIT:
             _sleep(min(ours, theirs))
             if ours <= theirs:
@@ -688,28 +715,31 @@ def check_book_sync(
                 google_records, google_error = search_google_books(query, google_api_key)
 
     google_match = best_match(google_records, query)
+    if match is not None and google_match is not None and not _same_title(query, google_match, match):
+        google_match = None
     # One record, never two thin ones pooled: the first with subjects, else Open Library's.
     found = [record for record in (match, google_match) if record is not None]
     for record in found:
         if record.subjects:
-            return _verdict_from(record)
+            return _verdict_from(record, query)
     if found:
-        return _verdict_from(found[0])
-    return BookVerdict(error=_unread(error, google_error, google_api_key))
+        return _verdict_from(found[0], query)
+    return BookVerdict(error=_unread(error, google_error, google_api_key, google_books))
 
 
 async def check_book(
     raw_title: str, google_api_key: str | None = None, format_tags: Iterable[str] | None = None,
     edition_tags: Iterable[str] | None = None, companion_words: Iterable[str] | None = None,
+    google_books: bool = True,
 ) -> BookVerdict:
-    """Classify a book by its catalogue subjects. Never raises."""
+    """Classify a book by its catalogue subjects. Never raises. ``google_books`` False never asks it."""
     try:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             _executor, check_book_sync, raw_title, google_api_key,
             None if format_tags is None else tuple(format_tags),
             None if edition_tags is None else tuple(edition_tags),
-            None if companion_words is None else tuple(companion_words),
+            None if companion_words is None else tuple(companion_words), google_books,
         )
     except Exception:
         log.exception("Book lookup failed for '%s'", raw_title)

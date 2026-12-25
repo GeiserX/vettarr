@@ -40,6 +40,7 @@ from policy_fixture import FLAGGED_GENRE_ID
 from vettarr import pipeline, review
 from vettarr.config import Settings
 from vettarr.config.loader import load
+from vettarr.config.schema import GoogleBooks
 from vettarr.parser.formats import compile_formats
 from vettarr.checker.book_client import BookVerdict
 from vettarr.checker.content_rules import CONCURRENT_DUPLICATE
@@ -441,6 +442,21 @@ class ProcessItemTests(unittest.TestCase):
         self.assertEqual(list(lookup.await_args.args[2]), ["mp3", "narrated"])
         self.assertEqual(list(lookup.await_args.args[3]), ["tapa dura"])
         self.assertEqual(list(lookup.await_args.args[4]), ["relectura"])
+
+
+    def test_google_books_is_asked_unless_it_is_turned_off(self) -> None:
+        for block, asked in ((None, True), ({}, True), ({"enabled": False}, False)):
+            with self.subTest(block=block):
+                stub = settings_stub()
+                stub.config.integrations.google_books = None if block is None else GoogleBooks(**block)
+                lookup = mock.AsyncMock(return_value=BookVerdict())
+                with (
+                    mock.patch.object(pipeline, "settings", stub),
+                    mock.patch.object(pipeline, "_needed", lambda _item: pipeline._CATALOGUE_SIGNALS),
+                    mock.patch.object(pipeline, "check_book", lookup),
+                ):
+                    asyncio.run(pipeline._lookup_book(make_item(EBOOK_POST, media_type=MediaType.EBOOK, title="Crónica")))
+                self.assertIs(lookup.await_args.args[5], asked)
 
 
 class NonMediaTests(unittest.TestCase):

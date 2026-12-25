@@ -263,6 +263,8 @@ integrations:
   imdb_guide:
     enabled: true
     min_votes: 20
+  # The second opinion about a book. Off, it is never asked. Without a key its
+  # shared quota is usually spent.
   google_books:
     enabled: false
     api_key: ${GOOGLE_BOOKS_API_KEY}
