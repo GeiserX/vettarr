@@ -783,8 +783,8 @@ async def _approved_reasons(item: ItemRef) -> list[dict[str, Any]] | None:
     return delivery._with_reasons(row, []) if row is not None and delivery._approved_by_a_person(row) else None
 
 
-async def _close(item: ItemRef, status: ItemStatus, message: str | None) -> None:
-    """End the approval with nothing added, unless somebody decided otherwise meanwhile."""
+async def _close(item: ItemRef, message: str) -> None:
+    """End the approval in an error with nothing added, unless somebody decided otherwise meanwhile."""
     async with async_session() as session:
         await session.execute(
             update(MediaItem).where(
@@ -792,8 +792,7 @@ async def _close(item: ItemRef, status: ItemStatus, message: str | None) -> None
                 MediaItem.status == ItemStatus.SEARCHING,
                 MediaItem.error_message == OP_APPROVAL,
             )
-            # With no release the count stays: the worker asks again tomorrow.
-            .values(status=status, error_message=message, **(retry.CLEARED if message else {}))
+            .values(status=ItemStatus.ERROR, error_message=message, **retry.CLEARED)
         )
         await session.commit()
 
@@ -862,7 +861,8 @@ async def search_and_download(item: ItemRef) -> str:
     """The post's linked torrent, else `search_for` and its first release that fits.
 
     Returns a status string: 'downloading', 'error', 'no_match', or `HELD`
-    when what was found is not the title that was checked. Raises
+    when what was found is not the title that was checked. 'no_match' leaves
+    the item claimed: `delivery.no_release` ends it with its next date. Raises
     `HandoverError` when something it needs did not answer, with nothing
     written on the item: the caller tries again.
     """
@@ -904,7 +904,7 @@ async def search_and_download(item: ItemRef) -> str:
     if item.external_links and any(r["text"].startswith(_LINKED) for r in await _approved_reasons(item) or []):
         # A person approved that one torrent, not whatever a search finds.
         _raise_if_linked_down(item)
-        await _close(item, ItemStatus.ERROR, _LINK_FAILED)
+        await _close(item, _LINK_FAILED)
         log.error("The linked torrent approved for '%s' (id=%d) could not be fetched", item.title, item.id)
         return "error"
 
@@ -943,8 +943,8 @@ async def search_and_download(item: ItemRef) -> str:
     if result.results:
         return await _hold(item, _nothing_fits(item, result.results))
 
-    await _close(item, ItemStatus.NO_MATCH if message is None else ItemStatus.ERROR, message)
     if message:
+        await _close(item, message)
         log.error("%s for '%s' (id=%d)", message, item.title, item.id)
         return "error"
     log.info("No results anywhere for '%s' (id=%d)", item.title, item.id)

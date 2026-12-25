@@ -146,6 +146,11 @@ def counts(item: Any) -> tuple[int, int]:
     return divmod(getattr(item, "retry_count", None) or 0, _ASK)
 
 
+def last_ask() -> int:
+    """The count of an item that was asked for the last time (`ask_tomorrow`)."""
+    return ASKS * _ASK
+
+
 def wait_seconds(tries: int, retry_after: float | None = None) -> float:
     """How long to wait after ``tries`` tries that failed, or as long as the server asked when that is longer.
 

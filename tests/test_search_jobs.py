@@ -100,7 +100,7 @@ class ProcessItemDeletionTests(unittest.TestCase):
                 search_jobs, "search_and_download", AsyncMock(return_value="no_match")
             ),
             patch.object(
-                search_jobs, "_finish_no_match_if_needed", AsyncMock()
+                delivery, "no_release", AsyncMock()
             ) as finish,
         ):
             asyncio.run(search_jobs._process_item(_ref(), ingester))

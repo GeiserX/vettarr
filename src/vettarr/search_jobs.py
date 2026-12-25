@@ -115,6 +115,7 @@ async def _recover_interrupted_jobs() -> int:
                 error_message="Interrupted reparse; recheck item",
             )
         )
+        await delivery.resume_asking(session)
         await session.commit()
     reason = "The app stopped while the picked release was being added. Look in qBittorrent, then pick it again or reject"
     for item_id, title in picked:
@@ -221,21 +222,6 @@ async def _mark_failed(item_id: int, exc: BaseException | None = None) -> None:
     about = {"title": row.title, "media_type": getattr(row.media_type, "value", None)}
     events.emit(events.DELIVERY_FAILED, item_id, reason=reason, **about)
     events.emit(events.NEEDS_YOU, item_id, reasons=[reason], **about)
-
-
-async def _finish_no_match_if_needed(item_id: int) -> None:
-    async with async_session() as session:
-        await session.execute(
-            update(MediaItem)
-            .where(
-                MediaItem.id == item_id,
-                MediaItem.status == ItemStatus.SEARCHING,
-                MediaItem.error_message == OP_APPROVAL,
-            )
-            .values(status=ItemStatus.NO_MATCH)
-        )
-        await session.commit()
-    await delivery.no_release(item_id)
 
 
 async def _recorded_torrent_hash(item_id: int) -> str | None:
@@ -358,7 +344,7 @@ async def _process_item(
         return
 
     if result == "no_match":
-        await _finish_no_match_if_needed(ref.id)
+        await delivery.no_release(ref.id)
         return
     if posts is None:
         return

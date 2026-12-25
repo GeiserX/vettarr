@@ -434,5 +434,70 @@ class PostTests(OneDeliveryCase):
                 self.assertEqual(self.posts.after.await_count, freed)
 
 
+# ---------------------------------------------------------------------------
+# No release yet
+# ---------------------------------------------------------------------------
+
+
+class NoReleaseTests(OneDeliveryCase):
+    async def test_no_moment_has_the_status_without_the_next_date(self) -> None:
+        """Whatever commits, a stop right after it leaves an item that is asked for again."""
+        item_id = await self.put(S.APPROVED)
+        ref = await self.ref(item_id)
+        states = []
+
+        def committed(_connection) -> None:
+            states.append(self.probe.execute(
+                "SELECT status, retry_after IS NULL FROM media_items WHERE id = %s", (item_id,),
+            ).fetchone())
+
+        import psycopg
+        self.probe = psycopg.connect(self.url.set(drivername="postgresql").render_as_string(False), autocommit=True)
+        self.addCleanup(self.probe.close)
+        # The next statement of any connection sees what the last commit left.
+        event.listen(self.engine.sync_engine, "begin", committed)
+        with (
+            mock.patch.object(settings, "_config", config({"movie": "qbittorrent"})),
+            mock.patch.object(search_service, "_trackers_initialized", True),
+            mock.patch.object(search_service, "search_for", mock.AsyncMock(return_value=SearchResult(query="x"))),
+        ):
+            await search_jobs._process_item(ref, None)
+        event.remove(self.engine.sync_engine, "begin", committed)
+        self.assertNotIn(("NO_MATCH", True), states)
+        item = await self.item(item_id)
+        self.assertEqual((item.status, item.retry_count), (S.NO_MATCH, 100))
+        self.assertGreater(item.retry_after, retry.now())
+        self.assertIn("try 1 of 30", item.error_message)
+
+    async def test_an_item_somebody_took_is_left_alone(self) -> None:
+        for status, error in ((S.REJECTED, None), (S.APPROVED, None), (S.SEARCHING, OP_MANUAL_DOWNLOAD)):
+            with self.subTest(status=status):
+                item_id = await self.put(status, error_message=error)
+                await delivery.no_release(item_id)
+                item = await self.item(item_id)
+                self.assertEqual((item.status, item.retry_after), (status, None))
+        self.assertEqual(said(), [])
+
+    async def test_a_start_picks_up_the_asking_an_older_version_dropped(self) -> None:
+        last = retry.ASKS * 100
+        cases = {
+            "the second day": ({"retry_count": 100}, True),
+            "a book, the first day": ({"error_message": OP_APPROVAL}, True),
+            "asked for the last time": ({"retry_count": last, "error_message": "after 30 tries"}, False),
+            "never approved": ({"retry_count": 100, "reviewed_at": None}, False),
+            "nothing to ask for": ({"error_message": OP_APPROVAL, "title": None}, False),
+            "from before the daily asking": ({}, False),
+            "waiting for its day": ({"retry_count": 100, "retry_after": retry.now() + timedelta(hours=5)}, False),
+        }
+        ids = {name: await self.put(S.NO_MATCH, **values) for name, (values, _again) in cases.items()}
+        await search_jobs._recover_interrupted_jobs()
+        await delivery.ask_for_releases()
+        for name, (values, again) in cases.items():
+            with self.subTest(name):
+                item = await self.item(ids[name])
+                self.assertEqual(item.status, S.APPROVED if again else S.NO_MATCH)
+                self.assertEqual(item.retry_count, values.get("retry_count"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable
 
 import httpx
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 
 from vettarr import dryrun, events, ingest, retry
 from vettarr.checker.policy import META_EPISODE, META_IDENTITY, legacy_reasons
@@ -1026,12 +1026,14 @@ async def _retry_later(item: Any, exc: HandoverError, target: str, *, unlimited:
 async def no_release(item_id: int) -> None:
     """An approved item nothing has a release of: it is asked for again tomorrow, ``retry.ASKS`` times in all.
 
-    Only one the worker just left in ``NO_MATCH``: a person who acted on it
-    since has the last word. The event says it the first and the last time.
+    Only one the worker still holds: a person who acted on it since has the
+    last word. The status and the next date are one write, because an item in
+    ``NO_MATCH`` with no date is never asked for again. The event says it the
+    first and the last time.
     """
     async with async_session() as session:
         row = await session.get(MediaItem, item_id, with_for_update=True)
-        if row is None or row.status != ItemStatus.NO_MATCH or row.retry_after is not None:
+        if row is None or (row.status, row.error_message) != (ItemStatus.SEARCHING, OP_APPROVAL):
             return
         # With no title there is nothing to ask for.
         values = retry.ask_tomorrow(row) if row.title else dict(retry.CLEARED)
@@ -1043,10 +1045,9 @@ async def no_release(item_id: int) -> None:
             f"after {asks} tries it is not asked for again by itself. Approve the item to ask again"
             if last else f"it is asked for again in a day (try {asks} of {retry.ASKS})"
         )
-        await session.execute(
-            update(MediaItem).where(MediaItem.id == item_id, MediaItem.status == ItemStatus.NO_MATCH)
-            .values(error_message=f"{why[0].upper()}{why[1:]}; {then}", **values)
-        )
+        await session.execute(_claimed(item_id).values(
+            status=ItemStatus.NO_MATCH, error_message=f"{why[0].upper()}{why[1:]}; {then}", **values,
+        ))
         await session.commit()
     if asks == 1 or last:
         _emit(events.DELIVERY_FAILED, row, kind or QBITTORRENT, reason=f"{why}; {then}", retrying=not last, no_release=True)
@@ -1054,6 +1055,24 @@ async def no_release(item_id: int) -> None:
 
 #: How many items one hour asks for a release again: after a long stop every day is over at once.
 _ASKS_AN_HOUR = 10
+
+
+async def resume_asking(session: Any) -> None:
+    """Make the items due whose daily asking a stop of an older version dropped: ``NO_MATCH`` with no date.
+
+    Only what shows that the asking went on: a count short of the last ask,
+    or the worker's own claim still on the item. A bare row is left: one from
+    before there was a daily asking looks just like it.
+    """
+    await session.execute(
+        update(MediaItem)
+        .where(
+            MediaItem.status == ItemStatus.NO_MATCH, MediaItem.reviewed_at.is_not(None),
+            MediaItem.retry_after.is_(None), MediaItem.title.is_not(None),
+            or_(MediaItem.retry_count < retry.last_ask(), MediaItem.error_message == OP_APPROVAL),
+        )
+        .values(retry_after=retry.now())
+    )
 
 
 async def ask_for_releases() -> int:
