@@ -97,8 +97,8 @@ async def row(request: Request, item_id: ItemId):
 
 
 @router.post("/inbox/{item_id}/{action}", response_class=HTMLResponse)
-async def act(request: Request, item_id: ItemId, action: str, match: str | None = Form(None)):
-    result = await cards.act(action, item_id, request.app.state.posts, match)
+async def act(request: Request, item_id: ItemId, action: str, card: str | None = Form(None)):
+    result = await cards.act(action, item_id, request.app.state.posts, card)
     if result is None:
         return HTMLResponse("Not found", status_code=404)
     refusal = cards.refusal(result)
@@ -122,10 +122,10 @@ async def _selected(request: Request, name: str = "ids") -> list[int]:
     return ids[:BULK_MAX]
 
 
-async def _shown(request: Request) -> dict[int, int | None]:
-    """The match each ticked row was drawn with (``<id>:<TMDB id>``, 0 for none), by item."""
+async def _shown(request: Request) -> dict[int, str]:
+    """What each ticked row was drawn with (``<id>:<stamp>``, ``actions.seen``), by item."""
     pairs = [str(v).partition(":") for v in (await request.form()).getlist("shown")[:BULK_MAX]]
-    return {int(i): cards.match_shown(match)["card_match"] for i, _, match in pairs if i.isascii() and i.isdigit() and len(i) < 11}
+    return {int(i): stamp for i, _, stamp in pairs if i.isascii() and i.isdigit() and len(i) < 11}
 
 
 def _left_out(asked: int, done: int) -> str:
@@ -137,12 +137,12 @@ def _left_out(asked: int, done: int) -> str:
 
 def _not_approved(
     ids: Sequence[int], done: Sequence[int], loaded: Sequence[cards.Card], confirmed: Sequence[int],
-    shown: Mapping[int, int | None],
+    shown: Mapping[int, str],
 ) -> str:
     """How many of the ticked items were not approved, and why."""
     left = [card for card in loaded if card.id not in done]
     # Said first, and only once: what else is true of it, the row now shows.
-    changed = {c.id for c in left if c.can_approve and c.id in shown and (shown[c.id] or 0) != c.match_id}
+    changed = {c.id for c in left if c.can_approve and c.id in shown and shown[c.id] != c.seen}
     left = [card for card in left if card.id not in changed]
     rejected = sum(card.rejected_by_policy for card in left)
     untitled = sum(card.item.status in REVIEWABLE_STATUSES and not card.can_approve for card in left)
@@ -150,7 +150,7 @@ def _not_approved(
     whole = sum(card.held == "episode" for card in left)
     said = ""
     if changed:
-        said += f" {len(changed)} left out: the match was changed since this page was drawn."
+        said += f" {len(changed)} left out: changed since this page was drawn. Look at it again."
     if waiting:
         said += (
             f" {waiting} left out: waiting for data since this page was drawn."

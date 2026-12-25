@@ -372,7 +372,7 @@ async function swipe(page, dx) {
       page.waitForRequest('**/bulk/approve'), page.click('#confirm [value="yes"]'),
     ]);
     check('a confirmed approval says which waiting items were confirmed', new URLSearchParams(sentWaiting.postData()).getAll('waiting').join() === lone, sentWaiting.postData());
-    check('and which match each ticked row was drawn with', new URLSearchParams(sentWaiting.postData()).getAll('shown').join() === `${lone}:0`, sentWaiting.postData());
+    check('and what each ticked row said', new RegExp(`^${lone}:[0-9a-f]{12}$`).test(new URLSearchParams(sentWaiting.postData()).getAll('shown').join()), sentWaiting.postData());
     await page.goto(`${BASE}/?tab=done&outcome=reject`);
     await page.evaluate(() => document.querySelectorAll('[data-held="reject"] input[name="ids"]').forEach((box) => box.click()));
     const asksRejected = await page.evaluate(() => ({ n: document.querySelectorAll('[data-held="reject"]').length, text: document.querySelector('#bulk-bar [data-wait]').dataset.confirm }));
@@ -598,6 +598,8 @@ async function swipe(page, dx) {
     await last.goto(`${BASE}/item/${item}`, { waitUntil: 'networkidle' });
     await Promise.all([last.waitForURL((url) => url.pathname === '/login'), last.click('form[action="/logout"] button')]);
     await last.goBack({ waitUntil: 'networkidle' }).catch(() => {});
+    // The way back may redirect once more. A page that never gets there fails the check below.
+    await last.waitForURL((url) => url.pathname === '/login', { waitUntil: 'networkidle', timeout: 5000 }).catch(() => {});
     const back = { path: new URL(last.url()).pathname, item: await last.evaluate(() => !!document.getElementById('item-panel')) };
     check('Back after signing out shows the login page, not the item', back.path === '/login' && !back.item, back);
     await plain.close();

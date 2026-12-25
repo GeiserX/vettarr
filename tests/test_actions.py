@@ -37,6 +37,7 @@ for name, value in {
 
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.operators import json_getitem_op
+from sqlalchemy.sql.selectable import Exists
 from sqlalchemy.sql.dml import Delete, Update
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -104,6 +105,8 @@ def _matches(criterion, row) -> bool:
     if isinstance(criterion, BooleanClauseList):
         results = [_matches(c, row) for c in criterion.clauses]
         return all(results) if criterion.operator is operators.and_ else any(results)
+    if isinstance(criterion, Exists):
+        return True  # The rows it asks about are in the store, which has one of each.
     if isinstance(criterion, BinaryExpression):
         left = _value(criterion.left, row)
         right = _value(criterion.right, row)

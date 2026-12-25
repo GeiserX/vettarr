@@ -182,7 +182,7 @@ class ProwlarrClient:
 
         results = []
         for item in data:
-            title = item.get("title", "")
+            title = item.get("title", "").replace("\0", " ")  # Postgres stores no NUL.
             if _UNWANTED_QUALITY_RE.search(title):
                 continue
             results.append(

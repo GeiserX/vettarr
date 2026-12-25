@@ -7,7 +7,7 @@ import pathlib
 import unittest
 from unittest import mock
 
-from vettarr import bencode, ingest
+from vettarr import bencode, ingest, release_name
 from vettarr.checker import gather
 from vettarr.searcher.qbittorrent_client import torrent_info_hash
 
@@ -164,6 +164,21 @@ class InfoHashTests(unittest.TestCase):
         self.assertEqual(torrent_info_hash(data), hashlib.sha1(first).hexdigest())
         self.assertEqual(ingest.torrent_name(data)[0], "setup.exe")
         self.assertEqual(files_of(data), ["setup.exe"])
+
+
+class NulTests(unittest.TestCase):
+    """Postgres stores no NUL: one in a name lost the whole post."""
+
+    def test_no_name_that_is_read_has_one(self) -> None:
+        data = torrent(name="Har\0bour.mkv", length=1)
+        self.assertEqual(ingest.torrent_name(data), ("Har\ufffdbour.mkv", ["Har\ufffdbour.mkv"]))
+        self.assertEqual(bencode.names_and_size(data)[0], ["Har\ufffdbour.mkv"])
+        self.assertEqual(release_name.magnet_name("magnet:?xt=urn:btih:1&dn=Harbour%00Light"), "Harbour Light")
+
+    def test_a_failed_statement_does_not_log_what_the_post_says(self) -> None:
+        from vettarr.database import engine
+
+        self.assertTrue(engine.sync_engine.hide_parameters)
 
 
 class LimitTests(unittest.TestCase):

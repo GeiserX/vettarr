@@ -633,6 +633,8 @@ def decision_values(verdict: Verdict, now: datetime) -> dict:
         "policy_version": decision.policy_version,
         "policy_outcome": decision.outcome,
         "signals": verdict.signals,
+        # An approval of before, which came back to be decided again, is no answer to this decision.
+        "reviewed_at": None,
     }
     if applied.outcome == APPROVE:
         values["status"] = ItemStatus.APPROVED

@@ -7,14 +7,14 @@ def review_keyboard(
     item_id: int,
     is_flagged: bool = False,
     url: str | None = None,
-    match: int | None = None,
+    seen: str = "",
 ) -> InlineKeyboardMarkup:
     """The buttons under a review card. ``url`` is the item's page in the web UI.
 
-    ``match`` is the TMDB id a person set, when one did: Approve carries it,
-    so the card approves the title it shows and no other.
+    ``seen`` is the item's stamp (``actions.seen``): Approve carries it, so
+    the card approves what it says and nothing the item became since.
     """
-    approve = f"approve:{item_id}" if match is None else f"approve:{item_id}:{match}"
+    approve = f"approve:{item_id}:{seen}" if seen else f"approve:{item_id}"
     rows = []
     if is_flagged:
         rows.append([

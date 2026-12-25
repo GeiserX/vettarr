@@ -7,6 +7,7 @@ decision or not at all are questions only a database answers.
 """
 
 import asyncio
+import contextlib
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,7 @@ import httpx
 import test_actions
 import test_no_request_lost as lost
 import test_web_foundation as web
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from vettarr import actions, delivery, events, notify, pipeline, search_jobs
 from vettarr.checker import gather, policy
@@ -553,24 +554,86 @@ class ChosenTests(SetMatchCase):
     async def test_a_card_approves_only_the_title_it_showed(self) -> None:
         self.use(config(auto="shadow"))
         item_id = await self.mismatched()
+        before = actions.seen(await self.row(item_id))
         await actions.set_match(item_id, str(RIGHT))
-        for shown in (None, FLAGGED):
-            result = await actions.approve(item_id, card_match=shown)
+        now = actions.seen(await self.row(item_id))
+        for shown in ("", before):
+            result = await actions.approve(item_id, card=shown)
             self.assertEqual((result.status, result.message), (actions.Status.BUSY, actions.CARD_CHANGED))
             self.assertEqual((await self.row(item_id)).status, S.PENDING_REVIEW)
-        self.assertTrue((await actions.approve(item_id, card_match=RIGHT)).ok)
+        self.assertTrue((await actions.approve(item_id, card=now)).ok)
         # Approved since: that is what the old card is told, not to open it again.
-        self.assertEqual((await actions.approve(item_id, card_match=None)).message, "This item is already approved.")
-        untouched = await self.mismatched()
-        self.assertTrue((await actions.approve(untouched, card_match=None)).ok)
+        self.assertEqual((await actions.approve(item_id, card=before)).message, "This item is already approved.")
 
-    async def test_several_at_once_leave_the_one_whose_match_changed(self) -> None:
+    async def test_a_card_approves_only_the_state_and_the_reasons_it_showed(self) -> None:
+        """The post's torrent turned out to be another film, or the policy came to reject it."""
+        for now in (
+            {"reasons": [{"kind": "held", "rule": None, "text": "the post links to another film (hash 1234)"}]},
+            {"status": S.REJECTED, "policy_outcome": "reject", "error_message": "Rejected by policy: words"},
+        ):
+            with self.subTest(now=now):
+                item_id = await self.mismatched(reasons=[{"kind": "type", "rule": None, "text": "movie is held"}])
+                card = actions.seen(await self.row(item_id))
+                async with self.session() as session:
+                    await session.execute(update(MediaItem).where(MediaItem.id == item_id).values(**now))
+                    await session.commit()
+                self.assertEqual((await actions.approve(item_id, card=card)).message, actions.CARD_CHANGED)
+                self.assertEqual(await actions.approve_many([item_id], shown={item_id: card}), [])
+                self.assertEqual((await self.row(item_id)).status, now.get("status", S.PENDING_REVIEW))
+                self.assertTrue((await actions.approve(item_id, card=actions.seen(await self.row(item_id)))).ok)
+
+    async def test_an_approval_of_before_does_not_make_a_later_rejection_a_person_s(self) -> None:
+        self.use(config(outcome="reject"))
+        item_id = await self.mismatched(reviewed_at=lost.LONG_AGO)
+        await actions.set_match(item_id, str(FLAGGED))
+        item = await self.row(item_id)
+        self.assertEqual((item.status, item.reviewed_at), (S.REJECTED, None))
+        self.assertTrue(cards.Card(item).can_approve)
+        self.assertTrue((await actions.approve(item_id)).ok)
+
+    async def picked(self, item_id: int, add: mock.AsyncMock, sessions) -> actions.ActionResult:
+        search_id = (await self.everything(item_id))[2]["id"]
+        with (
+            mock.patch.object(actions.search_service, "add_release", add), mock.patch.object(actions, "async_session", sessions),
+            mock.patch.object(actions.delivery, "grab_refusal", mock.Mock(return_value=None)),
+        ):
+            return await actions.grab(item_id, search_id, 0)
+
+    async def test_a_release_of_the_title_before_is_not_added(self) -> None:
+        """Another match lands after the pick was read and before the item is claimed."""
         self.use(config(auto="shadow"))
-        changed, seen, plain, unsaid = [await self.mismatched() for _ in range(4)]
-        for item_id in (changed, seen, unsaid):
+        item_id, opened = await self.mismatched(), []
+
+        @contextlib.asynccontextmanager
+        async def sessions():
+            opened.append(1)
+            if len(opened) == 2:
+                async with self.session() as session:
+                    await session.execute(delete(TorrentSearch).where(TorrentSearch.media_item_id == item_id))
+                    await session.commit()
+            async with self.session() as session:
+                yield session
+
+        add = mock.AsyncMock()
+        self.assertEqual((await self.picked(item_id, add, sessions)).status, actions.Status.BUSY)
+        add.assert_not_awaited()
+        self.assertEqual((await self.row(item_id)).status, S.PENDING_REVIEW)
+
+    async def test_a_pick_that_breaks_off_does_not_hold_the_item(self) -> None:
+        item_id = await self.mismatched()
+        result = await self.picked(item_id, mock.AsyncMock(side_effect=RuntimeError("down")), self.session)
+        item = await self.row(item_id)
+        self.assertEqual((result.status, item.status, item.error_message), (actions.Status.FAILED, S.ERROR, actions.PICK_UNKNOWN))
+
+    async def test_several_at_once_leave_the_one_that_changed(self) -> None:
+        self.use(config(auto="shadow"))
+        changed, looked, plain, unsaid = [await self.mismatched() for _ in range(4)]
+        shown = {i: actions.seen(await self.row(i)) for i in (changed, plain)}
+        for item_id in (changed, looked, unsaid):
             await actions.set_match(item_id, str(RIGHT))
-        done = await actions.approve_many([changed, seen, plain, unsaid], shown={changed: None, seen: RIGHT, plain: None})
-        self.assertEqual(sorted(done), sorted([seen, plain, unsaid]))
+        shown[looked] = actions.seen(await self.row(looked))
+        done = await actions.approve_many([changed, looked, plain, unsaid], shown=shown)
+        self.assertEqual(sorted(done), sorted([looked, plain, unsaid]))
         self.assertEqual((await self.row(changed)).status, S.PENDING_REVIEW)
 
     async def test_several_at_once_leave_an_episode_that_would_order_its_series(self) -> None:
@@ -897,19 +960,20 @@ class PageTests(web.WebCase):
         self.assertIn('<article id="item-panel"', answer.text)
         self.assertIn("item-1", json.loads(answer.headers["HX-Trigger"]))
 
-    def test_every_approve_button_says_which_match_it_was_drawn_with(self) -> None:
+    def test_every_approve_button_says_what_it_was_drawn_with(self) -> None:
         chosen = {"id": RIGHT, "title": "Copper Moon", "year": 2019, "was": WRONG, "post_title": "Harbour Light", "post_year": 2024}
-        for signals, match in ({}, 0), ({"_match_set": chosen}, RIGHT):
+        for signals in {}, {"_match_set": chosen}:
             card = self.detail(signals=signals).card
+            stamp = actions.seen(card.item)
             for name, given in (
                 ("item_panel", {"d": self.detail(signals=signals)}), ("inbox_row", {"card": card}),
                 ("review_card", {"review": cards.Review(card=card, position=1, total=1)}),
             ):
-                with self.subTest(name, match=match), mock.patch.object(runtime, "_config", config()):
+                with self.subTest(name, signals=signals), mock.patch.object(runtime, "_config", config()):
                     page = cards.render(f"partials/{name}.html", **given)
-                    self.assertIn(f"""/approve" hx-vals='{{"match": "{match}"}}'""", page)
+                    self.assertIn(f"""/approve" hx-vals='{{"card": "{stamp}"}}'""", page)
                     if name == "inbox_row":
-                        self.assertIn(f'name="shown" value="1:{match}"', page)
+                        self.assertIn(f'name="shown" value="1:{stamp}"', page)
 
     def test_every_card_says_that_one_episode_orders_its_series(self) -> None:
         said = "It is one episode, and approving it orders the whole series."
@@ -927,15 +991,14 @@ class PageTests(web.WebCase):
 
                 self.assertEqual("1 left out: one episode" in inbox._not_approved([1], [], [shown.card], [], {}), bool(signals))
 
-    def test_the_button_s_match_reaches_the_approval_and_a_changed_item_is_read_again(self) -> None:
+    def test_the_button_s_stamp_reaches_the_approval_and_a_changed_item_is_read_again(self) -> None:
         self.sign_in()
         changed = actions.ActionResult(1, actions.Status.BUSY, actions.CARD_CHANGED)
         for url in ("/item/1/approve", "/inbox/1/approve", "/review/1/approve"):
-            for sent, given in ({}, {}), ({"match": "0"}, {"card_match": None}), ({"match": "22"}, {"card_match": 22}), \
-                    ({"match": "x"}, {"card_match": -1}), ({"match": "9" * 30}, {"card_match": -1}):
+            for sent, given in ({}, None), ({"card": "0e2513baa3fb"}, "0e2513baa3fb"), ({"card": "x"}, "x"):
                 with self.subTest(url, sent=sent), mock.patch.object(actions, "approve", mock.AsyncMock(return_value=changed)) as approve:
                     answer = self.post(url, data=sent, headers={"HX-Request": "true"})
-                    approve.assert_awaited_once_with(1, **given)
+                    approve.assert_awaited_once_with(1, card=given)
                     self.assertEqual(answer.status_code, 409)
                     self.assertEqual(json.loads(answer.headers["HX-Trigger"]), {"item-1": True, "over-1": True})
 
@@ -945,15 +1008,15 @@ class PageTests(web.WebCase):
         from vettarr.web.routes import inbox
 
         self.assertEqual(
-            inbox._not_approved([1], [], [loaded], [], {1: None}), " 1 left out: the match was changed since this page was drawn.",
+            inbox._not_approved([1], [], [loaded], [], {1: "old"}), " 1 left out: changed since this page was drawn. Look at it again.",
         )
-        self.assertNotIn("match was changed", inbox._not_approved([1], [], [loaded], [], {1: RIGHT}))
+        self.assertNotIn("changed since", inbox._not_approved([1], [], [loaded], [], {1: loaded.seen}))
         with mock.patch.object(actions, "approve_many", mock.AsyncMock(return_value=[])) as many, \
                 mock.patch.object(inbox, "_rows", mock.AsyncMock(return_value=inbox.HTMLResponse(""))) as rows:
-            self.post("/bulk/approve", data={"ids": ["1", "2"], "shown": ["1:0", "2:22", "x:1", "3"]}, headers={"HX-Request": "true"})
-        many.assert_awaited_once_with([1, 2], waiting=[], shown={1: None, 2: 22, 3: -1})
+            self.post("/bulk/approve", data={"ids": ["1", "2"], "shown": ["1:old", "2:0e2513baa3fb", "x:1", "3"]}, headers={"HX-Request": "true"})
+        many.assert_awaited_once_with([1, 2], waiting=[], shown={1: "old", 2: "0e2513baa3fb", 3: ""})
         said = json.loads(rows.await_args.kwargs["headers"]([loaded])["HX-Trigger"])["toast"]["text"]
-        self.assertIn("1 left out: the match was changed", said)
+        self.assertIn("1 left out: changed since", said)
 
     def test_only_a_signed_in_page_of_this_site_may_send_it(self) -> None:
         ok = actions.ActionResult(1, actions.Status.OK, "x")

@@ -776,7 +776,7 @@ class InboxActionTests(PageCase):
     def test_an_action_answers_with_the_row_and_the_new_counts(self) -> None:
         resp, ran = self.post_row("approve", ok("Queued The Lantern Keeper for download."))
         self.assertEqual(resp.status_code, 200)
-        ran.assert_awaited_once_with(self.item.id)
+        ran.assert_awaited_once_with(self.item.id, card=None)
         self.assertTrue(resp.text.lstrip().startswith(f'<article id="row-{self.item.id}" class="row'))
         self.assertNotIn("<html", resp.text)
         self.assertNotRegex(resp.text, r"<article[^>]*hx-swap-oob")
@@ -845,7 +845,7 @@ class InboxActionTests(PageCase):
         # The largest id there is still goes through.
         with acting("approve", ok()) as ran:
             self.assertEqual(self.post("/inbox/2147483647/approve", headers=FROM_INBOX).status_code, 200)
-        ran.assert_awaited_once_with(2147483647)
+        ran.assert_awaited_once_with(2147483647, card=None)
 
     def test_the_row_fragment_alone(self) -> None:
         resp = self.get(f"/inbox/row/{self.item.id}", headers=FROM_INBOX)
@@ -1428,7 +1428,7 @@ class ItemActionTests(PageCase):
         ):
             with self.subTest(url=url), acting(name, actions.SearchOutcome(i, actions.Status.OK, f"{name} ran.", search_id=1)) as ran:
                 resp = self.post(url, headers=HTMX)
-                ran.assert_awaited_once_with(*args)
+                ran.assert_awaited_once_with(*args, **({"card": None} if name == "approve" else {}))
                 self.assertEqual(resp.status_code, 200)
                 self.assertTrue(resp.text.lstrip().startswith('<article id="item-panel"'))
                 self.assertEqual(json.loads(resp.headers["HX-Trigger"]), {

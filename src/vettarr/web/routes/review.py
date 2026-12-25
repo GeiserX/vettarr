@@ -50,13 +50,13 @@ async def review_page(
 
 
 @router.post("/review/{item_id}/{action}", response_class=HTMLResponse)
-async def act(request: Request, item_id: ItemId, action: str, match: str | None = Form(None)):
+async def act(request: Request, item_id: ItemId, action: str, card: str | None = Form(None)):
     if action == "grab":
         result = await actions.grab_best(item_id)
         if result is None:
             return HTMLResponse(NOTHING_STORED, status_code=422)
     else:
-        result = await cards.act(action, item_id, request.app.state.posts, match)
+        result = await cards.act(action, item_id, request.app.state.posts, card)
     if result is None:
         return HTMLResponse("Not found", status_code=404)
     refusal = cards.refusal(result)

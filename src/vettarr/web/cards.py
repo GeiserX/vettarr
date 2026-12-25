@@ -367,9 +367,9 @@ class Card:
         return f"TMDB matched this post to \u201c{name}\u201d, which may be another title{why}. The poster, plot and ratings are from that match."
 
     @property
-    def match_id(self) -> int:
-        """The TMDB id a person set, 0 without one. Approve carries it, so it approves the title it is drawn beside."""
-        return (gather.match_set(self.item) or {}).get("id") or 0
+    def seen(self) -> str:
+        """The stamp Approve carries, so it approves what the page says of the item (``actions.seen``)."""
+        return actions.seen(self.item)
 
     @property
     def match_set(self) -> str | None:
@@ -1059,25 +1059,14 @@ class Review:
 _INLINE = ("approve", "reject", "search")
 
 
-def match_shown(value: str | None) -> dict[str, Any]:
-    """What an Approve button says its page showed (``Card.match_id``), as `actions.approve` takes it.
-
-    Nothing for a request that does not say. What is no id is no item's match.
-    """
-    if value is None:
-        return {}
-    known = value.isascii() and value.isdigit() and len(value) < 10
-    return {"card_match": (int(value) or None) if known else -1}
-
-
-async def act(action: str, item_id: int, posts: Any, match: str | None = None) -> actions.ActionResult | None:
+async def act(action: str, item_id: int, posts: Any, card: str | None = None) -> actions.ActionResult | None:
     """Run approve, reject or search. None for any other word."""
     if action not in _INLINE:
         return None
     if action == "reject":
         return await actions.reject(item_id, posts)
     if action == "approve":
-        return await actions.approve(item_id, **match_shown(match))
+        return await actions.approve(item_id, card=card)
     return await actions.search(item_id)
 
 

@@ -158,7 +158,8 @@ def decode(data: bytes) -> Any:
 
 
 def _text(value: bytes) -> str:
-    return value.decode("utf-8", "replace")
+    # Postgres stores no NUL, and no file system has one in a name.
+    return value.decode("utf-8", "replace").replace("\0", "\ufffd")
 
 
 def _same_file(utf8: bytes, plain: bytes) -> bool:

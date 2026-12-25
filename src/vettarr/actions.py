@@ -18,16 +18,18 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Iterable, Mapping
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 
 from vettarr import delivery, dryrun, ingest, retry
-from vettarr.checker.policy import META_EPISODE, META_MATCH_SET, unread_torrent
+from vettarr.checker.policy import META_EPISODE, META_MATCH_SET, legacy_reasons, unread_torrent
 from vettarr.config import settings
 from vettarr.database import async_session
 from vettarr.models import (
@@ -259,34 +261,36 @@ async def _without_title(item_ids: list[int]) -> dict[int, str]:
 
 CARD_CHANGED = "This item has changed. Look at it again before you approve it."
 #: What `approve` takes for "nobody was shown a card that is kept".
-_ANY = object()
+def seen(item: MediaItem) -> str:
+    """A short stamp of what a card says of the item, which its Approve button carries.
+
+    It changes with the title, the state and the reasons: an approval is for
+    what the person had before them, and no other.
+    """
+    said = [r.text for r in legacy_reasons(item.reasons, item.auto_reasons)]
+    match = ((item.signals or {}).get(META_MATCH_SET) or {}).get("id")
+    about = [item.title, item.year, item.season, match, item.status.value, item.error_message, said]
+    return hashlib.sha256(json.dumps(about).encode()).hexdigest()[:12]
 
 
-def _match_is(tmdb_id: int | None):
-    """The TMDB id a person set for the item is this one; None: nobody set one."""
-    return MediaItem.signals[META_MATCH_SET]["id"].as_integer().is_not_distinct_from(tmdb_id)
-
-
-async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
+async def approve(item_id: int, *, card: str | None = None) -> ActionResult:
     """Queue the item for the worker, which hands it to its `deliver` target.
 
-    ``card_match`` is what the card or page showed: the TMDB id a person
-    had set when it was drawn, or None. It approves the title it showed, so
-    nothing is approved once a person set another one.
+    ``card`` is the ``seen`` stamp of the card or page that was approved from:
+    nothing is approved once the item says something else.
     """
     if message := (await _without_title([item_id])).get(item_id):
         return ActionResult(item_id=item_id, status=Status.BUSY, message=message)
     async with async_session() as session:
-        statement = _approve_statement([item_id])
-        if card_match is not _ANY:
-            statement = statement.where(_match_is(card_match))
-        row = (await session.execute(statement)).one_or_none()
+        if card is not None:
+            item = await session.get(MediaItem, item_id, with_for_update=True)
+            if item is not None and (item.status in REVIEWABLE_STATUSES or _may_match(item)) and seen(item) != card:
+                return ActionResult(item_id=item_id, status=Status.BUSY, message=CARD_CHANGED)
+        row = (await session.execute(_approve_statement([item_id]))).one_or_none()
         if row is None:
             item = await session.get(MediaItem, item_id)
             if item is None:
                 return _not_found(item_id)
-            if card_match is not _ANY and (item.status in REVIEWABLE_STATUSES or _may_match(item)):
-                return ActionResult(item_id=item_id, status=Status.BUSY, message=CARD_CHANGED)
             return ActionResult(item_id=item_id, status=Status.BUSY, message=_not_approvable(item))
         await delivery.forget_marks(session, [item_id])
         await session.commit()
@@ -301,14 +305,14 @@ async def approve(item_id: int, *, card_match: Any = _ANY) -> ActionResult:
 
 
 async def approve_many(
-    item_ids: Iterable[int], *, waiting: Iterable[int] = (), shown: Mapping[int, int | None] | None = None,
+    item_ids: Iterable[int], *, waiting: Iterable[int] = (), shown: Mapping[int, str] | None = None,
 ) -> list[int]:
     """Approve every item that may be approved; return the ids that were.
 
     Never one the policy rejected: overruling it is a decision about that one item (`approve`).
     One that waits for data only when it is in `waiting`: the ids the person
-    was told are approved without that data. ``shown`` is ``card_match`` of
-    `approve` by item: one whose match was changed since is left. So is one
+    was told are approved without that data. ``shown`` is the ``seen``
+    stamp each was drawn with: one that says something else since is left. So is one
     episode that would order its whole series: its own card says that, a row does not.
     """
     ids = [int(i) for i in item_ids]
@@ -319,9 +323,14 @@ async def approve_many(
     if not ids:
         return []
     async with async_session() as session:
+        if shown:
+            now = (await session.execute(
+                select(MediaItem).where(MediaItem.id.in_(ids)).order_by(MediaItem.id).with_for_update()
+            )).scalars().all()
+            ids = [item.id for item in now if shown.get(item.id, seen(item)) == seen(item)]
         rows = (await session.execute(_approve_statement(ids, overrule=False).where(MediaItem.signals[META_EPISODE].as_string().is_(None), or_(
             MediaItem.status != ItemStatus.AWAITING_DATA, MediaItem.id.in_(list(waiting)),
-        ), *(or_(MediaItem.id != i, _match_is(match)) for i, match in (shown or {}).items() if i in ids)))).all()
+        )))).all()
         await delivery.forget_marks(session, [row.id for row in rows])
         await session.commit()
     retry.forget_outages()
@@ -519,6 +528,9 @@ async def grab_best(item_id: int) -> ActionResult | None:
     return await grab(item_id, stored.id, 0)
 
 
+PICK_UNKNOWN = "It is not known whether the picked release was added. Look in qBittorrent, then pick it again or reject the item."
+
+
 @dryrun.about_item("item_id")
 async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
     """Add the release a person picked from a stored search to qBittorrent.
@@ -549,6 +561,8 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
             .where(
                 MediaItem.id == item_id,
                 MediaItem.status.in_(REVIEWABLE_STATUSES),
+                # A match a person set meanwhile took the search with it: the release is of the title before.
+                exists().where(TorrentSearch.id == search_id),
             )
             .values(status=ItemStatus.SEARCHING, error_message=OP_MANUAL_DOWNLOAD)
             .returning(MediaItem.media_type, MediaItem.title)
@@ -564,21 +578,36 @@ async def grab(item_id: int, search_id: int, index: int) -> ActionResult:
         left = dl.qbittorrent_hash if unsettled else None
         await session.commit()
 
-    add_result = await search_service.add_release(selected, claimed.media_type)
+    try:
+        add_result = await search_service.add_release(selected, claimed.media_type)
 
-    async with async_session() as session:
-        await search_service.record_download(
-            session, item_id, add_result, op=OP_MANUAL_DOWNLOAD,
-            media_type=claimed.media_type,
-            download_url=download_url, magnet_url=magnet, torrent_search_id=search_id,
-        )
-        if left and not add_result:
-            # Still the torrent to look for when the item is approved again.
+        async with async_session() as session:
+            await search_service.record_download(
+                session, item_id, add_result, op=OP_MANUAL_DOWNLOAD,
+                media_type=claimed.media_type,
+                download_url=download_url, magnet_url=magnet, torrent_search_id=search_id,
+            )
+            if left and not add_result:
+                # Still the torrent to look for when the item is approved again.
+                await session.execute(
+                    update(Download).where(Download.media_item_id == item_id)
+                    .values(status=DownloadStatus.PENDING, qbittorrent_hash=left, created_torrent=True)
+                )
+                await session.commit()
+    except Exception:
+        # Nothing else takes the item out of the claim before a restart.
+        log.exception("The release picked for item %d could not be added", item_id)
+        async with async_session() as session:
             await session.execute(
-                update(Download).where(Download.media_item_id == item_id)
-                .values(status=DownloadStatus.PENDING, qbittorrent_hash=left, created_torrent=True)
+                update(MediaItem)
+                .where(
+                    MediaItem.id == item_id, MediaItem.status == ItemStatus.SEARCHING,
+                    MediaItem.error_message == OP_MANUAL_DOWNLOAD,
+                )
+                .values(status=ItemStatus.ERROR, error_message=PICK_UNKNOWN)
             )
             await session.commit()
+        return ActionResult(item_id=item_id, status=Status.FAILED, title=claimed.title, message=PICK_UNKNOWN)
 
     also = ""
     if add_result and add_result.hash and left and left != add_result.hash:

@@ -19,7 +19,7 @@ from vettarr import actions, ingest
 from vettarr.bot import handlers
 from vettarr.bot.keyboards import review_keyboard
 from vettarr.config.schema import Web
-from vettarr.models import AutoDecision, ItemStatus, MediaItem, MediaType, Recommendation
+from vettarr.models import AutoDecision, ContentCheck, ItemStatus, MediaItem, MediaType, Recommendation
 
 BASE = "https://vettarr.example"
 
@@ -117,11 +117,19 @@ class MatchSetTests(BotCase):
         text, keys = self.card(self.held(7, **self.SET))
         self.assertIn("A person set the TMDB match to \u201cCopper Moon\u201d (2019), TMDB 22", text)
         self.assertIn("The post was read as \u201cThe &lt;Lantern&gt; Keeper\u201d (2024).", text)
-        self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], ["approve:7:22"])
+        self.assertEqual([b.callback_data for b in keys if (b.callback_data or "").startswith("approve")], [f"approve:7:{actions.seen(self.store.rows[MediaItem][7])}"])
 
     def test_the_card_says_when_one_episode_orders_its_whole_series(self) -> None:
         text, _ = self.card(self.held(7, signals={"_episode": "it is one episode, and approving it orders the whole series"}))
         self.assertIn("It is one episode, and approving it orders the whole series.", text)
+
+    def test_nothing_a_post_says_is_markup(self) -> None:
+        link = '<a href="https://evil.example">Tap</a>'
+        self.store.put(ContentCheck(id=7, media_item_id=7, certifications={"US": link}))
+        text, _ = self.card(self.held(7, quality=link, source="WEB <3", season=link, size_text=link))
+        self.assertNotIn("evil.example\">", text)
+        self.assertNotIn("<3", text)
+        self.assertEqual(text.count("&lt;a href"), 4)
 
     def test_the_title_is_not_said_to_be_the_sender_s(self) -> None:
         with (
@@ -140,12 +148,12 @@ class MatchSetTests(BotCase):
             asyncio.run(handlers._handle_details(self.query, 7))
         said = respond.await_args.kwargs
         self.assertIn("A person set the TMDB match", said["text"])
-        self.assertIn("approve:7:22", [b.callback_data for b in buttons(said["reply_markup"])])
+        self.assertIn(f"approve:7:{actions.seen(self.store.rows[MediaItem][7])}", [b.callback_data for b in buttons(said["reply_markup"])])
 
     def test_an_old_card_is_answered_with_the_new_one(self) -> None:
         item = self.held(7, **self.SET)
         changed = actions.ActionResult(7, actions.Status.BUSY, actions.CARD_CHANGED)
-        for data, mark in (("approve:7", None), ("approve:7:44", 44)):
+        for data, mark in (("approve:7", ""), ("approve:7:0e2513baa3fb", "0e2513baa3fb")):
             with (
                 self.subTest(data=data),
                 mock.patch.object(actions, "approve", mock.AsyncMock(return_value=changed)) as approve,
@@ -156,7 +164,7 @@ class MatchSetTests(BotCase):
                 self.query.data = data
                 asyncio.run(handlers.on_callback(
                     SimpleNamespace(effective_user=SimpleNamespace(id=1), callback_query=self.query), None))
-                approve.assert_awaited_once_with(7, card_match=mark)
+                approve.assert_awaited_once_with(7, card=mark)
                 self.assertEqual(respond.await_args.kwargs["text"], actions.CARD_CHANGED)
                 send.assert_awaited_once_with(77, item)
 
@@ -355,7 +363,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(labels["rerun:9"], "Rerun policy")
 
     def test_every_button_s_data_fits_telegram_s_64_bytes(self) -> None:
-        for b in buttons(review_keyboard(2_147_483_647, True, f"{BASE}/item/2147483647", 2_147_483_647)):
+        for b in buttons(review_keyboard(2_147_483_647, True, f"{BASE}/item/2147483647", "0e2513baa3fb")):
             if b.callback_data:
                 self.assertLessEqual(len(b.callback_data.encode()), 64)
 
@@ -381,7 +389,7 @@ class RoutingTests(BotCase):
             ("rerun:7", "rerun", actions.ActionResult(7, actions.Status.OK, "The policy approved it. It is queued for download."), (7,)),
         )
         for data, name, result, args in cases:
-            shown = {"card_match": None} if name == "approve" else {}
+            shown = {"card": ""} if name == "approve" else {}
             with self.subTest(button=data):
                 action = mock.AsyncMock(return_value=result)
                 with (

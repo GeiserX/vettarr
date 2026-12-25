@@ -217,7 +217,7 @@ def _before_tags(text: str, start: int, end: int) -> int:
 def magnet_name(magnet: str) -> str | None:
     """The display name a magnet carries (``dn``), if any."""
     names = parse_qs(urlparse(magnet).query).get("dn")
-    return (names[0].strip() or None) if names else None
+    return (names[0].replace("\0", " ").strip() or None) if names else None
 
 
 def names_in(text: str | None) -> list[str]:
