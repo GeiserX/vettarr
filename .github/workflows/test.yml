@@ -20,6 +20,22 @@ jobs:
         # 3.14 stays while the main ruleset requires "unittest (3.14)" by name.
         python: ["3.12", "3.14", "3.15"]
     name: unittest (${{ matrix.python }})
+    services:
+      # The version docker-compose.yml runs. A throwaway: it dies with the job.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: vettarr
+          POSTGRES_PASSWORD: vettarr
+          POSTGRES_DB: vettarr
+        ports:
+          - 5432:5432
+        # -h: over TCP, which the server the image starts for its own setup does not answer.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U vettarr -d vettarr"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
 
@@ -37,7 +53,9 @@ jobs:
           uv pip install -e .
 
       - name: Tests
-        run: .venv/bin/python -m unittest discover -s tests -v
+        env:
+          MIGRATION_TEST_DSN: postgresql://vettarr:vettarr@127.0.0.1:5432/vettarr
+        run: .venv/bin/python scripts/run_tests.py -j 4 --no-skips
 
   # The image is built only on a tag, so a Dockerfile change could reach a
   # release untested: the python:3.14 bump (PR 1) kept a 3.12 path and the

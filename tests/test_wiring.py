@@ -375,19 +375,16 @@ def _throwaway_postgres() -> str | None:
 
     Set MIGRATION_TEST_DSN to point at one. Nothing here ever runs against a
     real deployment: the test creates its own database and drops it again.
+    A DSN that does not answer raises, so a check that was asked for cannot
+    turn into a skip.
     """
     dsn = os.environ.get("MIGRATION_TEST_DSN")
     if not dsn:
         return None
-    try:
-        import psycopg
-    except ImportError:
-        return None
-    try:
-        with psycopg.connect(dsn, connect_timeout=3):
-            return dsn
-    except Exception:
-        return None
+    import psycopg
+
+    with psycopg.connect(dsn, connect_timeout=3):
+        return dsn
 
 
 class MigrationSqlTests(unittest.TestCase):
@@ -729,6 +726,42 @@ class InitDbAgainstPostgresTests(unittest.TestCase):
                 [("0001_auto_approval",)],
             )
         asyncio.run(database.init_db())
+        self._assert_at_head_with_every_column()
+        self._assert_the_old_row_survived()
+
+    def _columns(self) -> set[tuple[str, str]]:
+        with self._connect() as conn:
+            return set(conn.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
+            ).fetchall())
+
+    def test_the_migrations_go_up_down_to_base_and_up_again(self) -> None:
+        """From the oldest schema: down leaves exactly the columns it started
+        with, and up again finds nothing in its way. The row is there throughout."""
+        from alembic import command
+
+        self._load("schema-0.8.5-unstamped.sql")
+        self._insert_an_old_row()
+        before = self._columns()
+        alembic = database._alembic_config()
+
+        command.upgrade(alembic, "head")
+        up = self._columns()
+        self.assertGreater(len(up), len(before), "the upgrade added nothing")
+        self._assert_the_old_row_survived()
+
+        command.downgrade(alembic, "base")
+        self.assertEqual(self._columns(), before)
+        with self._connect() as conn:
+            self.assertEqual(conn.execute("SELECT version_num FROM alembic_version").fetchall(), [])
+            self.assertEqual(
+                conn.execute("SELECT telegram_message_id, raw_text FROM media_items").fetchall(),
+                [(7, "Some Film (2024)")],
+            )
+
+        command.upgrade(alembic, "head")
+        self.assertEqual(self._columns(), up)
         self._assert_at_head_with_every_column()
         self._assert_the_old_row_survived()
 
