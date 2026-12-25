@@ -702,5 +702,40 @@ class RejectionNoteTests(OneDeliveryCase):
         self.assertEqual(await self.reasons(await self.note(approved)), ["first"])
 
 
+# ---------------------------------------------------------------------------
+# The worker's lock
+# ---------------------------------------------------------------------------
+
+
+class WorkerLockTests(unittest.IsolatedAsyncioTestCase):
+    def connection(self, *answers):
+        connection = mock.AsyncMock()
+        connection.execute.side_effect = answers
+        return connection, mock.patch.object(
+            search_jobs, "engine", SimpleNamespace(connect=mock.AsyncMock(return_value=connection)),
+        )
+
+    async def test_a_lock_that_cannot_be_asked_for_closes_the_connection(self) -> None:
+        connection, patched = self.connection(OSError("gone"))
+        with patched, self.assertRaisesRegex(OSError, "gone"):
+            await search_jobs._acquire_worker_lock(asyncio.Event())
+        connection.close.assert_awaited_once()
+
+    async def test_the_worker_s_own_failure_is_the_one_that_is_told(self) -> None:
+        locked = SimpleNamespace(scalar=lambda: True)
+        for answer in (OSError("the unlock failed"), None):
+            with self.subTest(answer=answer):
+                connection, patched = self.connection(locked, answer)
+                own = mock.AsyncMock(side_effect=RuntimeError("the worker failed"))
+                with (
+                    patched, mock.patch.object(search_jobs, "_recover_interrupted_jobs", own),
+                    self.assertRaisesRegex(RuntimeError, "the worker failed"),
+                ):
+                    await search_jobs.run_search_jobs(None, asyncio.Event())
+                connection.close.assert_awaited_once()
+                # A lock that may still be held must not go back to the pool with its connection.
+                self.assertEqual(connection.invalidate.await_count, 1 if answer else 0)
+
+
 if __name__ == "__main__":
     unittest.main()

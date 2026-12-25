@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -47,15 +48,32 @@ _WORKER_LOCK_ID = 0x4D545249414745
 _ERROR_MESSAGE_LIMIT = 200
 
 
+@asynccontextmanager
+async def _closed_on_error(connection):
+    """Drop the connection when a statement about the lock fails.
+
+    It may hold the lock all the same, and the pool would keep both.
+    """
+    try:
+        yield
+    except BaseException:
+        try:
+            await connection.invalidate()
+        finally:
+            await connection.close()
+        raise
+
+
 async def _acquire_worker_lock(stop: asyncio.Event):
     while not stop.is_set():
         connection = await engine.connect()
-        acquired = (
-            await connection.execute(
-                text("SELECT pg_try_advisory_lock(:lock_id)"),
-                {"lock_id": _WORKER_LOCK_ID},
-            )
-        ).scalar()
+        async with _closed_on_error(connection):
+            acquired = (
+                await connection.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_id)"),
+                    {"lock_id": _WORKER_LOCK_ID},
+                )
+            ).scalar()
         if acquired:
             return connection
         await connection.close()
@@ -393,8 +411,14 @@ async def run_search_jobs(
             except TimeoutError:
                 pass
     finally:
-        await connection.execute(
-            text("SELECT pg_advisory_unlock(:lock_id)"),
-            {"lock_id": _WORKER_LOCK_ID},
-        )
-        await connection.close()
+        try:
+            async with _closed_on_error(connection):
+                await connection.execute(
+                    text("SELECT pg_advisory_unlock(:lock_id)"),
+                    {"lock_id": _WORKER_LOCK_ID},
+                )
+        except Exception:
+            # The lock went with the connection. What ended the worker is the error to tell.
+            log.warning("The search-worker lock could not be released", exc_info=True)
+        else:
+            await connection.close()
