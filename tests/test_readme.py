@@ -1,5 +1,6 @@
 """What the README and the compose files tell a new user to run does what they say."""
 
+import json
 import re
 import tomllib
 import unittest
@@ -27,9 +28,8 @@ class SeerrRulesTests(unittest.TestCase):
         cls.config = load_text(block[1], env={**env, "WEB_PASSWORD_HASH": passwords.hash_password("long enough")})
 
     def outcome(self, media_type: str, rating: str | None, sender: int) -> str:
-        signals = {"source": ["requests"], "sender": [str(sender)]}
-        if rating is not None:
-            signals["certification"] = {"US": rating}
+        certification = {"US": rating} if rating else {}  # {} is what a title TMDB has no rating for gives
+        signals = {"source": ["requests"], "sender": [str(sender)], "certification": certification}
         item = SimpleNamespace(media_type=media_type, title="A title")
         return evaluate(item, signals, self.config.policy).outcome
 
@@ -44,6 +44,7 @@ class SeerrRulesTests(unittest.TestCase):
     def test_everybody_else_has_only_the_rule_for_everybody(self) -> None:
         self.assertEqual(self.outcome("movie", "R", ADULT), APPROVE)
         self.assertEqual(self.outcome("movie", "NC-17", ADULT), REJECT)
+        self.assertEqual(self.outcome("movie", None, ADULT), APPROVE)
 
     def test_the_library_check_it_shows_has_its_scope(self) -> None:
         self.assertIn("library-check --scope kids", (ROOT / "README.md").read_text())
@@ -83,6 +84,13 @@ class DemoTests(unittest.TestCase):
         compose = (ROOT / "docker-compose.demo.yml").read_text()
         self.assertEqual(re.findall(r'- "([^"]*):4850"', compose), ["127.0.0.1:4850"])
         self.assertIn('command: ["vettarr", "demo-seed", "--serve"]', compose)
+
+    def test_the_demo_leaves_no_volume_behind(self) -> None:
+        """`down` keeps the anonymous volume of every path the image declares and the file does not cover."""
+        (declared,) = re.findall(r"^VOLUME (\[.*\])$", (ROOT / "Dockerfile").read_text(), re.M)
+        compose = (ROOT / "docker-compose.demo.yml").read_text()
+        for folder in json.loads(declared):
+            self.assertIn(f"      - {folder}\n", compose)
 
 
 if __name__ == "__main__":

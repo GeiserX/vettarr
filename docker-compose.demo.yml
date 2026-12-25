@@ -19,6 +19,9 @@ services:
       - POSTGRES_USER=vettarr
       - POSTGRES_PASSWORD=demo          # no port is published for this database
       - POSTGRES_DB=vettarr
+    tmpfs:                              # the image's two volumes, not kept
+      - /data/sessions
+      - /data/torrents
     depends_on:
       postgres:
         condition: service_healthy

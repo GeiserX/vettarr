@@ -11,6 +11,12 @@ set -euo pipefail
 
 mkdir -p data && cp config.example.yaml data/config.yaml
 [ -f .env ] || printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
+
+# Compose would download a missing image, and the check would pass on that one.
+if [ "$1" = --no-build ]; then
+  image=$(docker compose config --images | grep /vettarr:)
+  docker image inspect "$image" > /dev/null
+fi
 docker compose up -d "$1"
 
 # Up to 60 seconds, then / and the stylesheet must both answer 200.
