@@ -26,6 +26,7 @@
                 {{ bits.stamp(card) }}
                 <span class="badge badge-{{ card.status[1] }}">{{ card.status[0] }}</span>
             </div>
+            {% if card.doubted_match %}<p class="notice notice-warn mt-2">{{ card.doubted_match }}</p>{% endif %}
             {% if card.reasons %}
             <ul class="reasons">
                 {% for line in card.reasons %}<li>{{ bits.reason(line) }}</li>{% endfor %}

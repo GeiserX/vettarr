@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import queue
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -66,6 +67,23 @@ KINDS = (
 # Bounded: a database that is down for a day must not grow this without end.
 _MAX_PENDING = 10_000
 _pending: queue.Queue[tuple[datetime, str, int | None, dict[str, Any]]] = queue.Queue(_MAX_PENDING)
+
+
+#: Handed the item's id and the payload of each approved title that failed for good.
+#: It takes them and returns: a flush does not wait for a message to be sent.
+FailurePusher = Callable[[int | None, dict[str, Any]], None]
+_failure_pusher: FailurePusher | None = None
+
+
+def set_failure_pusher(pusher: FailurePusher | None) -> None:
+    """How a failed delivery reaches the reviewers: the bot's message. It never raises."""
+    global _failure_pusher
+    _failure_pusher = pusher
+
+
+def _failed_for_good(kind: str, payload: dict[str, Any]) -> bool:
+    """A ``delivery_failed`` that is not tried again, and not a rejection its target did not hear of."""
+    return kind == DELIVERY_FAILED and not payload.get("retrying") and not payload.get("rejected")
 
 
 def emit(kind: str, item_id: int | None = None, **payload: Any) -> None:
@@ -130,6 +148,10 @@ async def flush(limit: int = 500) -> int:
             len(rows), type(exc).__name__,
         )
         return 0
+    # Before the notifier, which the last flush of a stop may not get through.
+    for row in rows:
+        if _failure_pusher is not None and _failed_for_good(row.kind, row.payload or {}):
+            _failure_pusher(row.item_id, row.payload or {})
     for row in rows:
         await send(row_json(row))
     return len(rows)

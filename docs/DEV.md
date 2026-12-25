@@ -105,7 +105,7 @@ VETTARR_PASSWORD="$(cat .dev.password)" node scripts/checks.js --base "http://12
 - Tab reaches the skip link first, and what has focus shows an outline.
 - A bulk action that is refused says so in a toast. With no session it goes to the login page and back.
 - Back after signing out shows the login page, not the item.
-- In the Inbox a filter applies on change and the tabs get the filtered counts. No copy of the list is left in sessionStorage, and Back and Forward show the selects as the list is. On a phone the open tab is in sight on every one of the five tabs, and a title is a target 44 px tall. Ticking a row shows the sticky action bar, and the bulk reject dialog says how many items and what happens to their posts. A 409 from a row's button is a toast and the row stays. The title opens the item in the slide-over, a toast shows over it, and Escape closes and empties it.
+- In the Inbox a filter applies on change and the tabs get the filtered counts. No copy of the list is left in sessionStorage, and Back and Forward show the selects as the list is. On a phone the open tab is in sight on every one of the five tabs, and a title is a target 44 px tall. Ticking a row shows the sticky action bar, and the bulk reject dialog says how many items and what happens to their posts. Bulk approve asks first only when a ticked item waits for data or was rejected by the policy, and says how many. The request names the waiting items the dialog spoke of (`waiting`); one that began to wait after the page was drawn is not approved, and the toast says so. A 409 from a row's button is a toast and the row stays. The title opens the item in the slide-over, a toast shows over it, and Escape closes and empties it.
 - The download block asks every 5 seconds while it says "downloading", and stops once an answer says the download is over. The panel around it then reads the item again.
 - In Review each key clicks its button, never under an open dialog and never with Ctrl or Cmd. A held key acts once: A, S, and Enter on a focused button each send one request however long they are held. Grab is offered only on an item with a stored release. The reject dialog says what happens to the post. `?` folds the legend, J and K move. On a phone the actions are a fixed bar above the nav, and a swipe left or right moves to the next or the previous item.
 - Policy and Setup do not scroll sideways on a phone. Enter in a rule's field saves nothing. Tab reaches the severity chips, the chosen one shows an outline and an arrow key moves it. A rule moved by keyboard keeps the focus on its own button, and a new rule gets it on its name. Removing a source asks first. A second save in the same Setup section loads the page again.
@@ -114,7 +114,7 @@ The Policy and Setup checks need a config file the page may write: the demo one,
 
 It answers every request that would change something itself, so the demo rows stay as they are. Run it on every pull request that touches a template, `static/app.js` or `app.css`, and add a check there when your page adds a control that destroys something. It takes about a minute: the download check waits through two polls.
 
-No workflow runs this script yet, so a green CI run says nothing about the keys, the dialogs or the phone layout. The unit tests that read `app.js` and `app.css` check their text only. To see a check fail, take `e.repeat ||` out of the key handler in `static/app.js` and run the script: "a held A approves once" then reports eight requests.
+The `browser` job in `.github/workflows/test.yml` runs this script and `scripts/axe.js` on every pull request. The unit tests that read `app.js` and `app.css` check their text only. To see a check fail, take `e.repeat ||` out of the key handler in `static/app.js` and run the script: "a held A approves once" then reports eight requests.
 
 ## 7. Accessibility check
 
@@ -223,7 +223,7 @@ Policy and Setup add their own in [`static/src/forms.css`](../src/vettarr/web/st
 
 **Auth.** Every route and both static mounts are behind the gate, and a page does nothing for it. `request.state.auth` says who is signed in. The gate refuses every POST, PUT, PATCH and DELETE another site sent, so a GET must never change anything. It sends every page behind the sign-in with `Cache-Control: no-store`. It closes every websocket, because no page has one: the page that adds the first adds its session and origin check to `GateMiddleware` in [`web/auth.py`](../src/vettarr/web/auth.py). Read a request's path from `request.scope["path"]`, never from `request.url`, which is built from a header the client writes. The modes and the cookie are described under [`web` in CONFIG.md](CONFIG.md#web).
 
-**Script budget.** [`static/app.js`](../src/vettarr/web/static/app.js) stays under 150 lines, and a test holds it there. A page's behaviour is htmx attributes first. The file is at 150 now: the keys, the swipe, the slide-over and the selection took what was left, so the next behaviour has to come as attributes or replace something.
+**Script budget.** [`static/app.js`](../src/vettarr/web/static/app.js) stays small, and a test holds its size. A page's behaviour is htmx attributes first, so new behaviour should come as attributes or replace something rather than grow the script.
 
 ## When you are done
 

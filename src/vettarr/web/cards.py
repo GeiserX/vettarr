@@ -257,12 +257,16 @@ def ago(moment: Any, now: datetime | None = None) -> str:
     return "just now"
 
 
+def local(at: datetime) -> datetime:
+    """A time on the server's clock (``TZ``), which is the operator's."""
+    return _utc(at).astimezone()
+
+
 def stamp(moment: Any) -> str:
-    at = _utc(moment)
-    if at is None:
+    if _utc(moment) is None:
         return ""
-    at = at.astimezone(timezone.utc)
-    return f"{at.day} {at:%b %Y, %H:%M} UTC"
+    at = local(moment)
+    return f"{at.day} {at:%b %Y, %H:%M}"
 
 
 @dataclass(frozen=True)
@@ -322,6 +326,21 @@ class Card:
     def rejected_by_policy(self) -> bool:
         item = self.item
         return item.status is _S.REJECTED and item.reviewed_at is None and item.policy_outcome == policy.REJECT
+
+    @property
+    def held(self) -> str:
+        """Why approving it with others asks first: wait, reject (the policy said so), or nothing."""
+        return "wait" if self.item.status is _S.AWAITING_DATA else "reject" if self.rejected_by_policy else ""
+
+    @property
+    def doubted_match(self) -> str | None:
+        """One line when the policy doubts the TMDB match the poster, plot and ratings come from."""
+        identity = (self.item.signals or {}).get(policy.META_IDENTITY)
+        if self.check is None or not isinstance(identity, Mapping) or identity.get("ok") is not False:
+            return None
+        name = self.check.tmdb_title or self.check.tmdb_original_title or "a title with no name"
+        why = f" ({identity['text']})" if identity.get("text") else ""
+        return f"TMDB matched this post to \u201c{name}\u201d, which may be another title{why}. The poster, plot and ratings are from that match."
 
     @property
     def seerr_request(self) -> bool:
@@ -464,8 +483,9 @@ class Card:
     def approve_label(self) -> str:
         if self.rejected_by_policy:
             return "Approve anyway"
-        # The policy already let it through, and the way out failed: approving tries it again.
-        return "Retry" if self.item.status is _S.ERROR else "Approve"
+        # Approved before, and the way out failed or found nothing: approving tries it again.
+        again = {_S.ERROR: "Retry", _S.NO_MATCH: "Search again"} if self.item.reviewed_at else {}
+        return again.get(self.item.status, "Approve")
 
     @property
     def unreadable(self) -> bool:
@@ -622,6 +642,40 @@ def dryrun_line(payload: Mapping[str, Any]) -> str:
     return f"Dry run: {target}: {payload.get('action') or 'a write'}, not sent"
 
 
+def delivery_line(kind: str, payload: Mapping[str, Any]) -> str | None:
+    """What a delivery event says, for an item's History, Activity and the bot. None for another kind."""
+    target = str(payload.get("target") or "")
+    where = delivery.LABELS.get(target, target)
+    note = str(payload.get("note") or "").rstrip(".")
+    failed = str(payload.get("reason") or "").rstrip(".")
+    why = f": {failed}" if failed else ""
+    if kind == events.DELIVERED:
+        return f"Handed to {where or 'its target'}"
+    if kind == events.COMPLETED:
+        if not where or target == delivery.NONE:
+            return f"Done: {note}" if note else "Done"
+        if target == delivery.ABREQ:
+            return f"{where} handed it to its download client"
+        if note.startswith("assumed complete"):
+            return note.capitalize()
+        return f"{where} has it: {note}" if note else f"{where} has it"
+    if kind == events.DELIVERY_FAILED:
+        if payload.get("rejected") and failed:
+            # A rejection the target could not be told of: the reason is the whole sentence.
+            return failed
+        if payload.get("no_release") and failed:
+            # Every service answered, and none has it: nobody refused anything.
+            return failed[0].upper() + failed[1:]
+        if payload.get("retrying"):
+            return f"{where or 'The target'} could not be asked{why}. It is tried again"
+        if not where or target == delivery.NONE:
+            return f"It could not be delivered{why}"
+        return f"{where} did not take it{why}"
+    if kind == events.DECLINED:
+        return failed or "Its Seerr request was declined"
+    return None
+
+
 def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
     """An event as one line of an item's history."""
     payload = payload or {}
@@ -640,7 +694,7 @@ def describe(kind: str, payload: Mapping[str, Any] | None) -> str:
         return "Sent to the review queue"
     if kind == events.BOT_ADDED:
         return "Sent to the bot"
-    return kind.replace("_", " ").capitalize()
+    return delivery_line(kind, payload) or kind.replace("_", " ").capitalize()
 
 
 def _finished(download: Download) -> str:

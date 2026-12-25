@@ -267,8 +267,15 @@ class LinkedTorrentTests(WorkerCase):
                 self.assertEqual(item.status, status)
                 if said:
                     self.assertIn(said, item.error_message)
-                else:
-                    self.assertGreater(item.retry_after, retry.now())
+                    continue
+                self.assertGreater(item.retry_after, retry.now())
+                # The next try asks the link once more, and still no search.
+                item.retry_after = None
+                self.linked = torrent("Some.Other.Film.2019.1080p")
+                [ref] = run(search_jobs._claim_approved_items(1))
+                run(search_jobs._process_item(ref, None))
+                self.search.assert_not_awaited()
+                self.assertEqual(item.status, ItemStatus.DOWNLOADING)
 
     def test_a_link_nobody_was_asked_about_still_falls_back_to_the_search(self) -> None:
         self.search.return_value = SearchResult(results=[hit("Some.Film.2024.1080p")])

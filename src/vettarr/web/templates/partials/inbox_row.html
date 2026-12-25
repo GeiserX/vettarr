@@ -18,7 +18,7 @@
         {% if not left %}{{ bits.stamp(card) }}{% endif %}
         {% if card.progress is not none and card.downloading %}<span class="tile-progress" style="--p: {{ card.progress }}%" aria-hidden="true"></span>{% endif %}
         {% if not left and card.selectable %}
-        <label class="row-select"><input type="checkbox" name="ids" value="{{ card.id }}"><span class="sr-only">Select {{ card.title }}</span></label>
+        <label class="row-select"{% if card.held %} data-held="{{ card.held }}"{% endif %}><input type="checkbox" name="ids" value="{{ card.id }}"><span class="sr-only">Select {{ card.title }}</span>{% if card.held == 'wait' %}<input type="hidden" name="waiting" value="{{ card.id }}">{% endif %}</label>
         {% endif %}
         {% if not left and (card.selectable or card.unreadable) %}
         <button type="button" class="tile-more" popovertarget="actions-{{ card.id }}"><span aria-hidden="true">&middot;&middot;&middot;</span><span class="sr-only">Actions for {{ card.title }}</span></button>

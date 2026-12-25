@@ -187,8 +187,8 @@ class AlwaysSeenTests(UnreadCase):
     def test_after_a_search_however_it_ends(self) -> None:
         for what, answer, status in (
             ("found", None, ItemStatus.PENDING_REVIEW),
-            ("nothing", SearchResult(results=[]), ItemStatus.NO_MATCH),
-            ("failed", SearchResult(results=[], error="Prowlarr did not answer"), ItemStatus.ERROR),
+            ("nothing", SearchResult(results=[]), ItemStatus.PENDING_REVIEW),
+            ("failed", SearchResult(results=[], error="Prowlarr did not answer"), ItemStatus.PENDING_REVIEW),
         ):
             with self.subTest(what=what):
                 item = self.unread()

@@ -127,6 +127,8 @@ async def supervise(
 
 async def run_bot(bot_app, cfg: Config, stop: asyncio.Event) -> None:
     """The bot, from its first call to Telegram until the stop."""
+    from vettarr.bot import handlers
+
     await bot_app.initialize()
     try:
         await bot_app.start()
@@ -137,6 +139,7 @@ async def run_bot(bot_app, cfg: Config, stop: asyncio.Event) -> None:
             await bot_app.updater.start_polling(drop_pending_updates=not has_bot_source)
         await stop.wait()
     finally:
+        await handlers.stop_telling()
         if bot_app.updater and bot_app.updater.running:
             await bot_app.updater.stop()
         if bot_app.running:

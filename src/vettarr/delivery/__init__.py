@@ -985,7 +985,7 @@ async def no_release(item_id: int) -> None:
         )
         await session.commit()
     if asks == 1 or last:
-        _emit(events.DELIVERY_FAILED, row, kind or QBITTORRENT, reason=f"{why}; {then}", retrying=not last)
+        _emit(events.DELIVERY_FAILED, row, kind or QBITTORRENT, reason=f"{why}; {then}", retrying=not last, no_release=True)
 
 
 #: How many items one hour asks for a release again: after a long stop every day is over at once.

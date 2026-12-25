@@ -46,6 +46,7 @@ from vettarr.models import (
 from vettarr.searcher import search_service
 from vettarr.searcher.prowlarr_client import ProwlarrClient, TorrentResult
 from vettarr.searcher.qbittorrent_client import QBittorrentClient
+from vettarr.web import cards
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 OTHER_HASH = "89abcdef0123456789abcdef0123456789abcdef"
@@ -605,7 +606,31 @@ class NoReleaseTests(DownloadClientCase):
             due(item)
             run(scheduler._ask_for_releases())
         self.assertEqual((asks, item.status), (30, ItemStatus.NO_MATCH))
-        self.assertEqual(kinds(), [events.DELIVERY_FAILED] * 2)
+        told = [(kind, payload) for _at, kind, _item, payload in events._drain(100)]
+        self.assertEqual([kind for kind, _payload in told], [events.DELIVERY_FAILED] * 2)
+        # The reviewers get a message for the last one only.
+        self.assertEqual([events._failed_for_good(*event) for event in told], [False, True])
+        self.assertEqual([cards.delivery_line(*event) for event in told], [
+            "No release was found; it is asked for again in a day (try 1 of 30)",
+            "No release was found; after 30 tries it is not asked for again by itself. Approve the item to ask again",
+        ])
+
+    def test_a_person_s_search_leaves_the_daily_asking_alone(self) -> None:
+        self.prowlarr.releases = []
+        item = self.approved()
+        self.turn()
+        count, after = item.retry_count, item.retry_after
+        run(actions.search(item.id))
+        self.assertEqual((item.status, item.retry_count, item.retry_after), (ItemStatus.NO_MATCH, count, after))
+
+    def test_a_retry_in_progress_is_told_to_nobody(self) -> None:
+        self.prowlarr.instead[("GET", self.SEARCH)] = [httpx.ReadTimeout] * 3
+        item = self.approved()
+        for _ in range(3):
+            self.turn()
+            self.assertEqual(item.status, ItemStatus.APPROVED)
+            due(item)
+        self.assertFalse([e for e in events._drain(100) if events._failed_for_good(e[1], e[3])])
 
     def test_an_outage_on_the_second_day_keeps_the_count_of_days(self) -> None:
         self.prowlarr.releases = []
