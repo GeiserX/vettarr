@@ -208,7 +208,7 @@ class InboxReaderTests(ReaderCase):
         self.search(12, 1, "New.Release", minutes=30, found=4)
         self.search(13, 1, "Middle.Release", minutes=20)
         self.search(14, 2, None, minutes=40)
-        self.put(Download(id=1, media_item_id=3, status=DownloadStatus.DOWNLOADING, progress=0.6))
+        self.put(Download(id=1, media_item_id=3, status=DownloadStatus.DOWNLOADING, progress=0.6, qbittorrent_hash="abc"))
         one, two, three = run(cards.load_inbox(cards.tab_of("all"), cards.Filters())).cards[::-1]
         self.assertEqual((one.best["title"], one.best["search_id"], one.best["found"]), ("New.Release", 12, 4))
         self.assertIsNone(one.check)
@@ -318,7 +318,8 @@ class DetailReaderTests(ReaderCase):
         self.search(31, 2, "Old.Release", minutes=10)
         self.search(32, 2, "New.Release", minutes=20)
         self.search(33, 1, "Another.Item", minutes=30)
-        self.put(Download(id=1, media_item_id=2, status=DownloadStatus.DOWNLOADING, progress=0.25, created_torrent=True))
+        self.put(Download(id=1, media_item_id=2, status=DownloadStatus.DOWNLOADING, progress=0.25, created_torrent=True,
+                          qbittorrent_hash="abc"))
         self.put(
             Event(id=1, item_id=2, kind=events.NEEDS_YOU, at=T0 + timedelta(minutes=9), payload={}),
             Event(id=2, item_id=2, kind=events.DECISION, at=T0 + timedelta(minutes=8),
@@ -342,7 +343,7 @@ class DetailReaderTests(ReaderCase):
         """Without the download the block is empty and never says the download is over."""
         self.item(1, _S.DOWNLOADING)
         self.item(2)
-        self.put(Download(id=1, media_item_id=1, status=DownloadStatus.DOWNLOADING, progress=0.6))
+        self.put(Download(id=1, media_item_id=1, status=DownloadStatus.DOWNLOADING, progress=0.6, qbittorrent_hash="abc"))
         card = run(cards.load_download(1))
         self.assertEqual((card.id, card.progress, card.downloading), (1, 60, True))
         self.assertIsNone(run(cards.load_download(2)).download)

@@ -1361,14 +1361,14 @@ class RadarrCompletionTests(CompletionCase):
         self.assertEqual(kind, events.COMPLETED)
         self.assertNotIn("note", payload)
 
-    def test_a_download_is_not_completed_without_its_item(self) -> None:
+    def test_a_finished_row_ends_even_when_its_item_moved_on(self) -> None:
+        """Left live, it would be polled for ever and hold one of max_active_downloads."""
         item, ref = self.claimed()
         dl = self.delivered(ref)
         item.status = ItemStatus.ERROR
         self.radarr.movies[11]["hasFile"] = True
         self.poll()
-        self.assertEqual((dl.status, item.status), (DownloadStatus.DOWNLOADING, ItemStatus.ERROR))
-        self.assertIsNone(dl.completed_at)
+        self.assertEqual((dl.status, item.status), (DownloadStatus.COMPLETED, ItemStatus.ERROR))
         self.assertEqual(drain(), [])
 
     def unmonitored(self):
@@ -1380,6 +1380,20 @@ class RadarrCompletionTests(CompletionCase):
         self.assertEqual((dl.status, item.status), (DownloadStatus.ERROR, ItemStatus.ERROR))
         drain()
         return item, ref, dl
+
+    def test_a_retry_that_finds_the_files_ends_the_failed_row_too(self) -> None:
+        for sent_to, status in ((delivery.RADARR, DownloadStatus.COMPLETED), (None, DownloadStatus.CANCELLED)):
+            with self.subTest(sent_to=sent_to):
+                item, ref, dl = self.unmonitored()
+                dl.delivery_target = sent_to
+                self.radarr.movies[11].update(hasFile=True, monitored=True)
+                item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+                self.work(ref)
+                self.assertEqual((item.status, dl.status), (ItemStatus.COMPLETED, status))
+                self.assertEqual(self.reasons(item)[-1], "already in the library (Radarr)")
+                self.assertEqual(dl.completed_at is not None, status is DownloadStatus.COMPLETED)
+                self.doCleanups()
+                self.setUp()
 
     def assert_radarr_s_recovery_leaves_the_error(self, deliver: dict, starts: str) -> None:
         item, ref, dl = self.unmonitored()

@@ -569,12 +569,17 @@ async def _record_handed(
         values: dict[str, Any] = {"error_message": None}
         if notes:
             values["reasons"] = _with_reasons(row, notes)
+        dl = (
+            await session.execute(select(Download).where(Download.media_item_id == item.id))
+        ).scalar_one_or_none()
         if handed.in_library:
             values["status"] = ItemStatus.COMPLETED
+            if dl is not None:
+                # What an earlier delivery left there. The page would go on saying that it failed.
+                same = dl.delivery_target == target
+                dl.status = DownloadStatus.COMPLETED if same else DownloadStatus.CANCELLED
+                dl.progress, dl.completed_at = (1.0, now) if same else (0.0, None)
         else:
-            dl = (
-                await session.execute(select(Download).where(Download.media_item_id == item.id))
-            ).scalar_one_or_none()
             if dl is None:
                 dl = Download(media_item_id=item.id)
                 session.add(dl)

@@ -210,7 +210,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual(said[_S.AWAITING_DATA], "Waiting for data")
         self.assertEqual(said[_S.NO_MATCH], "No release")
         self.assertEqual(said[_S.PARSE_FAILED], "Could not be read")
-        self.assertEqual(said[_S.COMPLETED], "Downloaded")
+        self.assertEqual(said[_S.COMPLETED], "Completed")
         for status in _S:
             self.assertTrue(cards.Card(MediaItem(id=1, status=status)).status[0], status)
 
@@ -1143,7 +1143,7 @@ class ReviewTests(PageCase):
         self.show(done, None, 14)
         resp = self.get(f"/review?item={done.id}", headers=HTMX)
         self.assertIn("Not waiting for you · 14 waiting", resp.text)
-        self.assertIn("Downloaded", resp.text)
+        self.assertIn("Completed", resp.text)
         self.assertNotIn("hx-post", resp.text)
         self.assertIn('data-key="j"', resp.text)
 
@@ -1626,6 +1626,30 @@ class AuditPageTests(PageCase):
             with self.subTest(asked=asked):
                 page = self.get(f"/item/{item.id}?from={asked}").text
                 self.assertIn(f'<a class="link text-sm" href="{href}"><span aria-hidden="true">&larr;</span> {label}</a>', page)
+
+    def test_a_percentage_is_shown_only_where_one_is_known(self) -> None:
+        item = self.rows.violent
+        for status, fields, says in (
+            (DownloadStatus.DOWNLOADING, {"delivery_target": "radarr"}, "Downloading"),
+            (DownloadStatus.COMPLETED, {"delivery_target": "abreq"}, "Handed to its download client"),
+            (DownloadStatus.COMPLETED, {}, "Assumed complete"),
+        ):
+            with self.subTest(says=says, **fields):
+                card = cards.Card(MediaItem(id=item.id, status=_S[status.name]), download=Download(
+                    media_item_id=item.id, status=status, progress=1.0, **fields))
+                self.load_download.return_value = card
+                block = self.get(f"/item/{item.id}/progress").text
+                self.assertIn(f"<strong>{says}</strong>", block)
+                self.assertNotIn("%", block)
+                self.assertNotIn("%", card.status[0])
+
+    def test_a_failed_delivery_names_the_service_to_check(self) -> None:
+        item = self.rows.violent
+        self.load_download.return_value = cards.Card(MediaItem(id=item.id, status=_S.ERROR), download=Download(
+            media_item_id=item.id, status=DownloadStatus.ERROR, delivery_target="radarr"))
+        block = self.get(f"/item/{item.id}/progress").text
+        self.assertRegex(block, r"[Cc]heck\s+Radarr under")
+        self.assertNotIn("download client", block)
 
     def test_a_failed_download_says_why_and_shows_no_empty_bar(self) -> None:
         item = self.rows.violent

@@ -112,7 +112,8 @@ async def _complete(dl: Download, *, reason: str | None = None) -> bool:
 
     The row is completed only while it is still DOWNLOADING: one a rejection
     cancelled during this poll stays cancelled, and nothing is reported as
-    completed for an item that was rejected. Both rows move or neither does.
+    completed for an item that was rejected. The row ends even when the item
+    moved on: left live, it would be asked about for ever.
     """
     async with async_session() as session:
         live = await session.execute(
@@ -122,8 +123,7 @@ async def _complete(dl: Download, *, reason: str | None = None) -> bool:
             .returning(Download.id)
         )
         done = live.scalar_one_or_none() is not None and await _complete_item(session, dl.media_item_id, reason=reason)
-        if done:
-            await session.commit()
+        await session.commit()
     return done
 
 
