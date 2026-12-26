@@ -18,6 +18,8 @@ from typing import Any
 
 import httpx
 
+from vettarr import client_cache
+
 log = logging.getLogger(__name__)
 
 _TIMEOUT = 10.0
@@ -172,15 +174,22 @@ class JellyfinClient:
         return False if seen else None
 
 
-_clients: dict[tuple[str, str], JellyfinClient] = {}
+_clients: client_cache.Clients = {}
+
+
+def _closer(client: JellyfinClient):
+    return client._http.aclose
 
 
 def client_for(cfg) -> JellyfinClient | None:
-    """The client for ``integrations.jellyfin``, or None while it is off. One per URL and key."""
+    """The client for ``integrations.jellyfin``, or None while it is off.
+
+    One is kept. Another URL or key, or switching it off, replaces it, and
+    the old one closes when its last request is over (``client_cache``).
+    """
     if not cfg.integrations.enabled("jellyfin"):
+        client_cache.dropped(_clients, "jellyfin", _closer)
         return None
     block = cfg.integrations.jellyfin
     key = (block.url, block.api_key.get_secret_value())
-    if key not in _clients:
-        _clients[key] = JellyfinClient(*key)
-    return _clients[key]
+    return client_cache.kept(_clients, "jellyfin", key, lambda: JellyfinClient(*key), _closer)

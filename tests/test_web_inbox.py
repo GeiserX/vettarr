@@ -256,7 +256,7 @@ class CardTests(unittest.TestCase):
         # Three rules waiting for the same guide are one line in a row.
         self.assertEqual(len(waiting.row_reasons), 1)
         self.assertTrue(waiting.row_reasons[0].text.startswith("Waiting for IMDb's parents guide"))
-        clear = self.rows.card(self.rows.one(_S.COMPLETED, lambda i: i.media_type is MediaType.MOVIE))
+        clear = self.rows.card(self.rows.one(_S.COMPLETED, lambda i: (i.reasons or [{}])[0].get("kind") == "clear"))
         self.assertEqual({r.tag for r in clear.reasons}, {"clear"})
 
     def test_a_row_leads_with_what_was_found(self) -> None:

@@ -776,6 +776,98 @@
     padding-top: 0.75rem;
     border-top: 1px solid var(--line);
   }
+  .period {
+    display: flex;
+    gap: 1rem;
+    font-size: 0.875rem;
+  }
+  .period .link {
+    padding: 0.25rem 0;
+  }
+  .period .link[aria-current="page"] {
+    color: var(--text);
+    font-weight: 700;
+    text-decoration: none;
+  }
+  /* The numbers per rule. On a phone a rule is a block: its name, then its
+     numbers three to a line, each with its word above it. */
+  .rule-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+  }
+  .rule-table th,
+  .rule-table td {
+    padding: 0.5rem 0 0.5rem 1rem;
+    vertical-align: top;
+  }
+  .rule-table th:first-child {
+    padding-left: 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .rule-table thead th {
+    color: var(--muted);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .rule-table tbody tr,
+  .rule-table tfoot tr {
+    border-top: 1px solid var(--line);
+  }
+  .rule-table tfoot td {
+    font-weight: 600;
+  }
+  .rule-table td .link {
+    display: inline-block;
+    min-width: 1.5rem;
+    min-height: 1.5rem;
+  }
+  .rule-note {
+    display: block;
+    color: var(--muted);
+    font-size: 0.8125rem;
+    font-weight: 400;
+  }
+  @media (max-width: 639.98px) {
+    .rule-table,
+    .rule-table tbody,
+    .rule-table tfoot {
+      display: block;
+    }
+    .rule-table thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .rule-table tr {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.5rem;
+      padding: 0.75rem 0;
+    }
+    .rule-table th,
+    .rule-table td {
+      padding: 0;
+    }
+    .rule-table tbody th,
+    .rule-table tfoot th {
+      grid-column: 1 / -1;
+    }
+    .rule-table td {
+      text-align: left;
+    }
+    .rule-table td::before {
+      content: attr(data-label);
+      display: block;
+      color: var(--muted);
+      font-size: 0.75rem;
+      font-weight: 400;
+    }
+  }
   .log-filters {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

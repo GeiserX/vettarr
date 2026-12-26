@@ -36,6 +36,16 @@ class NeverMatchesTests(unittest.TestCase):
         self.assertIn("rule a", found["policy", "rules", 0, "at_least"])
         self.assertIn("PG-13", found["policy", "rules", 0, "at_least"], "the scale says how to write it")
 
+    def test_a_fallback_the_app_cannot_order(self) -> None:
+        found = said("""
+            rules:
+              - {id: a, check: certification, at_least: 'US:R', fallback: ['GB:15', 'DE:15', 'ZZ:1']}
+              - {id: b, check: certification, at_least: 'US:PG13', fallback: ['GB:15']}
+        """)
+        self.assertEqual(set(found), {("policy", "rules", 0, "fallback", 1), ("policy", "rules", 0, "fallback", 2),
+                                      ("policy", "rules", 1, "at_least")})
+        self.assertIn("the scale of DE is", found["policy", "rules", 0, "fallback", 1])
+
     def test_a_listed_rating_without_its_country(self) -> None:
         found = said("""
             lists: {ratings: ['18', 'US:R', 'us:R', 'ZZ:anything', 'USA:R', 'US:']}
@@ -50,8 +60,8 @@ class NeverMatchesTests(unittest.TestCase):
             lists: {sizes: ['1080P', '1080p', '4k']}
             rules: [{id: a, all: [{check: resolution, none_of: sizes}]}]
         """)
-        self.assertEqual(set(found), {("policy", "lists", "sizes", 0), ("policy", "lists", "sizes", 2)})
-        self.assertIn("1080p", found["policy", "lists", "sizes", 0])
+        self.assertEqual(set(found), {("policy", "lists", "sizes", 2)}, "1080P is 1080p")
+        self.assertIn("1080p", found["policy", "lists", "sizes", 2])
 
     def test_a_list_of_words_is_left_alone(self) -> None:
         self.assertEqual(said("""

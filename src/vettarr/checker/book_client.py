@@ -379,8 +379,9 @@ def _authors_agree(query: BookQuery, record: BookRecord) -> bool:
     asked = normalise(query.author).split()
     wanted = {w for w in asked if len(w) >= 4}
     if not wanted:
-        # Nothing long enough to compare. Unconfirmed, which is a no.
-        return False
+        # Too short to compare in parts. "Yu Hua" agrees with a listed "Yu Hua"
+        # and nothing less: one short name, or initials alone, name nobody.
+        return len(asked) >= 2 and any(len(w) > 1 for w in asked) and asked in [normalise(a).split() for a in record.authors]
     for author in record.authors:
         listed = normalise(author).split()
         got = {w for w in listed if len(w) >= 4}

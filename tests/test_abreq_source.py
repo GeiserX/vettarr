@@ -306,7 +306,8 @@ class ClientTests(SourceCase):
         self.assertEqual(caught.exception.status, 401)
 
     def test_connections_test_it_through_the_delivery_client(self) -> None:
-        result = run(connections.test("abreq", self.cfg))
+        with mock.patch.object(delivery, "AbreqClient", return_value=self.client):
+            result = run(connections.test("abreq", self.cfg))
         self.assertEqual(result, connections.Result(True, "Connected: AudioBookRequest accepted the API key."))
 
     def test_the_keys_of_an_item(self) -> None:

@@ -49,7 +49,8 @@ KEY = "SECRETKEY123"
 EXTRA_SECONDS = 3.0
 
 FOUND = {"results": [{"id": 5, "title": "Example", "original_title": "Example",
-                      "name": "Example", "original_name": "Example"}]}
+                      "name": "Example", "original_name": "Example",
+                      "release_date": "2024-05-01", "first_air_date": "2024-05-01"}]}
 NOTHING = {"results": []}
 FILM = {
     "title": "Example", "original_title": "Example", "release_date": "2024-05-01",

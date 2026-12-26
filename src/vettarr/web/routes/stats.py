@@ -1,9 +1,14 @@
 """Stats (``/stats``) and Activity (``/activity``): what the policy and the providers did.
 
-Both pages read the ``events`` table. Stats sums the last 30 days of it:
-decisions per day, why items were held, the outcome per media type, how often
-a person agreed with shadow mode, and each provider's pauses and downloads.
-Activity is the table itself, newest first, filtered and paged.
+Both pages read the ``events`` table. Stats sums the last days of it (30, or
+the period the page is asked for): decisions per day, why items were held, the
+outcome per media type, how often a person agreed with shadow mode, and each
+provider's pauses and downloads. Activity is the table itself, newest first,
+filtered and paged.
+
+Which rule stopped which item is read from the items: an event keeps a
+decision's reasons as text only, and the item keeps the rule's id beside each.
+``/stats/items`` lists the items behind each of those numbers, by the same read.
 
 The sums are made here from plain rows, by functions that take rows and
 return what the templates draw, so they are tested without a database. The
@@ -25,8 +30,10 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import and_, func, not_, or_, select, text
 
 from vettarr import dryrun, events
+from vettarr.checker import policy as engine
 from vettarr.checker.policy import AUTO_APPROVE_OFF, SCOPE_LEAD
 from vettarr.config.runtime import get_config
+from vettarr.config.schema import Policy
 from vettarr.database import async_session
 from vettarr.models import AutoDecision, Event, ItemStatus, MediaItem
 from vettarr.web import cards, shell, words
@@ -35,6 +42,10 @@ from vettarr.web.ui import templates
 router = APIRouter()
 
 WINDOW_DAYS = 30
+#: The periods the page offers, in days.
+PERIODS = (7, 30, 90)
+#: The most items the numbers per rule are counted from, the newest first. The page says when there were more.
+RULE_ITEMS = 5000
 PER_PAGE = 50
 TOP_REASONS = 8
 
@@ -66,6 +77,12 @@ _AFTER_APPROVAL = frozenset({
 
 
 _local = cards.local
+
+
+def _when(at: datetime) -> str:
+    """A row's time in a log, short enough for its column."""
+    at = _local(at)
+    return f"{at.day} {at:%b %H:%M}"
 
 
 # --- decisions ----------------------------------------------------------------
@@ -395,6 +412,195 @@ def agreement_of(rows: Iterable[Any]) -> Agreement:
     return Agreement(shown, agreed, decided)
 
 
+# --- the rules ----------------------------------------------------------------
+
+_GAPS = frozenset({engine.MISSING, engine.UNAVAILABLE})
+
+
+def stopped_by(outcome: str | None, reasons: Any) -> dict[str, bool]:
+    """The rules that kept an item from being approved: id -> True when its data was missing.
+
+    ``outcome`` is what the policy decided and ``reasons`` what the item
+    stores. A rule is named on an item it did not stop too (a rule that
+    approves, on an item held as one episode), so what counts is the reason
+    the engine leads with: a hit, or data that is not in. An item held for
+    anything else (a copy, a doubtful match, its type) was stopped by no rule.
+    With ``auto_approve: off`` nothing is looked up, so missing data is the
+    switch's doing, not a rule's. A stored gap does not say whether the rule
+    let it pass (``when_missing: approve``) beside another that did not:
+    both count.
+    """
+    if outcome not in (engine.REVIEW, engine.REJECT, engine.WAIT) or not isinstance(reasons, list):
+        return {}
+    stored = [engine.Reason.from_json(r) for r in reasons]
+    said = [r for r in stored if r.kind not in (engine.SETTING, engine.SHADOW)]
+    lead = said[0].kind if said else None
+    if lead == engine.RULE:
+        return {str(r.rule): False for r in said if r.kind == engine.RULE and r.rule}
+    switched_off = stored[0].kind == engine.SETTING if stored else False
+    if (lead in _GAPS or lead == engine.EXPIRED) and not switched_off:
+        return {str(r.rule): True for r in said if r.kind in _GAPS and r.rule}
+    return {}
+
+
+@dataclass(frozen=True)
+class Judged:
+    """One decided item: which rules stopped it, and what became of it."""
+
+    item_id: int
+    rules: dict[str, bool]
+    #: approved, rejected (by a person), waiting, or kept (the policy's rejection stands).
+    answer: str
+    #: The policy approved it and that was acted on.
+    automatic: bool
+
+
+def judged_from(rows: Iterable[Any]) -> list[Judged]:
+    """Item rows (``judged_query``) as what the policy and then a person did with each."""
+    out = []
+    for row in rows:
+        person = _person_did(row.status, row.reviewed_at, row.auto_decision)
+        if person is not None:
+            answer = "approved" if person == "approve" else "rejected"
+        else:
+            answer = "kept" if row.status == ItemStatus.REJECTED else "waiting"
+        automatic = row.auto_decision == AutoDecision.AUTO_APPROVE
+        out.append(Judged(row.id, {} if automatic else stopped_by(row.policy_outcome, row.reasons), answer, automatic))
+    return out
+
+
+def judged_query(since: datetime):
+    """The items decided since then, the newest decision first: one more than is counted, to know there are more."""
+    return (
+        select(
+            MediaItem.id, MediaItem.status, MediaItem.reviewed_at, MediaItem.auto_decision,
+            MediaItem.policy_outcome, MediaItem.reasons,
+        )
+        .where(MediaItem.auto_decided_at >= since)
+        .order_by(MediaItem.auto_decided_at.desc(), MediaItem.id.desc())
+        .limit(RULE_ITEMS + 1)
+    )
+
+
+#: What a number of the table counts -> which items that is. ``rule`` narrows the first five to one rule.
+SHOWS = {
+    "stopped": lambda j: bool(j.rules),
+    "approved": lambda j: bool(j.rules) and j.answer == "approved",
+    "rejected": lambda j: bool(j.rules) and j.answer == "rejected",
+    "waiting": lambda j: bool(j.rules) and j.answer == "waiting",
+    "kept": lambda j: bool(j.rules) and j.answer == "kept",
+    "other": lambda j: not j.rules and not j.automatic,
+    "automatic": lambda j: j.automatic,
+    "slipped": lambda j: j.automatic and j.answer == "rejected",
+}
+#: The table's columns after the rule: the key above, the heading, and the same after "stopped by <rule>".
+COLUMNS = (
+    ("stopped", "Stopped", ""),
+    ("approved", "You approved", ", then approved by a person"),
+    ("rejected", "You rejected", ", then rejected by a person"),
+    ("waiting", "Still waiting", ", still waiting"),
+    ("kept", "Left rejected", ", rejected by the policy and left so"),
+)
+
+
+def shown(judged: Iterable[Judged], show: str, rule: str = "") -> list[Judged]:
+    """The items one number of the table counts."""
+    return [j for j in judged if SHOWS[show](j) and (not rule or rule in j.rules)]
+
+
+@dataclass(frozen=True)
+class RuleRow:
+    rule: str
+    name: str
+    #: False for a rule the running policy does not have: renamed or removed since.
+    known: bool
+    counts: dict[str, int]
+    #: How many it stopped only because its data was missing.
+    gaps: int = 0
+
+
+@dataclass(frozen=True)
+class RuleTable:
+    rows: tuple[RuleRow, ...]
+    #: Every item once, however many rules stopped it.
+    totals: dict[str, int]
+    #: The rules of the policy that hold or reject, and stopped nothing.
+    quiet: tuple[str, ...] = ()
+    #: True when only the newest ``RULE_ITEMS`` items were counted.
+    cut: bool = False
+
+
+def rule_names(policy: Policy | None) -> dict[str, str]:
+    """Rule id -> what the policy calls it, the scopes' own rules included.
+
+    A reason holds only the id, so rules that share one are counted together
+    and are named together.
+    """
+    named: dict[str, dict[str, None]] = {}
+    if policy is not None:
+        for r in (*policy.rules, *(r for scope in policy.scopes for r in scope.rules)):
+            named.setdefault(r.id, {})[r.name or r.id] = None
+    return {rule: " / ".join(names) for rule, names in named.items()}
+
+
+def rule_table(judged: list[Judged], policy: Policy | None = None, cut: bool = False) -> RuleTable:
+    """The numbers per rule, the rule that stopped the most first."""
+    counts: dict[str, Counter] = {}
+    for j in judged:
+        for rule, gap in j.rules.items():
+            row = counts.setdefault(rule, Counter())
+            row["stopped"] += 1
+            row[j.answer] += 1
+            row["gaps"] += gap
+    names = rule_names(policy)
+    rows = [
+        RuleRow(rule, names.get(rule, rule), rule in names, {key: c[key] for key, _, _ in COLUMNS}, c["gaps"])
+        for rule, c in counts.items()
+    ]
+    stops = () if policy is None else (*policy.rules, *(r for scope in policy.scopes for r in scope.rules))
+    quiet = dict.fromkeys(names[r.id] for r in stops if r.on_hit in ("review", "reject") and r.id not in counts)
+    return RuleTable(
+        tuple(sorted(rows, key=lambda r: (-r.counts["stopped"], r.name.lower(), r.rule))),
+        {show: len(shown(judged, show)) for show in SHOWS},
+        tuple(quiet), cut,
+    )
+
+
+async def _judged(session, since: datetime) -> tuple[list[Judged], bool]:
+    rows = (await session.execute(judged_query(since))).all()
+    return judged_from(rows[:RULE_ITEMS]), len(rows) > RULE_ITEMS
+
+
+def _policy() -> Policy | None:
+    try:
+        return get_config().policy
+    except Exception:
+        return None
+
+
+def _period(value: str | None) -> int:
+    """The days asked for, when the page offers them; anything else is the usual 30."""
+    return next((days for days in PERIODS if str(days) == value), WINDOW_DAYS)
+
+
+def items_link(days: int, show: str, rule: str = "", page: int = 1) -> str:
+    """``/stats/items`` for one number of the table."""
+    params = {"show": show, "rule": rule, "days": days, "page": page if page > 1 else ""}
+    return "/stats/items?" + urlencode({k: v for k, v in params.items() if v})
+
+
+def items_title(show: str, rule: str, names: dict[str, str]) -> str:
+    """What a list of ``/stats/items`` holds, in words."""
+    if show == "other":
+        return "Held by something other than a rule"
+    if show == "automatic":
+        return "Approved automatically"
+    if show == "slipped":
+        return "Approved automatically, then rejected by a person"
+    by = f"\u201c{names.get(rule, rule)}\u201d" if rule else "a rule"
+    return f"Stopped by {by}{next(said for key, _, said in COLUMNS if key == show)}"
+
+
 # --- providers ----------------------------------------------------------------
 
 
@@ -522,9 +728,10 @@ def _providers() -> list[str]:
 
 
 @router.get("/stats", response_class=HTMLResponse)
-async def stats_page(request: Request):
+async def stats_page(request: Request, days: str = ""):
+    period = _period(days)
     now = datetime.now(timezone.utc)
-    since = now - timedelta(days=WINDOW_DAYS)
+    since = now - timedelta(days=period)
     async with async_session() as session:
         decision_rows = (await session.execute(
             select(Event.at, Event.item_id, Event.payload)
@@ -546,11 +753,13 @@ async def stats_page(request: Request):
             .order_by(Event.at.desc(), Event.id.desc())
         )).all()
         download_rows = (await session.execute(_DOWNLOADS_SQL)).all()
+        judged, cut = await _judged(session, since)
 
     decided = decided_from(decision_rows)
     return templates.TemplateResponse(request, "stats.html", {
-        "days": WINDOW_DAYS,
-        "chart": chart_of(decided, _local(now).date()),
+        "days": period,
+        "periods": PERIODS,
+        "chart": chart_of(decided, _local(now).date(), period),
         "outcomes": [(o, OUTCOME_LABELS[o]) for o in OUTCOMES],
         "outcome_labels": OUTCOME_LABELS,
         "outcome_words": _OUTCOME_WORDS,
@@ -559,6 +768,45 @@ async def stats_page(request: Request):
         "agreement": agreement_of(shadow_rows),
         "guards": guard_history(guard_rows, now, _providers()),
         "downloads": downloads_of(download_rows),
+        "rules": rule_table(judged, _policy(), cut),
+        "columns": COLUMNS,
+        "rule_items": RULE_ITEMS,
+        "items_link": items_link,
+    })
+
+
+@router.get("/stats/items", response_class=HTMLResponse)
+async def stats_items(
+    request: Request, show: str = "stopped", rule: str = Query("", max_length=200), days: str = "", page: str = "1",
+):
+    """The items one number of the table per rule counts, the newest decision first."""
+    period = _period(days)
+    show = show if show in SHOWS else "stopped"
+    if show in ("other", "automatic", "slipped"):
+        rule = ""  # No rule stopped these, so none can narrow them.
+    current = _policy()
+    since = datetime.now(timezone.utc) - timedelta(days=period)
+    async with async_session() as session:
+        judged, cut = await _judged(session, since)
+        found = [j.item_id for j in shown(judged, show, rule)]
+        pages = max(1, math.ceil(len(found) / PER_PAGE))
+        number = min(int(page) if page.isascii() and page.isdigit() and len(page) < 7 else 1, pages) or 1
+        ids = found[(number - 1) * PER_PAGE:number * PER_PAGE]
+        items = {}
+        if ids:
+            items = {i.id: i for i in (await session.execute(select(MediaItem).where(MediaItem.id.in_(ids)))).scalars()}
+    return templates.TemplateResponse(request, "stats_items.html", {
+        "days": period,
+        "heading": items_title(show, rule, rule_names(current)),
+        "cards": [cards.Card(items[i], policy=current) for i in ids if i in items],
+        "decided": {i: _when(item.auto_decided_at) for i, item in items.items()},
+        "total": len(found),
+        "cut": cut,
+        "rule_items": RULE_ITEMS,
+        "page": number,
+        "pages": pages,
+        "previous": items_link(period, show, rule, number - 1) if number > 1 else None,
+        "next": items_link(period, show, rule, number + 1) if number < pages else None,
     })
 
 
@@ -606,8 +854,7 @@ class LogRow:
 
     @property
     def when(self) -> str:
-        at = _local(self.at)
-        return f"{at.day} {at:%b %H:%M}"
+        return _when(self.at)
 
     @property
     def iso(self) -> str:

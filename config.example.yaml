@@ -353,10 +353,18 @@ policy:
       check: certification            # COUNTRY:rating; add your own country
       any_of: [US:NC-17, US:X, GB:R18, GB:18]
       on_hit: review
+      # A title with no rating in any of these countries is not clear of them:
+      # it is missing data. With auto_approve: on it waits 24 hours and then goes
+      # to you; in shadow mode it goes to you at once.
+      # when_missing: review          # ask at once; approve: let it through
     # - id: unwanted-keywords
     #   check: keyword
     #   matches_any: unwanted
     #   on_hit: reject
+    # - id: unwanted-genre
+    #   check: genre
+    #   any_of: [27]
+    #   empty_is_missing: true       # TMDB lists no genre: missing data, not a pass
     # A rule can combine checks with all, any and not, nested as deep as needed:
     # - id: old-and-rough
     #   name: Pre-2000 films with rough content
@@ -387,6 +395,7 @@ policy:
   #       - id: kids-rating
   #         check: certification
   #         at_least: US:PG-13
+  #         fallback: [GB:12, DE:12]    # with no US rating, the first of these that rated it
   #         on_hit: reject
   #     skip: [nudity]
 
@@ -441,3 +450,5 @@ web:
   #   # or, behind a proxy that signs users in:
   #   # trusted_header: Remote-User
   # base_url: https://vettarr.example
+  # A dashboard that shows these pages in a frame. Without this line no site can:
+  # frame_ancestors: ["https://dashboard.example"]

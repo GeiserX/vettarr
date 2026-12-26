@@ -80,6 +80,7 @@ def matched_tmdb(**kwargs) -> TMDBResult:
         "year": MOVIE_YEAR,
         "match_mode": MATCH_WITH_YEAR,
         "keywords": ["based on a novel"],
+        "certifications": {"US": "PG-13"},
     }
     defaults.update(kwargs)
     return TMDBResult(**defaults)

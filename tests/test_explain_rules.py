@@ -211,12 +211,12 @@ class EveryConditionKindTests(unittest.TestCase):
             {"id": "allowed", "name": "Not family", "check": "certification",
              "none_of": ["US:G", "US:PG"], "on_hit": "review"},
         )
-        # No US or GB rating -> at_least is missing, any_of is silent ("Clear, but nothing to read"), none_of is missing
+        # No US or GB rating: every operator lacks its data, and none of them says "Clear".
         explained = pol.explain(make_item(), {"certification": {"FR": "TP"}}, policy, now=NOW)
         kids, adults, allowed = explained.rules
         self.assertEqual(kids.outcome, pol.MISSING)
-        self.assertEqual(adults.outcome, pol.SILENT)
-        self.assertEqual(adults.verdict, "Clear, but nothing to read")
+        self.assertEqual(adults.outcome, pol.MISSING)
+        self.assertEqual(adults.verdict, "Missing data")
         self.assertEqual(adults.found, "No GB or US rating")
         self.assertEqual(allowed.outcome, pol.MISSING)
         self.assertNotEqual(allowed.verdict, "Clear")
@@ -226,6 +226,29 @@ class EveryConditionKindTests(unittest.TestCase):
         self.assertEqual([r.outcome for r in explained2.rules], [pol.HIT, pol.CLEAR, pol.HIT])
         self.assertEqual(explained2.rules[0].found, "Found US:R")
         self.assertEqual(explained2.rules[1].verdict, "Clear")
+
+    def test_a_fallback_is_part_of_the_sentence_and_of_what_was_found(self) -> None:
+        policy = make_policy({"id": "kids", "check": "certification", "at_least": "US:R",
+                              "fallback": ["GB:15", "DE:16"], "on_hit": "reject"})
+        for certification, outcome, found in (
+            ({"US": "R"}, pol.HIT, "Found US:R"),
+            ({"DE": "18"}, pol.HIT, "Found DE:18, with no US rating to compare"),
+            ({"GB": "PG"}, pol.CLEAR, "Found GB:PG, with no US rating to compare"),
+            ({"FR": "TP"}, pol.MISSING, "No US rating, nor one from GB, DE"),
+        ):
+            with self.subTest(certification=certification):
+                explained = pol.explain(make_item(), {"certification": certification}, policy, now=NOW)
+                [rule] = explained.rules
+                self.assertEqual((rule.outcome, rule.found), (outcome, found))
+                self.assertIn("US:R or above (with no US rating to compare: GB:15, then DE:16)", str(rule))
+
+    def test_an_empty_list_that_is_missing_data_is_said(self) -> None:
+        rule = {"check": "genre", "any_of": [27], "on_hit": "reject"}
+        policy = make_policy({"id": "strict", **rule, "empty_is_missing": True}, {"id": "plain", **rule})
+        strict, plain = pol.explain(make_item(), {"genre": []}, policy, now=NOW).rules
+        self.assertEqual((strict.outcome, plain.outcome), (pol.MISSING, pol.SILENT))
+        self.assertIn("an empty list on TMDB is missing data", strict.expects)
+        self.assertNotIn("empty", plain.expects)
 
     def test_an_empty_list_of_resolutions_is_said(self) -> None:
         policy = make_policy(

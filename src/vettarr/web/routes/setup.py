@@ -251,6 +251,8 @@ def card(
             facts.append(("Sign-in", "a password", "ok"))
         else:
             facts.append(("Sign-in", f"the reverse proxy's header {auth.trusted_header}", "ok"))
+        if state.config.web is not None and state.config.web.frame_ancestors:
+            facts.append(("Shown in a frame by", ", ".join(state.config.web.frame_ancestors), "ok"))
     return {
         "block": block, "fields": fields, "status": status, "facts": facts,
         # Nine integrations make a long page: each shows its name and state, and opens on a click.
