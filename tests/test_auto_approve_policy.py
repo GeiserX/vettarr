@@ -77,6 +77,8 @@ def tmdb(**kwargs) -> TMDBResult:
         "year": POST_YEAR,
         "match_mode": MATCH_WITH_YEAR,
         "keywords": ["based on a novel"],
+        # An ordinary film is rated; one nobody rated is `test_an_unrated_...`.
+        "certifications": {"US": "PG-13"},
         # One record came back under exactly this title, which is what a post
         # with no year needs before it can be confirmed.
         "exact_title_hits": 1,
@@ -882,9 +884,17 @@ class FrighteningTests(unittest.TestCase):
 
 
 class CertificationTests(unittest.TestCase):
-    def test_an_unrated_us_release_is_not_an_adult_one(self) -> None:
-        """NR means nobody submitted the film, not that it is adult."""
-        self.assertTrue(decide(tmdb=tmdb(certifications={"US": "NR"})).approved)
+    def test_an_unrated_release_is_neither_an_adult_one_nor_a_clear_one(self) -> None:
+        """Nobody rated the film, so the rating rule has nothing to clear it with.
+
+        It used to be approved: "NC-17 is not among its ratings" was read as an answer.
+        """
+        for certifications in ({}, {"US": "NR"}, {"FR": "TP"}):
+            with self.subTest(certifications=certifications):
+                result = decide(tmdb=tmdb(certifications=certifications))
+                self.assertEqual((result.decision, result.reasons), (WAIT, ("certification: none for ES, GB, US",)))
+        late = decide(tmdb=tmdb(certifications={}), now=CREATED + timedelta(hours=25))
+        self.assertEqual(late.decision, REVIEW)
 
     def test_the_real_us_adult_ratings_still_block(self) -> None:
         for cert in ("NC-17", "X"):

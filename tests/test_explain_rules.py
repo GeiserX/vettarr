@@ -211,12 +211,12 @@ class EveryConditionKindTests(unittest.TestCase):
             {"id": "allowed", "name": "Not family", "check": "certification",
              "none_of": ["US:G", "US:PG"], "on_hit": "review"},
         )
-        # No US or GB rating -> at_least is missing, any_of is silent ("Clear, but nothing to read"), none_of is missing
+        # No US or GB rating: every operator lacks its data, and none of them says "Clear".
         explained = pol.explain(make_item(), {"certification": {"FR": "TP"}}, policy, now=NOW)
         kids, adults, allowed = explained.rules
         self.assertEqual(kids.outcome, pol.MISSING)
-        self.assertEqual(adults.outcome, pol.SILENT)
-        self.assertEqual(adults.verdict, "Clear, but nothing to read")
+        self.assertEqual(adults.outcome, pol.MISSING)
+        self.assertEqual(adults.verdict, "Missing data")
         self.assertEqual(adults.found, "No GB or US rating")
         self.assertEqual(allowed.outcome, pol.MISSING)
         self.assertNotEqual(allowed.verdict, "Clear")

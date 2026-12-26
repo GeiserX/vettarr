@@ -182,7 +182,9 @@ class CertificationOperatorTests(unittest.TestCase):
     def test_any_of(self) -> None:
         self.assertTrue(hit({"check": "certification", "any_of": ["ES:16"]}, self.CERTS))
         self.assertFalse(hit({"check": "certification", "any_of": ["ES:18"]}, self.CERTS))
-        self.assertFalse(hit({"check": "certification", "any_of": ["DE:18"]}, self.CERTS))
+        self.assertFalse(hit({"check": "certification", "any_of": ["DE:18", "ES:18"]}, self.CERTS), "ES answers")
+        # Germany never rated it, which is no answer to "is it a German 18": it was read as a clean no.
+        self.assertIsNone(hit({"check": "certification", "any_of": ["DE:18"]}, self.CERTS))
 
     def test_none_of(self) -> None:
         self.assertTrue(hit({"check": "certification", "none_of": ["ES:7", "ES:12"]}, self.CERTS))
@@ -197,6 +199,71 @@ class CertificationOperatorTests(unittest.TestCase):
 
     def test_a_rating_off_the_scale_is_missing(self) -> None:
         self.assertIsNone(hit({"check": "certification", "at_least": "US:R"}, {"US": "Unrated"}))
+
+
+class NoAgeRatingTests(unittest.TestCase):
+    """A title nobody rated does not slip past a rule on its rating, whichever way the rule is written."""
+
+    STRICT, MILD = ["US:NC-17", "US:X"], ["US:G", "US:PG"]
+    UNRATED = ({}, {"FR": "TP"}, {"US": "NR"}, {"US": "Unrated"}, {"US": "N/A"}, {"US": " "}, {"us": "not rated"})
+
+    def outcome(self, certification, on_hit, when, missing="review", every=None) -> str:
+        block = policy({"id": "r", "on_hit": on_hit, **when}, types={"movie": {"when_data_missing": missing}})
+        signals = {"certification": certification, **({"_certifications": every} if every else {})}
+        return evaluate(movie(), signals, block, now=NOW).outcome
+
+    @staticmethod
+    def cert(**operator):
+        return {"check": "certification", **operator}
+
+    def test_when_data_missing_decides_for_a_rule_that_stops(self) -> None:
+        listed = self.cert(any_of=self.STRICT)
+        for when in (listed, {"all": [listed]}, {"any": [listed]}, {"not": {"not": listed}},
+                     {"not": self.cert(none_of=self.STRICT)}):
+            for certification in self.UNRATED:
+                with self.subTest(when=when, certification=certification):
+                    for missing, expected in (("review", REVIEW), ("wait", WAIT), ("approve", APPROVE)):
+                        self.assertEqual(self.outcome(certification, "reject", when, missing), expected)
+            self.assertEqual(self.outcome({"US": "X"}, "reject", when), REJECT)
+            self.assertEqual(self.outcome({"US": "PG"}, "reject", when), APPROVE)
+        self.assertEqual(self.outcome({}, "reject", {**listed, "when_missing": "review"}, "approve"), REVIEW)
+
+    def test_a_rule_that_approves_does_not_take_silence_for_an_answer(self) -> None:
+        """"Approve unless it is NC-17" and "approve what is G" both need a rating."""
+        for when in (self.cert(any_of=self.MILD), self.cert(none_of=self.STRICT),
+                     {"not": self.cert(any_of=self.STRICT)}, {"not": self.cert(none_of=self.MILD)}):
+            for certification in self.UNRATED:
+                with self.subTest(when=when, certification=certification):
+                    self.assertEqual(self.outcome(certification, "approve", when), REVIEW)
+            self.assertEqual(self.outcome({"US": "PG"}, "approve", when), APPROVE)
+
+    def test_a_rule_that_keeps_out_what_is_not_listed_still_stops_nr(self) -> None:
+        """Two ways to write "only these": NR is not one of them, and no rating at all is missing data."""
+        for when in (self.cert(none_of=self.MILD), {"not": self.cert(any_of=self.MILD)}):
+            with self.subTest(when=when):
+                self.assertEqual(self.outcome({"US": "NR"}, "reject", when, "approve"), REJECT)
+                self.assertEqual(self.outcome({}, "reject", when), REVIEW)
+                self.assertEqual(self.outcome({"US": "R"}, "reject", when), REJECT)
+                self.assertEqual(self.outcome({"US": "PG"}, "reject", when), APPROVE)
+
+    def test_a_listed_rating_still_hits(self) -> None:
+        self.assertEqual(self.outcome({"US": "NR"}, "reject", self.cert(any_of=["US:NR"])), REJECT)
+        self.assertEqual(self.outcome({"US": "R"}, "reject", self.cert(any_of=["US:R", "GB:18"])), REJECT)
+        self.assertEqual(self.outcome({"US": "NR"}, "reject", self.cert(any_of=["US:X"]),
+                                      every={"US": ["NR", "X"]}), REJECT)
+
+    def test_a_known_part_still_settles_a_combined_rule(self) -> None:
+        listed, old = self.cert(any_of=self.STRICT), {"check": "year", "at_most": 1950}
+        for when, year, expected in (({"all": [listed, old]}, 2020, APPROVE), ({"all": [listed, old]}, 1940, REVIEW),
+                                     ({"any": [listed, old]}, 1940, REJECT), ({"any": [listed, old]}, 2020, REVIEW)):
+            with self.subTest(when=when, year=year):
+                block = policy({"id": "r", "on_hit": "reject", **when}, types={"movie": {"when_data_missing": "review"}})
+                self.assertEqual(evaluate(movie(), {"certification": {}, "year": year}, block, now=NOW).outcome, expected)
+
+    def test_the_reason_names_the_countries(self) -> None:
+        block = policy({"id": "r", "check": "certification", "any_of": ["US:X", "GB:R18"]})
+        decision = evaluate(movie(), {"certification": {"US": "NR"}}, block, now=NOW)
+        self.assertEqual([(r.kind, r.text) for r in decision.reasons], [(MISSING, "certification: none for GB, US")])
 
 
 class ResolutionAndTimeOperatorTests(unittest.TestCase):

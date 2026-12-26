@@ -1,12 +1,15 @@
-"""The policy version of an existing config never moves.
+"""The policy version of an existing config moves only when its rules read the same data otherwise.
 
 ``policy_version`` is a hash of the policy block. Items keep the version they
-were decided under, so a hash that moves with a release would read as a
-changed policy.
+were decided under, so a hash that moves with a release reads as a changed
+policy. That is right for a policy the release does decide otherwise, and
+wrong for every other.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import unittest
 from pathlib import Path
 
@@ -40,10 +43,32 @@ NESTED = {
 
 class PolicyVersionPinTests(unittest.TestCase):
     def test_the_example_config(self) -> None:
-        self.assertEqual(policy_version(load(EXAMPLE, {}).policy), "b425faf8fd22")
+        """Up to 1.6 it was b425faf8fd22, and a title with no age rating passed its rating rule."""
+        self.assertEqual(policy_version(load(EXAMPLE, {}).policy), "58f11e1a5a05")
 
     def test_a_nested_policy_with_a_scope(self) -> None:
         self.assertEqual(policy_version(Policy.model_validate(NESTED)), "21efc967c0c8")
+
+    def test_only_a_rule_that_reads_an_unrated_title_otherwise_moves_it(self) -> None:
+        def moved(on_hit="review", scope=False, **when) -> bool:
+            rule = {"id": "r", "on_hit": on_hit, **when}
+            policy = Policy.model_validate(
+                {"scopes": [{"id": "s", "when": {"check": "sender", "any_of": [1]}, "rules": [rule]}]} if scope
+                else {"rules": [rule]})
+            block = json.dumps(policy.model_dump(mode="json", by_alias=True), sort_keys=True,
+                               separators=(",", ":"), ensure_ascii=False)
+            return policy_version(policy) != hashlib.sha256(block.encode()).hexdigest()[:12]
+
+        listed = {"check": "certification", "any_of": ["US:X"]}
+        others = {"check": "certification", "none_of": ["US:G"]}
+        for expected, case in (
+            (True, listed), (True, {"not": listed}), (True, {"scope": True, **listed}),
+            (True, {"on_hit": "approve", **others}), (True, {"not": others}),
+            (True, {"on_hit": "approve", "not": others}), (False, others),
+            (False, {"check": "certification", "at_least": "US:R"}), (False, {"check": "genre", "any_of": [27]}),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(moved(**case), expected)
 
 
 if __name__ == "__main__":
