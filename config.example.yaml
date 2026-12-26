@@ -354,7 +354,8 @@ policy:
       any_of: [US:NC-17, US:X, GB:R18, GB:18]
       on_hit: review
       # A title with no rating in any of these countries is not clear of them:
-      # it is missing data, so here it waits 24 hours and then goes to you.
+      # it is missing data. With auto_approve: on it waits 24 hours and then goes
+      # to you; in shadow mode it goes to you at once.
       # when_missing: review          # ask at once; approve: let it through
     # - id: unwanted-keywords
     #   check: keyword

@@ -52,9 +52,10 @@ class PolicyVersionPinTests(unittest.TestCase):
     def test_only_a_rule_that_reads_an_unrated_title_otherwise_moves_it(self) -> None:
         def moved(on_hit="review", scope=False, **when) -> bool:
             rule = {"id": "r", "on_hit": on_hit, **when}
+            lists = {"none": [], "some": ["US:X"]}
             policy = Policy.model_validate(
-                {"scopes": [{"id": "s", "when": {"check": "sender", "any_of": [1]}, "rules": [rule]}]} if scope
-                else {"rules": [rule]})
+                {"lists": lists, "scopes": [{"id": "s", "when": {"check": "sender", "any_of": [1]}, "rules": [rule]}]} if scope
+                else {"lists": lists, "rules": [rule]})
             block = json.dumps(policy.model_dump(mode="json", by_alias=True), sort_keys=True,
                                separators=(",", ":"), ensure_ascii=False)
             # The fields that came later are not in the hash of a rule that does not use them.
@@ -70,6 +71,8 @@ class PolicyVersionPinTests(unittest.TestCase):
             (True, {"on_hit": "approve", "not": others}), (False, others),
             (False, {"check": "certification", "at_least": "US:R"}),
             (False, {"check": "genre", "any_of": [27]}),
+            (False, {"check": "certification", "any_of": "none"}), (False, {"not": {"check": "certification", "any_of": "none"}}),
+            (True, {"check": "certification", "any_of": "some"}),
         ):
             with self.subTest(case=case):
                 self.assertEqual(moved(**case), expected)

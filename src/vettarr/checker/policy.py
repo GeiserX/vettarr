@@ -207,15 +207,17 @@ class Decision:
         return [r.to_json() for r in self.reasons]
 
 
-def _waits_for_a_rating(rule: Rule) -> bool:
+def _waits_for_a_rating(rule: Rule, lists: Mapping[str, list[str]]) -> bool:
     """Whether this rule reads a title with no age rating otherwise than it did up to 1.6.
 
     Then it was a clean "nothing listed" for ``any_of``, and ``NR`` alone was
-    a rating for ``none_of`` in a rule that lets through.
+    a rating for ``none_of`` in a rule that lets through. A check on an empty
+    list never reads the rating, so it reads nothing otherwise.
     """
     return any(
         leaf.check == "certification"
         and (leaf.operator == "any_of" or (leaf.operator == "none_of" and (rule.on_hit == APPROVE or not wanted)))
+        and _words(leaf.value, lists)
         for leaf, wanted in _leaves_that_hit_when(rule)
     )
 
@@ -250,7 +252,7 @@ def policy_version(policy: Policy) -> str:
     dumped = _without_unset(policy.model_dump(mode="json", by_alias=True))
     rules = [*policy.rules, *(rule for scope in policy.scopes for rule in scope.rules)]
     changed: list[str] = []
-    if any(map(_waits_for_a_rating, rules)):
+    if any(_waits_for_a_rating(rule, policy.lists) for rule in rules):
         changed.append("no age rating is missing data")
     if any(_lists_a_resolution_in_capitals(rule, policy.lists) for rule in rules):
         changed.append("1080P is 1080p")

@@ -8,7 +8,7 @@ from functools import cached_property
 
 import httpx
 
-from vettarr.checker.folding import normalise, written_names
+from vettarr.checker.folding import holds_title, normalise, written_names
 from vettarr.config import settings
 from vettarr.config.signals import certification_rank
 from vettarr.models import MediaType
@@ -164,11 +164,11 @@ def _pick(
         return results[0]["id"], 0
     rivals = 0
     if len(fitting) == 1 and _votes(fitting[0]) < _KNOWN_VOTES:
-        wanted = f" {normalise(title)} "
+        wanted = normalise(title)
         rivals = len({
             r["id"] for r in results
             if r["id"] != fitting[0]["id"] and _votes(r) >= _KNOWN_VOTES and (year is None or away(r) in (0, 1))
-            and any(wanted in f" {normalise(name)} " for name in written_names(*(r.get(field) for field in fields)))
+            and any(holds_title(normalise(name), wanted) for name in written_names(*(r.get(field) for field in fields)))
         })
     return fitting[0]["id"], len(fitting) + rivals
 

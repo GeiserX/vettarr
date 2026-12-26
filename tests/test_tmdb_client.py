@@ -33,6 +33,7 @@ from vettarr.checker.tmdb_client import (
     MATCH_WITH_YEAR,
     MATCH_YEAR_DROPPED,
     TMDBClient,
+    _pick,
     normalise,
 )
 from vettarr.models import MediaType
@@ -253,6 +254,14 @@ class PickTests(unittest.TestCase):
         ("no year, an exact title nobody saw", None, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 1990)], (2, 2)),
         ("no year, two of them, one known", None, [_found(1, "Lumo", 2018, 900), _found(2, "Lumo", 1977)], (1, 2)),
     )
+
+    def test_a_longer_title_in_a_script_without_spaces(self) -> None:
+        cases = (("灯台", "灯台物語", 2), ("灯台", "燈火物語", 1), ("бег", "разбег", 1), ("бег", "большой бег", 2))
+        for asked, longer, hits in cases:
+            with self.subTest(asked, longer=longer):
+                results = [_found(1, longer, 2000, 900), _found(2, asked, 1990)]
+                picked = _pick(results, asked, None, ("title", "original_title"), "release_date")
+                self.assertEqual(picked, (2, hits))
 
     def test_the_record_a_post_means(self) -> None:
         for kind in (MediaType.MOVIE, MediaType.SERIES):
