@@ -1097,7 +1097,10 @@ class SonarrDeliveryTests(DeliveryCase):
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
         dl = self.download()
         self.assertEqual((dl.delivery_target, dl.remote_id, dl.created_torrent), ("sonarr", "21", True))
-        self.assertEqual(dl.remote_changes, {"series": True, "seasons": [2]})
+        tag = dl.remote_changes["tag"]
+        self.assertEqual(post.body["tags"], [tag["id"]])
+        self.assertEqual(self.sonarr.tags[tag["id"]], tag["label"])
+        self.assertEqual(dl.remote_changes, {"series": True, "seasons": [2], "tag": tag})
         self.assert_download_client_untouched()
 
     def test_an_episode_post_monitors_its_season(self) -> None:
@@ -1697,7 +1700,7 @@ class RadarrCompletionTests(CompletionCase):
         self.assertIsNotNone(dl.completed_at)
         self.assertEqual([kind for kind, _id, _p in drain()], [events.COMPLETED])
         self.posts.after.assert_awaited_once_with("download", item.id)
-        self.assertEqual(len(self.radarr.writes()), 1)
+        self.assertEqual([c.path for c in self.radarr.writes()], ["/api/v3/tag", "/api/v3/movie"])
 
     def test_live_and_failed_downloads_share_one_outage_check(self) -> None:
         for i in (1, 2, 3):
@@ -2160,7 +2163,8 @@ class RejectTests(CompletionCase):
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.REJECTED)
         self.assertEqual(dl.status, DownloadStatus.CANCELLED)
-        get, put, queue = self.radarr.calls[before:]
+        get, tag, put, queue = self.radarr.calls[before:]
+        self.assertEqual((tag.method, tag.path), ("GET", "/api/v3/tag/1"))
         self.assertEqual((get.method, put.method, put.path), ("GET", "PUT", "/api/v3/movie/11"))
         self.assertEqual((queue.method, queue.path), ("GET", "/api/v3/queue/details"))
         self.assertIs(put.body["monitored"], False)
@@ -2175,7 +2179,7 @@ class RejectTests(CompletionCase):
         self.delivered(ref)
         result = self.reject()
         self.assertEqual(self.radarr.writes(), [])
-        self.assertIn("Radarr had it before this item did", result.message)
+        self.assertIn("could not verify its tag in Radarr", result.message)
 
     def test_sonarr_stops_monitoring_the_seasons_the_post_named(self) -> None:
         _item, ref = self.series("S02")
@@ -2203,8 +2207,7 @@ class RejectTests(CompletionCase):
         }
 
     def test_a_series_the_operator_monitors_keeps_its_flag_and_its_own_seasons(self) -> None:
-        """Rejecting a whole-series item turned the series flag off, which was
-        the operator's, and left on the seasons the delivery had turned on."""
+        """Approving can start a search. Rejecting cannot change an untagged series."""
         self.sonarr.hold(monitored=True, monitored_seasons=(1,), files={1: fakes.EPISODES})
         before = self.flags()
         self.assertEqual(before, {"series": True, 1: True, 2: False, 3: False})
@@ -2212,19 +2215,18 @@ class RejectTests(CompletionCase):
         dl = self.delivered(ref)
         self.assertEqual(self.flags(), {"series": True, 1: True, 2: True, 3: True})
         result = self.reject()
-        self.assertEqual(self.flags(), before)
-        self.assertIn("Sonarr no longer monitors seasons 2 and 3", result.message)
+        self.assertEqual(self.flags(), {"series": True, 1: True, 2: True, 3: True})
+        self.assertIn("could not verify its tag in Sonarr", result.message)
         self.assertEqual(self.sonarr.sent("DELETE"), [])
         self.assertEqual(dl.remote_changes, {"series": False, "seasons": [2, 3]})
 
-    def test_a_series_flag_this_delivery_turned_on_goes_off_again(self) -> None:
+    def test_monitoring_a_series_does_not_prove_the_item_added_it(self) -> None:
         self.sonarr.hold(monitored=False, monitored_seasons=(1,))
-        before = self.flags()
         _item, ref = self.series("S02")
         self.delivered(ref)
         self.assertEqual(self.flags(), {"series": True, 1: True, 2: True, 3: False})
         self.reject()
-        self.assertEqual(self.flags(), before)
+        self.assertEqual(self.flags(), {"series": True, 1: True, 2: True, 3: False})
 
     def test_a_series_sonarr_was_already_looking_for_is_left_as_it_is(self) -> None:
         self.sonarr.hold()
@@ -2232,7 +2234,7 @@ class RejectTests(CompletionCase):
         self.delivered(ref)
         result = self.reject()
         self.assertEqual(self.sonarr.writes(), [])
-        self.assertIn("Sonarr had it before this item did", result.message)
+        self.assertIn("could not verify its tag in Sonarr", result.message)
 
     def test_approving_again_keeps_what_the_first_hand_over_made(self) -> None:
         """The second hand-over finds the movie monitored and wrote "not this item's"."""

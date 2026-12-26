@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -128,6 +129,42 @@ class Api:
             raise DeliveryError(
                 f"{self.name} answered with something that is not JSON", resp.status_code,
             ) from None
+
+
+class ArrClient:
+    """Proof of an add, shared by the Radarr and Sonarr v3 APIs."""
+
+    _api: Api
+
+    async def tag_for_add(self, entry: dict[str, Any], identity: str) -> dict[str, Any]:
+        """Tag the add itself. A later PUT could tag somebody else's entry."""
+        if dryrun.active():
+            return {}
+        label = f"vettarr-{uuid4().hex}"
+        tag = await self._api.request("POST", "/api/v3/tag", json={"label": label})
+        if not isinstance(tag, dict) or tag.get("label") != label or type(tag.get("id")) is not int or tag["id"] <= 0:
+            raise DeliveryError(f"{self._api.name} did not confirm the tag for this add")
+        entry["tags"] = [*(entry.get("tags") or []), tag["id"]]
+        return {"tag": {"id": tag["id"], "label": label, identity: entry[identity]}}
+
+    async def still_tagged(self, entry: dict[str, Any], changes: dict[str, Any] | None) -> bool:
+        """An id can refer to a different tag after a change of server or a restore."""
+        if not changes or not tagged(entry, changes):
+            return False
+        tag = changes["tag"]
+        current = await self._api.request("GET", f"/api/v3/tag/{tag['id']}", missing_ok=True)
+        return isinstance(current, dict) and current.get("id") == tag["id"] and current.get("label") == tag["label"]
+
+
+def tagged(entry: dict[str, Any], changes: dict[str, Any] | None) -> bool:
+    tag = (changes or {}).get("tag")
+    return (
+        isinstance(tag, dict) and type(tag.get("id")) is int and tag["id"] > 0
+        and isinstance(tag.get("label"), str) and tag["label"].startswith("vettarr-")
+        and any(tag.get(key) and tag[key] == entry.get(key) for key in ("tmdbId", "tvdbId"))
+        and isinstance(entry.get("tags"), list)
+        and any(type(n) is int and n == tag["id"] for n in entry["tags"])
+    )
 
 
 async def arr_profile_id(api: Api, wanted: str | int | None) -> int:

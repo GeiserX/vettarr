@@ -249,6 +249,7 @@ _CONFIG_DOCUMENT = Read("configfile.put edits the YAML document in memory; the w
 GUARDS: dict[str, object] = {
     # Radarr, Sonarr, Seerr and AudioBookRequest: every call goes through Api.request.
     "delivery/http.py::Api.request": SELF,
+    "delivery/http.py::ArrClient.tag_for_add": _ARR_API,
     # Cancelling queue rows: the Api the two clients hand it.
     "delivery/http.py::arr_cancel": Transport("delivery/http.py", "Api.request", via=("api",)),
     "delivery/radarr.py::RadarrClient.*": _ARR_API,
@@ -904,7 +905,7 @@ class ArrTests(DryDeliveryCase):
         self.poll()
         self.assertEqual(item.status, ItemStatus.COMPLETED)
 
-    def test_a_reject_takes_back_nothing_but_says_what_it_would_have(self) -> None:
+    def test_a_reject_does_not_even_simulate_changing_an_untagged_movie(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item, ref = self.claimed()
         self.work(ref)
@@ -913,10 +914,9 @@ class ArrTests(DryDeliveryCase):
         self.assertTrue(result.ok)
         self.assertEqual(item.status, ItemStatus.REJECTED)
         self.assert_nothing_sent()
-        # The real id inside the marked one is read, and the unmonitor is a would-have.
-        self.assertIn(f"/api/v3/movie/{movie['id']}", [c.path for c in self.radarr.sent("GET")])
-        self.assertEqual([(i, p["method"]) for i, p in would_haves(drain())], [(item.id, "PUT")])
-        self.assertIn("Dry run: Radarr was not told.", result.message)
+        self.assertFalse(movie["monitored"])
+        self.assertEqual(would_haves(drain()), [])
+        self.assertIn("left", result.message)
 
     def test_a_reject_once_the_dry_run_is_off_takes_back_nothing_it_never_made(self) -> None:
         self.radarr.hold(has_file=False, monitored=False)

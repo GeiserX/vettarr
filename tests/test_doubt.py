@@ -58,6 +58,92 @@ def certificate_error(why: str = "certificate has expired") -> httpx.ConnectErro
 class SomebodyElsesTests(kt.KeepTryingCase):
     MOVIES, SERIES = "/api/v3/movie", "/api/v3/series"
 
+    def test_a_lost_add_answer_does_not_claim_the_movie_found_immediately(self) -> None:
+        movie = self.radarr.hold(has_file=False)
+        self.radarr.hide_first_find = True
+        self.radarr.instead[("POST", self.MOVIES)] = [httpx.ReadTimeout]
+        self.radarr.enqueue(501, movieId=movie["id"])
+        item = self.approved()
+        self.turn()
+        self.assert_settled(item, ItemStatus.DOWNLOADING)
+        result = run(actions.reject(item.id, self.posts))
+        self.assertTrue(movie["monitored"])
+        self.assertEqual(list(self.radarr.queue), [501])
+        self.assertIn("left", result.message)
+        self.assertIn("left", self.reasons(item)[-1])
+
+    def test_a_lost_add_answer_does_not_claim_a_series_added_in_the_same_second(self) -> None:
+        item = self.approved(media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02")
+        self.sonarr.instead[("POST", self.SERIES)] = [httpx.ReadTimeout]
+        self.turn()
+        self.assert_waits(item, 30)
+        series = self.sonarr.hold(monitored_seasons=(2,))
+        series["added"] = kt.now().isoformat()
+        result = run(actions.reject(item.id, self.posts))
+        self.assertTrue(series["monitored"])
+        self.assertTrue(series["seasons"][2]["monitored"])
+        self.assertIn("left", result.message)
+        self.assertIn("left", self.reasons(item)[-1])
+
+    def test_a_lost_add_answer_does_not_claim_a_movie_on_retry_by_its_date(self) -> None:
+        item = self.approved()
+        self.radarr.instead[("POST", self.MOVIES)] = [httpx.ReadTimeout]
+        self.turn()
+        movie = self.radarr.hold(has_file=False)
+        movie["added"] = kt.now().isoformat()
+        kt.due(item)
+        self.turn()
+        self.assert_settled(item, ItemStatus.DOWNLOADING)
+        run(actions.reject(item.id, self.posts))
+        self.assertTrue(movie["monitored"])
+        self.assertIn("left", self.reasons(item)[-1])
+
+    def test_a_removed_tag_protects_the_entry(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.radarr.movies[11]["tags"] = []
+        result = run(actions.reject(item.id, self.posts))
+        self.assertTrue(self.radarr.movies[11]["monitored"])
+        self.assertIn("left", result.message)
+        self.assertIn("left", self.reasons(item)[-1])
+
+    def test_an_old_delivery_has_no_proof_even_if_the_entry_has_a_tag(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.download().remote_changes = None
+        self.radarr.enqueue(501, movieId=11)
+        result = run(actions.reject(item.id, self.posts))
+        self.assertTrue(self.radarr.movies[11]["monitored"])
+        self.assertEqual(list(self.radarr.queue), [501])
+        self.assertIn("left", result.message)
+        self.assertIn("left", self.reasons(item)[-1])
+
+    def test_a_reused_tag_id_or_movie_id_is_not_proof(self) -> None:
+        for reused in ("tag", "movie"):
+            with self.subTest(reused=reused):
+                self.setUp()
+                item = self.approved()
+                self.turn()
+                if reused == "tag":
+                    self.radarr.tags[1] = "another-tag"
+                else:
+                    self.radarr.movies[11]["tmdbId"] = 604
+                result = run(actions.reject(item.id, self.posts))
+                self.assertTrue(self.radarr.movies[11]["monitored"])
+                self.assertIn("left", result.message)
+                self.assertEqual(self.radarr.sent("PUT"), [])
+
+    def test_tag_lookup_failure_never_changes_the_queue(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.radarr.enqueue(501, movieId=11)
+        self.radarr.instead[("GET", "/api/v3/tag/1")] = [httpx.ReadTimeout]
+        result = run(actions.reject(item.id, self.posts))
+        self.assertTrue(result.remote_failed)
+        self.assertIn("could not be told", self.reasons(item)[-1])
+        self.assertEqual(self.radarr.sent("PUT"), [])
+        self.assertEqual(list(self.radarr.queue), [501])
+
     def give_up(self, item: MediaItem, server, call, answer) -> None:
         """All the tries of an item meet the same answer."""
         server.instead[call] = [answer] * retry.TRIES
@@ -87,7 +173,7 @@ class SomebodyElsesTests(kt.KeepTryingCase):
                 result = self.approve_and_reject(item)
                 self.assertIs(movie["monitored"], True)
                 self.assertEqual(list(self.radarr.queue), [501])
-                self.assertIn("left as it is", result.message)
+                self.assertIn("left", result.message)
 
     def test_a_series_somebody_added_after_the_tries_ended_is_left_alone(self) -> None:
         item = self.approved(media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02")
@@ -191,13 +277,13 @@ class SomebodyElsesTests(kt.KeepTryingCase):
                 run(actions.reject(item.id, self.posts))
                 self.assertIs(movie["monitored"], True)
 
-    def test_monitoring_this_item_did_turn_on_is_still_its_own_after_the_tries(self) -> None:
+    def test_a_search_timeout_does_not_make_an_existing_movie_ours(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item = self.approved()
         self.give_up(item, self.radarr, ("POST", "/api/v3/command"), httpx.ReadTimeout)
         self.assertNotIn("tried again", delivery.where(item, self.download()))
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
-        self.assertIs(movie["monitored"], False)
+        self.assertIs(movie["monitored"], True)
 
     def test_an_add_answered_with_a_page_is_looked_for(self) -> None:
         item = self.approved()
@@ -236,7 +322,7 @@ class TargetChangedBetweenTriesTests(kt.KeepTryingCase):
                     self.assertIs(self.download().created_torrent, False)
                 self.assertIn("Radarr was asked for it before and never answered, so it may have it", said)
 
-    def test_what_a_try_did_turn_on_stays_this_item_s_to_take_back(self) -> None:
+    def test_a_target_change_does_not_make_an_existing_movie_ours(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item = self.approved()
         self.radarr.instead[("POST", "/api/v3/command")] = [httpx.ReadTimeout]
@@ -244,7 +330,7 @@ class TargetChangedBetweenTriesTests(kt.KeepTryingCase):
         self.assertIn("Radarr has it from an earlier try", self.after_the_change(item, {}))
         self.assertEqual((item.status, self.download().status), (ItemStatus.ERROR, DownloadStatus.ERROR))
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
-        self.assertIs(movie["monitored"], False)
+        self.assertIs(movie["monitored"], True)
 
     def test_a_target_that_did_not_change_is_no_reason(self) -> None:
         item = self.approved()

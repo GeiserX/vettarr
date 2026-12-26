@@ -11,10 +11,10 @@ from typing import Any
 
 import httpx
 
-from vettarr.delivery.http import Api, DeliveryError, arr_cancel, arr_profile_id, arr_queue, arr_version
+from vettarr.delivery.http import Api, ArrClient, DeliveryError, arr_cancel, arr_profile_id, arr_queue, arr_version
 
 
-class RadarrClient:
+class RadarrClient(ArrClient):
     def __init__(self, url: str, api_key: str, http: httpx.AsyncClient | None = None) -> None:
         self._api = Api("Radarr", url, {"X-Api-Key": api_key}, http)
 
