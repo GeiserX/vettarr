@@ -2020,7 +2020,7 @@ async def release_post(
 
 
 async def _on_download(item_id: int, posts: Any, torrent_hash: str | None) -> None:
-    if posts is None or dryrun.active() or dryrun.simulated(torrent_hash) or settings.config.policy.auto_approve == "shadow":
+    if posts is None or dryrun.active() or dryrun.simulated(torrent_hash):
         return
     try:
         await posts.after("download", item_id)

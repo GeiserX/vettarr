@@ -865,13 +865,22 @@ class SilentClientTests(OneDeliveryCase):
                     await task
                 await self.set_download(item_id, status=D.COMPLETED)
 
-    async def test_preview_modes_leave_the_post(self) -> None:
-        for mode in ({"dry_run": True}, {"policy": {"auto_approve": "shadow"}}):
-            with self.subTest(mode=mode), mock.patch.object(settings, "_config", config({"movie": "qbittorrent"}, **mode)):
-                item_id = await self.picked()
-                await delivery.release_post(item_id, self.posts, HASH)
-                await scheduler._check_downloads(self.posts)
-                self.posts.after.assert_not_awaited()
+    async def test_a_picked_release_in_shadow_still_acts_on_the_post(self) -> None:
+        cfg = config({"movie": "qbittorrent"}, policy={"auto_approve": "shadow"})
+        with mock.patch.object(settings, "_config", cfg):
+            item_id = await self.picked()
+            await scheduler._check_downloads(self.posts)
+            self.posts.after.assert_awaited_once_with("download", item_id)
+
+    async def test_dry_run_and_simulated_torrents_leave_the_post(self) -> None:
+        with mock.patch.object(settings, "_config", config({"movie": "qbittorrent"}, dry_run=True)):
+            item_id = await self.picked()
+            await delivery.release_post(item_id, self.posts, HASH)
+            await scheduler._check_downloads(self.posts)
+            self.posts.after.assert_not_awaited()
+        await self.put(download={"qbittorrent_hash": "dry-run", "post_pending": True})
+        await scheduler._check_downloads(self.posts)
+        self.posts.after.assert_not_awaited()
 
     async def test_silence_survives_a_restart(self) -> None:
         item_id = await self.put(download={"qbittorrent_hash": HASH})

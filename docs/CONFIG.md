@@ -501,7 +501,7 @@ The app hands an item to its target once the policy or a person approves it.
 
 [`on_download`](#sources) acts once when the download client confirms the torrent. For a release you pick by hand, the next five-minute check looks for it. The same checks catch a late confirmation, even after a restart. The app records the action before it calls Telegram. If it stops between those steps, the post stays in place. An older version may already have acted on a torrent, so the app leaves those posts alone on upgrade.
 
-For Radarr, Sonarr and Seerr, the post stays until the target has the files. The target can still decline the title or fail to find a release. With `none`, `dry_run` or `auto_approve: shadow`, the app leaves the post alone.
+For Radarr, Sonarr and Seerr, the post stays until the target has the files. The target can still decline the title or fail to find a release. With `none` or `dry_run`, the app leaves the post alone. A simulated delivery also leaves it alone after you turn off `dry_run`. In `auto_approve: shadow`, a person can still approve a real download. Its post action runs as usual.
 
 #### Direct adds and linked torrents
 
