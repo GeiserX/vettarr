@@ -120,7 +120,6 @@ class OneDeliveryCase(unittest.IsolatedAsyncioTestCase):
         self.radarr = SimpleNamespace(
             get=mock.AsyncMock(side_effect=lambda i: {"id": int(i), "tmdbId": TMDB_ID, "monitored": True, "hasFile": False}),
             set_monitored=mock.AsyncMock(), cancel_downloads=mock.AsyncMock(return_value=1),
-            still_tagged=mock.AsyncMock(return_value=True),
         )
         self.seerr = SimpleNamespace(retry=mock.AsyncMock(), remove=mock.AsyncMock())
         clients = {"radarr": self.radarr, "seerr": self.seerr}
@@ -362,7 +361,7 @@ class LockOrderTests(OneDeliveryCase):
         item_id = await self.put(download=self.movie(status=D.PENDING))
         ref = await self.ref(item_id)
         await self.assert_item_first(item_id, delivery._record_handed(
-            ref, "radarr", delivery.Handed(remote_id=11, created=True, changes={"tag": {"id": 1}}), [],
+            ref, "radarr", delivery.Handed(remote_id=11, created=True), [],
         ))
 
     async def test_recording_a_torrent(self) -> None:
@@ -533,7 +532,7 @@ class LostClaimTests(OneDeliveryCase):
         return item_id
 
     async def test_an_entry_added_for_a_rejected_item_is_taken_back(self) -> None:
-        item_id = await self.handed(delivery.Handed(remote_id=11, created=True, changes={"tag": {"id": 1}}), self.release_and_reject)
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True), self.release_and_reject)
         self.assertEqual(await self.statuses(item_id), (S.REJECTED, D.CANCELLED))
         self.radarr.set_monitored.assert_awaited_once()
         self.radarr.cancel_downloads.assert_awaited_once_with(11)
@@ -564,7 +563,7 @@ class LostClaimTests(OneDeliveryCase):
         def released(item_id):
             return lambda: self.released(item_id)
 
-        item_id = await self.handed(delivery.Handed(remote_id=11, created=True, changes={"tag": {"id": 1}}), released)
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True), released)
         self.assertEqual(await self.statuses(item_id), (S.APPROVED, D.PENDING))
         self.radarr.set_monitored.assert_not_awaited()
         self.assertEqual(said(), [])
@@ -583,7 +582,7 @@ class LostClaimTests(OneDeliveryCase):
                     await session.commit()
             return go
 
-        item_id = await self.handed(delivery.Handed(remote_id=11, created=True, changes={"tag": {"id": 1}}), failed)
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True), failed)
         dl = await self.download(item_id)
         self.assertEqual((await self.item(item_id)).status, S.ERROR)
         self.assertEqual((dl.status, dl.remote_id, dl.created_torrent), (D.PENDING, "11", True))

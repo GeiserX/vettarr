@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
-from uuid import uuid4
 
 import httpx
 
@@ -136,31 +135,44 @@ class ArrClient:
 
     _api: Api
 
+    async def _find_tag(self) -> dict[str, Any] | None:
+        tags = await self._api.request("GET", "/api/v3/tag")
+        if not isinstance(tags, list):
+            raise DeliveryError(f"{self._api.name} did not return its tags")
+        return next((t for t in tags if isinstance(t, dict) and t.get("label") == "vettarr"), None)
+
     async def tag_for_add(self, entry: dict[str, Any], identity: str) -> dict[str, Any]:
-        """Tag the add itself. A later PUT could tag somebody else's entry."""
+        """Only a lost add needs the tag. Never let a tag failure stop the add."""
         if dryrun.active():
             return {}
-        label = f"vettarr-{uuid4().hex}"
-        tag = await self._api.request("POST", "/api/v3/tag", json={"label": label})
-        if not isinstance(tag, dict) or tag.get("label") != label or type(tag.get("id")) is not int or tag["id"] <= 0:
-            raise DeliveryError(f"{self._api.name} did not confirm the tag for this add")
-        entry["tags"] = [*(entry.get("tags") or []), tag["id"]]
-        return {"tag": {"id": tag["id"], "label": label, identity: entry[identity]}}
-
-    async def still_tagged(self, entry: dict[str, Any], changes: dict[str, Any] | None) -> bool:
-        """An id can refer to a different tag after a change of server or a restore."""
-        if not changes or not tagged(entry, changes):
-            return False
-        tag = changes["tag"]
-        current = await self._api.request("GET", f"/api/v3/tag/{tag['id']}", missing_ok=True)
-        return isinstance(current, dict) and current.get("id") == tag["id"] and current.get("label") == tag["label"]
+        try:
+            tag = await self._find_tag()
+            if tag is None:
+                try:
+                    tag = await self._api.request("POST", "/api/v3/tag", json={"label": "vettarr"})
+                except DeliveryError as exc:
+                    if exc.status not in (400, 409):
+                        return {}
+                    # Another add may have created the tag after our GET.
+                    tag = await self._find_tag()
+        except DeliveryError:
+            return {}
+        if not isinstance(tag, dict) or tag.get("label") != "vettarr":
+            return {}
+        tag_id = tag.get("id")
+        if type(tag_id) is not int or tag_id <= 0:
+            return {}
+        # Attach it in the POST itself. A later PUT could tag someone else's entry.
+        tags = entry.get("tags") or []
+        if tag_id not in tags:
+            entry["tags"] = [*tags, tag_id]
+        return {"tag": {"id": tag_id, identity: entry[identity]}}
 
 
 def tagged(entry: dict[str, Any], changes: dict[str, Any] | None) -> bool:
     tag = (changes or {}).get("tag")
     return (
         isinstance(tag, dict) and type(tag.get("id")) is int and tag["id"] > 0
-        and isinstance(tag.get("label"), str) and tag["label"].startswith("vettarr-")
         and any(tag.get(key) and tag[key] == entry.get(key) for key in ("tmdbId", "tvdbId"))
         and isinstance(entry.get("tags"), list)
         and any(type(n) is int and n == tag["id"] for n in entry["tags"])

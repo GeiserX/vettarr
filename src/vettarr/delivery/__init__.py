@@ -447,13 +447,13 @@ async def _to_radarr(item: Any, config: Config) -> Handed:
             item, RADARR, client.add(found, root, profile), lambda: client.find(item.tmdb_id), changes,
         )
         if ours:
-            return Handed(remote_id=movie["id"], created=True, changes=changes)
+            return Handed(remote_id=movie["id"], created=True)
     if movie.get("hasFile"):
         return Handed(in_library=True, remote_id=movie["id"])
     turned_on = marked is not None and marked.remote_id == str(movie["id"])
     if movie.get("monitored") and not turned_on:
         ours = marked is not None and tagged(movie, marked.changes)
-        return Handed(remote_id=movie["id"], created=ours, changes=marked.changes if ours else None)
+        return Handed(remote_id=movie["id"], created=ours)
     # There, with no file, and nobody is looking for one, or an earlier try
     # turned it on and its search was not answered.
     if not movie.get("monitored"):
@@ -505,10 +505,11 @@ async def _to_sonarr(item: Any, config: Config) -> Handed:
         # The entry is new, so every flag that is on is this hand-over's.
         changes = {
             "series": True, "seasons": sorted(season_numbers(found) if wanted is None else wanted),
-            **await client.tag_for_add(found, "tvdbId"),
         }
+        tag = await client.tag_for_add(found, "tvdbId")
         series, ours = await _add_once(
-            item, SONARR, client.add(found, root, profile, wanted), lambda: client.find(tvdb_id), changes,
+            item, SONARR, client.add(found, root, profile, wanted), lambda: client.find(tvdb_id),
+            {**changes, **tag},
         )
         if ours:
             return Handed(remote_id=series["id"], created=True, changes=changes)
@@ -519,7 +520,8 @@ async def _to_sonarr(item: Any, config: Config) -> Handed:
     turned_on = marked is not None and marked.remote_id == str(series["id"])
     if not off["series"] and not off["seasons"] and not turned_on:
         ours = marked is not None and tagged(series, marked.changes)
-        return Handed(remote_id=series["id"], created=ours, changes=marked.changes if ours else None)
+        changes = {k: v for k, v in marked.changes.items() if k != "tag"} if ours else None
+        return Handed(remote_id=series["id"], created=ours, changes=changes)
     if off["series"] or off["seasons"]:
         await _turn_on(item, SONARR, series["id"], client.monitor(series, wanted), off)
     await client.search(series["id"])
@@ -2174,14 +2176,14 @@ async def withdraw(
     created: bool,
     changes: dict[str, Any] | None = None,
     config: Config | None = None,
+    *, tmdb_id: int | None = None,
 ) -> TakenBack | None:
     """Take back what delivering a now-rejected item made, or None when there is nothing to say.
 
     Radarr and Sonarr are told to stop monitoring it: a PUT with ``monitored``
     false, which deletes no file and no entry. What they are downloading for
     it is cancelled. A Seerr request is deleted
-    while it is still pending. Only an entry that still carries this
-    delivery's tag can be changed, even on rows from older versions. In Sonarr
+    while it is still pending. Only undo what the delivery recorded. In Sonarr
     that goes flag by flag (``changes``): the seasons this delivery turned
     on, and the series' own flag only when this delivery turned that on too.
     """
@@ -2196,14 +2198,8 @@ async def withdraw(
     label = LABELS[target]
     if target == ABREQ:
         return TakenBack(_ABREQ_ALREADY)
-    if target in (RADARR, SONARR):
-        unverified = TakenBack(
-            f"vettarr could not verify its tag in {label}. It left the entry and its downloads alone."
-        )
-        if not created or not (changes or {}).get("tag"):
-            return unverified
     if not created:
-        return TakenBack(f"{label} had it before this item did, so it is left as it is there.")
+        return TakenBack(f"It looks like {label} had it before this item did, so it is left as it is there.")
     client = client_for(target, config)
     if client is None:
         return TakenBack(f"{label} is off, so it could not be told and still has it.", failed=True)
@@ -2212,8 +2208,11 @@ async def withdraw(
             entry = await client.get(remote_id)
             if entry is None:
                 return TakenBack(f"{label} no longer has this entry. Nothing changed.")
-            if str(entry.get("id")) != str(remote_id) or not await client.still_tagged(entry, changes):
-                return unverified
+            # A rebuilt library may reuse an id for another title.
+            if str(entry.get("id")) != str(remote_id) or (
+                tmdb_id and entry.get("tmdbId") and entry["tmdbId"] != tmdb_id
+            ):
+                return TakenBack(f"{label} now has a different title under this id. Its downloads were left alone.")
         if target == RADARR:
             await client.set_monitored(entry, False)
             return await _cancelled(
@@ -2275,7 +2274,13 @@ async def take_back(
             )
             await _note_taken_back(item_id, taken, target, None)
             return taken
-    taken = await withdraw(target, remote_id, created, changes)
+    tmdb_id = None
+    if created and remote_id and target in (RADARR, SONARR):
+        async with async_session() as session:
+            tmdb_id = (
+                await session.execute(select(ContentCheck.tmdb_id).where(ContentCheck.media_item_id == item_id))
+            ).scalar_one_or_none()
+    taken = await withdraw(target, remote_id, created, changes, tmdb_id=tmdb_id)
     if taken is None:
         return None
     await _note_taken_back(item_id, taken, target, remote_id)

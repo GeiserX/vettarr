@@ -120,15 +120,14 @@ class ArrQueue(FakeServer):
         self.queue[row_id] = {"id": row_id, "status": "downloading", "downloadId": f"DL{row_id}", **fields}
 
     def arr_route(self, method, path, params, body) -> httpx.Response | None:
+        if (method, path) == ("GET", "/api/v3/tag"):
+            return _json(200, [{"id": i, "label": label} for i, label in self.tags.items()])
         if (method, path) == ("POST", "/api/v3/tag"):
+            if body["label"] in self.tags.values():
+                return _json(400, {})
             tag_id = len(self.tags) + 1
             self.tags[tag_id] = body["label"]
             return _json(201, {"id": tag_id, "label": body["label"]})
-        if method == "GET" and path.startswith("/api/v3/tag/"):
-            tag_id = int(path.split("/")[-1])
-            if tag_id not in self.tags:
-                return _json(404, {})
-            return _json(200, {"id": tag_id, "label": self.tags[tag_id]})
         if (method, path) == ("GET", "/api/v3/queue/details"):
             return _json(200, [r for r in self.queue.values() if r.get(self.OF) == int(params[self.OF])])
         if method == "DELETE" and path.startswith("/api/v3/queue/"):

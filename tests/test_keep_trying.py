@@ -292,9 +292,7 @@ class SonarrOutageTests(KeepTryingCase):
         self.turn()
         self.assert_settled(item, ItemStatus.DOWNLOADING)
         dl = self.download()
-        tag = dl.remote_changes["tag"]
-        self.assertEqual(self.sonarr.series[21]["tags"], [tag["id"]])
-        self.assertEqual((dl.created_torrent, dl.remote_changes), (True, {"series": True, "seasons": [2], "tag": tag}))
+        self.assertEqual((dl.created_torrent, dl.remote_changes), (True, {"series": True, "seasons": [2]}))
         self.assertEqual(len(self.sonarr.sent("POST", self.SERIES)), 1)
 
     def test_the_date_of_a_series_never_proves_ownership(self) -> None:
@@ -324,14 +322,14 @@ class SonarrOutageTests(KeepTryingCase):
         self.assertEqual(self.download().remote_changes, {"series": False, "seasons": [2]})
         self.assertEqual(len(self.sonarr.sent("POST", "/api/v3/command")), 2)
 
-    def test_a_refused_search_does_not_make_the_series_ours(self) -> None:
+    def test_a_search_sonarr_refuses_leaves_the_seasons_on_record(self) -> None:
         self.sonarr.hold(monitored_seasons=(1,))
         self.sonarr.instead[("POST", "/api/v3/command")] = [httpx.Response(403)]
         item = self.approved_series()
         self.turn()
         self.assert_settled(item, ItemStatus.ERROR)
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
-        self.assertEqual([s["seasonNumber"] for s in self.sonarr.series[21]["seasons"] if s["monitored"]], [1, 2])
+        self.assertEqual([s["seasonNumber"] for s in self.sonarr.series[21]["seasons"] if s["monitored"]], [1])
 
     def test_tmdb_not_answering_is_asked_again(self) -> None:
         item = self.approved_series()
@@ -1007,6 +1005,7 @@ class CancelTheQueueTests(KeepTryingCase):
         self.assertEqual(kinds(), [events.DELIVERY_FAILED])
 
     def test_sonarr_cancels_only_the_seasons_this_item_turned_on(self) -> None:
+        self.sonarr.hold(monitored_seasons=(1,))
         item = self.approved(
             media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02",
         )

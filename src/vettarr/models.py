@@ -325,8 +325,8 @@ class Download(Base):
     #:
     #: For a delivery to Radarr, Sonarr or Seerr it says the same about what
     #: is there: True only when this item's delivery added the entry, turned
-    #: its monitoring on, or made the request. Rejection also checks the
-    #: entry's tag in Radarr and Sonarr.
+    #: its monitoring on, or made the request. Rejecting the item takes back
+    #: only that.
     created_torrent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     #: Where the approved item was handed, when that is not the download
     #: client: radarr, sonarr, seerr or abreq. NULL for the download client, on the
@@ -336,10 +336,12 @@ class Download(Base):
     #: Seerr's request id or AudioBookRequest's ASIN. NULL for the download client, whose handle is
     #: `qbittorrent_hash`.
     remote_id: Mapped[str | None] = mapped_column(Text)
-    #: The tag sent with a new movie or series. Sonarr also records which
-    #: flags the delivery turned on (`series` and `seasons`). A rejection
-    #: needs the tag even when `created_torrent` is true. Seerr keeps the
-    #: facts needed to identify a request whose answer was lost here too.
+    #: What this item's delivery turned on in Sonarr: `{"series": bool,
+    #: "seasons": [numbers]}`. A series has one monitoring flag of its own and
+    #: one per season, and `created_torrent` cannot say which of them were on
+    #: before. Rejecting the item turns off exactly these. While an add is
+    #: unconfirmed, this also holds the tag and title id sent with the add
+    #: to Radarr or Sonarr, or the facts identifying a Seerr request.
     remote_changes: Mapped[dict | None] = mapped_column(JSONB)
     magnet_url: Mapped[str | None] = mapped_column(Text)
     download_url: Mapped[str | None] = mapped_column(Text)
@@ -425,11 +427,8 @@ def record_delivery(
     remote_id = str(remote_id) if remote_id is not None else None
     if download.delivery_target == target and download.remote_id == remote_id and download.created_torrent:
         before = download.remote_changes or {}
-        if target == "radarr":
-            changes = changes or before
-        elif target == "sonarr" and (changes or before):
+        if changes or before:
             changes = {
-                **before, **(changes or {}),
                 "series": bool(before.get("series") or (changes or {}).get("series")),
                 "seasons": sorted({*(before.get("seasons") or []), *((changes or {}).get("seasons") or [])}),
             }

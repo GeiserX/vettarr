@@ -98,51 +98,77 @@ class SomebodyElsesTests(kt.KeepTryingCase):
         self.assertTrue(movie["monitored"])
         self.assertIn("left", self.reasons(item)[-1])
 
-    def test_a_removed_tag_protects_the_entry(self) -> None:
+    def test_an_answered_add_needs_no_tag_to_stop_its_download(self) -> None:
         item = self.approved()
         self.turn()
+        self.download().remote_changes = None  # A row from 1.6.
         self.radarr.movies[11]["tags"] = []
-        result = run(actions.reject(item.id, self.posts))
-        self.assertTrue(self.radarr.movies[11]["monitored"])
-        self.assertIn("left", result.message)
-        self.assertIn("left", self.reasons(item)[-1])
-
-    def test_an_old_delivery_has_no_proof_even_if_the_entry_has_a_tag(self) -> None:
-        item = self.approved()
-        self.turn()
-        self.download().remote_changes = None
         self.radarr.enqueue(501, movieId=11)
         result = run(actions.reject(item.id, self.posts))
+        self.assertFalse(self.radarr.movies[11]["monitored"])
+        self.assertEqual(self.radarr.queue, {})
+        self.assertIn("no longer monitors", result.message)
+
+    def test_a_reused_movie_id_does_not_stop_a_different_movie(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.radarr.movies[11]["tmdbId"] = 604
+        result = run(actions.reject(item.id, self.posts))
         self.assertTrue(self.radarr.movies[11]["monitored"])
-        self.assertEqual(list(self.radarr.queue), [501])
         self.assertIn("left", result.message)
+        self.assertEqual(self.radarr.sent("PUT"), [])
+
+    def test_a_mark_from_before_tags_proves_nothing(self) -> None:
+        item = self.approved()
+        self.radarr.instead[("POST", self.MOVIES)] = [httpx.ReadTimeout]
+        self.turn()
+        self.download().remote_changes = {"asked": kt.now().isoformat()}
+        movie = self.radarr.hold(has_file=False)
+        movie.update(added=kt.now().isoformat(), tags=[1])
+        run(actions.reject(item.id, self.posts))
+        self.assertTrue(movie["monitored"])
         self.assertIn("left", self.reasons(item)[-1])
 
-    def test_a_reused_tag_id_or_movie_id_is_not_proof(self) -> None:
-        for reused in ("tag", "movie"):
-            with self.subTest(reused=reused):
+    def test_one_tag_is_created_and_reused(self) -> None:
+        self.radarr.catalog[604] = fakes.radarr_lookup(604, "Another Film")
+        self.approved()
+        self.approved(item_id=2, tmdb_id=604, title="Another Film")
+        self.turn()
+        self.assertEqual(self.radarr.tags, {1: "vettarr"})
+        self.assertEqual(len(self.radarr.sent("POST", "/api/v3/tag")), 1)
+        self.assertEqual([c.body["tags"] for c in self.radarr.sent("POST", self.MOVIES)], [[1], [1]])
+
+    def test_a_concurrent_tag_creator_wins_and_the_add_uses_its_tag(self) -> None:
+        self.sonarr.tags[12] = "vettarr"
+        self.sonarr.instead[("GET", "/api/v3/tag")] = [httpx.Response(200, json=[])]
+        self.sonarr.instead[("POST", "/api/v3/tag")] = [httpx.Response(400)]
+        item = self.approved(media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02")
+        self.turn()
+        self.assert_settled(item, ItemStatus.DOWNLOADING)
+        self.assertEqual(self.sonarr.series[21]["tags"], [12])
+
+    def test_tag_failure_never_blocks_an_approved_add(self) -> None:
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
                 self.setUp()
+                self.radarr.instead[(method, "/api/v3/tag")] = [httpx.Response(403)]
                 item = self.approved()
                 self.turn()
-                if reused == "tag":
-                    self.radarr.tags[1] = "another-tag"
-                else:
-                    self.radarr.movies[11]["tmdbId"] = 604
-                result = run(actions.reject(item.id, self.posts))
-                self.assertTrue(self.radarr.movies[11]["monitored"])
-                self.assertIn("left", result.message)
-                self.assertEqual(self.radarr.sent("PUT"), [])
+                self.assert_settled(item, ItemStatus.DOWNLOADING)
+                self.assertEqual(self.radarr.movies[11]["tags"], [])
+                self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
+                self.assertFalse(self.radarr.movies[11]["monitored"])
 
-    def test_tag_lookup_failure_never_changes_the_queue(self) -> None:
+    def test_a_lost_untagged_add_is_left_alone_and_explained(self) -> None:
+        self.radarr.instead[("GET", "/api/v3/tag")] = [httpx.ReadTimeout]
+        self.radarr.lost.add(("POST", self.MOVIES))
         item = self.approved()
         self.turn()
-        self.radarr.enqueue(501, movieId=11)
-        self.radarr.instead[("GET", "/api/v3/tag/1")] = [httpx.ReadTimeout]
-        result = run(actions.reject(item.id, self.posts))
-        self.assertTrue(result.remote_failed)
-        self.assertIn("could not be told", self.reasons(item)[-1])
-        self.assertEqual(self.radarr.sent("PUT"), [])
-        self.assertEqual(list(self.radarr.queue), [501])
+        self.assert_settled(item, ItemStatus.DOWNLOADING)
+        self.assertFalse(self.download().created_torrent)
+        self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
+        self.assertTrue(self.radarr.movies[11]["monitored"])
+        self.assertIn("left", self.reasons(item)[-1])
 
     def give_up(self, item: MediaItem, server, call, answer) -> None:
         """All the tries of an item meet the same answer."""
@@ -173,7 +199,7 @@ class SomebodyElsesTests(kt.KeepTryingCase):
                 result = self.approve_and_reject(item)
                 self.assertIs(movie["monitored"], True)
                 self.assertEqual(list(self.radarr.queue), [501])
-                self.assertIn("left", result.message)
+                self.assertIn("left as it is", result.message)
 
     def test_a_series_somebody_added_after_the_tries_ended_is_left_alone(self) -> None:
         item = self.approved(media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02")
@@ -277,13 +303,13 @@ class SomebodyElsesTests(kt.KeepTryingCase):
                 run(actions.reject(item.id, self.posts))
                 self.assertIs(movie["monitored"], True)
 
-    def test_a_search_timeout_does_not_make_an_existing_movie_ours(self) -> None:
+    def test_monitoring_this_item_did_turn_on_is_still_its_own_after_the_tries(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item = self.approved()
         self.give_up(item, self.radarr, ("POST", "/api/v3/command"), httpx.ReadTimeout)
         self.assertNotIn("tried again", delivery.where(item, self.download()))
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
-        self.assertIs(movie["monitored"], True)
+        self.assertIs(movie["monitored"], False)
 
     def test_an_add_answered_with_a_page_is_looked_for(self) -> None:
         item = self.approved()
@@ -322,7 +348,7 @@ class TargetChangedBetweenTriesTests(kt.KeepTryingCase):
                     self.assertIs(self.download().created_torrent, False)
                 self.assertIn("Radarr was asked for it before and never answered, so it may have it", said)
 
-    def test_a_target_change_does_not_make_an_existing_movie_ours(self) -> None:
+    def test_what_a_try_did_turn_on_stays_this_item_s_to_take_back(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item = self.approved()
         self.radarr.instead[("POST", "/api/v3/command")] = [httpx.ReadTimeout]
@@ -330,7 +356,7 @@ class TargetChangedBetweenTriesTests(kt.KeepTryingCase):
         self.assertIn("Radarr has it from an earlier try", self.after_the_change(item, {}))
         self.assertEqual((item.status, self.download().status), (ItemStatus.ERROR, DownloadStatus.ERROR))
         self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
-        self.assertIs(movie["monitored"], True)
+        self.assertIs(movie["monitored"], False)
 
     def test_a_target_that_did_not_change_is_no_reason(self) -> None:
         item = self.approved()

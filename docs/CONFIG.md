@@ -514,13 +514,15 @@ A person can reject an item until its files are there. The target then sees this
 | Target | On reject |
 |---|---|
 | `qbittorrent` | The app removes the torrent this item added, with its files, unless another torrent shares those files. It leaves a torrent the download client already held, and one that another approved item still downloads: that item removes it if it is rejected too. When qBittorrent cannot be told, the answer and the item say that the torrent may still be there. |
-| `radarr` | If the tag matches, the app stops monitoring the movie and cancels its running downloads in Radarr and its download client. The entry and library files stay. |
-| `sonarr` | If the tag matches, the app stops monitoring the series and the seasons it turned on. It cancels downloads of those seasons. A pack that also brings another season stays. The entry and library files stay. |
+| `radarr` | The app stops monitoring the movie if it added it or turned monitoring on. It cancels its running downloads in Radarr and its download client. The entry and library files stay. |
+| `sonarr` | The app turns off only the series and season monitoring it turned on. It cancels downloads of those seasons. A pack that also brings another season stays. The entry and library files stay. |
 | `seerr` | The app deletes its own request while it is still pending. An approved request or one someone else made stays, and the answer says so. |
 
-When vettarr adds a movie or series, it sends a unique `vettarr-` tag with the entry. On rejection it checks the title ID and the tag against its record of the add. The date alone cannot tell who added an entry. If the tag is missing or has changed, vettarr leaves the entry and its downloads alone. The item says so. This includes entries from older versions and entries you added yourself, even if approval turned on monitoring.
+When Radarr or Sonarr confirms a change, vettarr records it. On rejection it undoes only those changes. This works for deliveries from 1.6 too. A series you already monitored stays monitored. So do the seasons you had turned on.
 
-You can also reject an item while the app waits to try again. The same checks apply if the service lost the answer to an add. Once retries end or you approve the item again, vettarr leaves any unconfirmed entry alone and says so.
+When adding a title, vettarr tries to attach the same `vettarr` tag to each new entry. If it cannot read or create the tag, it still adds the title. The tag matters only if the answer to the add never arrives. Then vettarr needs both the tag it sent and a matching title ID to stop the download. A date alone cannot prove who added the title. If the proof is missing, vettarr leaves the entry and its downloads alone and says so on the item. This includes unanswered adds from older versions.
+
+You can reject an item while the app waits to try again. Once retries end or you approve the item again, vettarr leaves any unconfirmed entry alone and says so.
 
 The answer to the rejection says what happened at the target, on the web as in the bot, and the item page keeps the sentence. When the target could not be told, it still has the title and keeps fetching it: the answer says so and the app writes a `delivery_failed` event.
 
