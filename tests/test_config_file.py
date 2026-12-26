@@ -336,6 +336,22 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(components(load_text("", "c.yaml", {})), [])
 
 
+class CertificationFallbackTests(unittest.TestCase):
+    def test_it_goes_with_at_least_on_a_certification_only(self) -> None:
+        for body, message in (
+            ("check: certification, any_of: ['US:R'], fallback: ['GB:15']", "certification and at_least only"),
+            ("check: size_gb, at_least: 4, fallback: ['GB:15']", "certification and at_least only"),
+            ("check: certification, at_least: 'US:R', fallback: []", "at least one COUNTRY:rating"),
+            ("check: certification, at_least: 'US:R', fallback: ['15']", "a certification is COUNTRY:rating"),
+            ("check: certification, at_least: 'US:R', fallback: ['US:PG']", "names each country once"),
+            ("check: certification, at_least: 'US:R', fallback: ['GB:15', 'GB:18']", "names each country once"),
+            ("all: [{check: certification, at_least: 'US:R'}], fallback: ['GB:15']", "inside all, any or not"),
+        ):
+            with self.subTest(body=body), self.assertRaises(ConfigError) as caught:
+                load_text(f"policy:\n  rules:\n    - {{id: x, {body}}}\n", "c.yaml", {})
+            self.assertIn(message, str(caught.exception))
+
+
 class CombinedRuleTests(unittest.TestCase):
     """A rule that combines checks with all, any and not: its shape, its types, and what cross_check reads."""
 

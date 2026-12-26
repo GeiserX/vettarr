@@ -550,6 +550,7 @@ A **rule** checks one signal with one operator against one value, or combines se
 | `on_hit` | `approve` \| `review` \| `reject` \| `notify` | `review` | `reject` never deletes the post. |
 | `when_missing` | `wait` \| `review` \| `approve` | the type's `when_data_missing` | What this rule's missing data does to the item: `review` holds it for a person now, `wait` waits for the data, `approve` holds nothing (the missing data is recorded as a reason when no other rule reviews or rejects the item). On a combined rule it covers the whole rule. |
 | `split_vote` | 0 < x ≤ 1 | none | Voted signals only: also hit when this share of the votes sits at or above an `at_least` threshold, or at or below an `at_most` one, even if another label won. |
+| `fallback` | list of `COUNTRY:rating` | none | `certification` with `at_least` only: the thresholds of other countries, e.g. `at_least: US:R` with `fallback: [GB:15, DE:16]`. They are tried in order when the title has no rating of the check's own country that the app can order. The first country whose rating can be ordered decides, and the reason names it. When none can, the data is missing. Name each country once. |
 | `min_votes` | int | none | Voted signals only. |
 | `all`, `any`, `not` | conditions | none | In place of `check` and its operator: the rule combines conditions. See below. |
 

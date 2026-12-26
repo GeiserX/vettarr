@@ -98,7 +98,7 @@ def _blank_rule(rule_id: str, check: str = DEFAULT_SIGNAL, operator: str | None 
     return {
         "id": rule_id, "name": "", "check": check, "operator": operator or SIGNALS[check].operators[0],
         "severity": "severe", "number": "", "low": "", "high": "", "flag": "true", "list": "", "words": "",
-        "cert": "", "resolution": RESOLUTIONS[0], "from": "", "to": "", "types": [], "on_hit": "review",
+        "cert": "", "fallback": "", "resolution": RESOLUTIONS[0], "from": "", "to": "", "types": [], "on_hit": "review",
         "when_missing": "", "min_votes": "", "split": "", "errors": {},
     }
 
@@ -139,6 +139,8 @@ def _rule_form(rule: Rule, raw: dict[str, Any]) -> dict[str, Any]:
         form["flag"] = "true" if value else "false"
     elif operator in ("at_least", "at_most"):
         form[_single(signal.kind)] = str(value)
+        written = raw.get("fallback")
+        form["fallback"] = ", ".join(str(v) for v in (written if isinstance(written, list) else rule.fallback or ()))
     elif isinstance(value, str):
         form["list"] = value
     else:
@@ -190,7 +192,7 @@ def read_form(data: FormData) -> dict[str, Any]:
         signal = SIGNALS[check]
         operator = text(f"rule-{i}-operator")
         rule = _blank_rule(text(f"rule-{i}-id"), check, operator if operator in signal.operators else None)
-        for name in ("name", "number", "low", "high", "list", "cert", "from", "to", "min_votes", "split"):
+        for name in ("name", "number", "low", "high", "list", "cert", "fallback", "from", "to", "min_votes", "split"):
             rule[name] = text(f"rule-{i}-{name}")
         for name in ("severity", "resolution"):
             # Not on the form while the rule checked something else: the default stands.
@@ -320,6 +322,11 @@ def _rule_yaml(rule: dict[str, Any], old: dict[str, Any], shown: dict[str, Any] 
     # The file may name a signal by where it comes from (tmdb.keyword); that name stays.
     out["check"] = old["check"] if kept("check", "check") else rule["check"]
     out[operator] = _value(rule, old[operator] if kept(operator, "check", "operator") else None, shown)
+    if signal.kind == "certification" and operator == "at_least":
+        same = kept("fallback", "fallback", "check", "operator")
+        if rule["fallback"] or same:
+            typed = "\n".join(rule["fallback"].split(","))
+            out["fallback"] = old["fallback"] if same else _words(typed, old.get("fallback"))
     if signal.voted and rule["split"]:
         share = configfile.number(rule["split"])
         out["split_vote"] = (

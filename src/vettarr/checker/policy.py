@@ -219,13 +219,25 @@ def _waits_for_a_rating(rule: Rule) -> bool:
     )
 
 
+#: Fields a condition or a rule got after versions were stored, with what they are when nobody wrote them.
+_ADDED_LATER: dict[str, Any] = {"fallback": None}
+
+
+def _without_unset(node: Any) -> Any:
+    """The dumped policy without the ``_ADDED_LATER`` fields it does not use, so its version stays."""
+    if isinstance(node, dict):
+        return {key: _without_unset(value) for key, value in node.items()
+                if not (key in _ADDED_LATER and value == _ADDED_LATER[key])}
+    return [_without_unset(value) for value in node] if isinstance(node, list) else node
+
+
 def policy_version(policy: Policy) -> str:
     """A short hash of the policy block: equal blocks, equal versions.
 
     A policy whose rules now read the same data otherwise gets a version of
     its own: what it decided before was not decided by this policy.
     """
-    dumped = policy.model_dump(mode="json", by_alias=True)
+    dumped = _without_unset(policy.model_dump(mode="json", by_alias=True))
     if any(map(_waits_for_a_rating, [*policy.rules, *(rule for scope in policy.scopes for rule in scope.rules)])):
         dumped["_reads"] = ["no age rating is missing data"]
     blob = json.dumps(dumped, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -445,6 +457,24 @@ def _rated(certs: Mapping[str, list[str]]) -> set[str]:
     return {country for country, have in certs.items() if any(r.strip() and r.strip().upper() not in UNRATED for r in have)}
 
 
+def _deciding(rule: Condition, certs: Mapping[str, list[str]]) -> tuple[str, str]:
+    """The country and rating ``at_least`` compares a title with.
+
+    The check's own, else the first of ``fallback`` whose country gave the
+    title a rating that can be ordered; its own again when none did.
+    """
+    thresholds = [_split_cert(v) for v in (rule.value, *(rule.fallback or ()))]
+    return next(
+        ((country, rating) for country, rating in thresholds
+         if any(certification_rank(country, r) is not None for r in certs.get(country, ()))),
+        thresholds[0],
+    )
+
+
+def _fallback_countries(rule: Condition) -> str:
+    return ", ".join(_split_cert(v)[0] for v in rule.fallback or ())
+
+
 def _check_certification(
     rule: Condition, value: Any, lists: Mapping[str, list[str]], stops: bool, turned: bool
 ) -> Outcome:
@@ -454,17 +484,23 @@ def _check_certification(
     certs = {str(k).upper(): [str(r) for r in (v if isinstance(v, list) else [v])] for k, v in value.items() if v}
     op = rule.operator
     if op == "at_least":
-        country, rating = _split_cert(rule.value)
+        own = _split_cert(rule.value)[0]
+        country, rating = _deciding(rule, certs)
         have = certs.get(country)
+        nor = ""
+        if country != own:
+            nor = f" (at least {country}:{rating} decides, with no {own} rating to compare)"
+        elif rule.fallback and not any(certification_rank(own, r) is not None for r in have or ()):
+            nor = f", and no rating to compare from {_fallback_countries(rule)}"
         if have is None:
             # No rating in the rule's country says nothing about the title.
-            return None, f"certification: none for {country}"
+            return None, f"certification: none for {country}{nor}"
         line = certification_rank(country, rating)
         telling = _telling(country, have)
         rank = certification_rank(country, telling[0])
         if rank is not None and line is not None and (rank >= line or len(telling) == 1):
-            return rank >= line, f"certification: {country}:{telling[0]}"
-        return None, f"certification: {country}:{telling[-1]} cannot be ordered against {rating}"
+            return rank >= line, f"certification: {country}:{telling[0]}{nor}"
+        return None, f"certification: {country}:{telling[-1]} cannot be ordered against {rating}{nor}"
     wanted = [_split_cert(v) for v in _words(rule.value, lists)]
     if not wanted:
         return False, ""
@@ -1068,7 +1104,10 @@ def _describe_leaf(cond: Condition, lists: Mapping[str, list[str]], *, include_l
         return f"when {label} is {threshold}{split}"
     if sig.kind == "certification":
         if op == "at_least":
-            return f"at {val} or above" if not include_label else f"when {label} is {val} or above"
+            other = (
+                f" (with no {_split_cert(val)[0]} rating to compare: {', then '.join(cond.fallback)})" if cond.fallback else ""
+            )
+            return f"at {val} or above{other}" if not include_label else f"when {label} is {val} or above{other}"
         if op == "any_of":
             return f"at any of {_describe_list(val, lists)}" if not include_label else f"when {label} is any of {_describe_list(val, lists)}"
         return f"when {label} is none of {_describe_list(val, lists)}"
@@ -1208,16 +1247,18 @@ def _describe_found_leaf(
             for k, v in value.items() if v
         }
         if cond.operator == "at_least":
-            country, rating = _split_cert(cond.value)
+            own = _split_cert(cond.value)[0]
+            country, rating = _deciding(cond, certs)
             have = certs.get(country)
+            nor = f", with no {own} rating to compare" if country != own else ""
             if have is None:
-                return f"No {country} rating"
+                return f"No {country} rating" + (f", nor one from {_fallback_countries(cond)}" if cond.fallback else "")
             telling = _telling(country, have)
             line = certification_rank(country, rating)
             rank = certification_rank(country, telling[0])
             if rank is not None and line is not None and (rank >= line or len(telling) == 1):
-                return f"Found {country}:{telling[0]}"
-            return f"Found {country}:{telling[-1]} (cannot be ordered against {rating})"
+                return f"Found {country}:{telling[0]}{nor}"
+            return f"Found {country}:{telling[-1]} (cannot be ordered against {rating}){nor}"
         wanted = [_split_cert(v) for v in _words(cond.value, lists)]
         if not wanted:
             return "The list in this rule is empty"

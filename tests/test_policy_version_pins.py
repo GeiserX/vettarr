@@ -57,6 +57,9 @@ class PolicyVersionPinTests(unittest.TestCase):
                 else {"rules": [rule]})
             block = json.dumps(policy.model_dump(mode="json", by_alias=True), sort_keys=True,
                                separators=(",", ":"), ensure_ascii=False)
+            # The fields that came later are not in the hash of a rule that does not use them.
+            for unset in ('"fallback":null,',):
+                block = block.replace(unset, "")
             return policy_version(policy) != hashlib.sha256(block.encode()).hexdigest()[:12]
 
         listed = {"check": "certification", "any_of": ["US:X"]}
@@ -65,10 +68,19 @@ class PolicyVersionPinTests(unittest.TestCase):
             (True, listed), (True, {"not": listed}), (True, {"scope": True, **listed}),
             (True, {"on_hit": "approve", **others}), (True, {"not": others}),
             (True, {"on_hit": "approve", "not": others}), (False, others),
-            (False, {"check": "certification", "at_least": "US:R"}), (False, {"check": "genre", "any_of": [27]}),
+            (False, {"check": "certification", "at_least": "US:R"}),
+            (False, {"check": "genre", "any_of": [27]}),
         ):
             with self.subTest(case=case):
                 self.assertEqual(moved(**case), expected)
+
+
+    def test_a_fallback_is_part_of_the_policy_once_written(self) -> None:
+        def version(**extra) -> str:
+            return policy_version(Policy.model_validate(
+                {"rules": [{"id": "r", "check": "certification", "at_least": "US:R", **extra}]}))
+
+        self.assertEqual(len({version(), version(fallback=["GB:18"]), version(fallback=["GB:15"])}), 3)
 
 
 if __name__ == "__main__":

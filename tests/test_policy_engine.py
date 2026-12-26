@@ -266,6 +266,44 @@ class NoAgeRatingTests(unittest.TestCase):
         self.assertEqual([(r.kind, r.text) for r in decision.reasons], [(MISSING, "certification: none for GB, US")])
 
 
+class CertificationFallbackTests(unittest.TestCase):
+    """`fallback`: whose rating decides when the check's own country gave none that can be ordered."""
+
+    LEAF = {"check": "certification", "at_least": "US:R", "fallback": ["GB:15", "DE:16"]}
+
+    def test_the_first_country_that_can_be_ordered_decides(self) -> None:
+        for certification, expected in (
+            ({"US": "R", "GB": "U"}, True), ({"US": "PG", "GB": "18"}, False),
+            ({"GB": "18", "DE": "0"}, True), ({"GB": "PG", "DE": "18"}, False),
+            ({"US": "NR", "GB": "15"}, True), ({"US": "Unrated", "GB": "12"}, False),
+            ({"GB": "E", "DE": "18"}, True), ({"DE": "12"}, False),
+            ({}, None), ({"FR": "18"}, None), ({"US": "NR", "GB": "E"}, None),
+        ):
+            with self.subTest(certification=certification):
+                self.assertIs(hit(self.LEAF, {k: [v] for k, v in certification.items()}), expected)
+                self.assertIs(combined({"certification": certification}, **{"not": self.LEAF})[0], None if expected is None else not expected)
+
+    def test_without_it_another_country_still_says_nothing(self) -> None:
+        leaf = {k: v for k, v in self.LEAF.items() if k != "fallback"}
+        self.assertIsNone(hit(leaf, {"GB": "18"}))
+
+    def test_an_own_country_that_rated_it_two_ways_is_not_passed_over(self) -> None:
+        """PG-13 beside a cut nobody ordered: a mild rating elsewhere must not settle it."""
+        self.assertIsNone(hit(self.LEAF, {"US": ["PG-13", "Unrated"], "GB": ["12"]}))
+
+    def test_the_reason_says_whose_rating_decided(self) -> None:
+        block = policy({"id": "r", **self.LEAF}, types={"movie": {"when_data_missing": "review"}})
+        for certification, text in (
+            ({"US": "R"}, "certification: US:R"),
+            ({"GB": "18"}, "certification: GB:18 (at least GB:15 decides, with no US rating to compare)"),
+            ({}, "certification: none for US, and no rating to compare from GB, DE"),
+        ):
+            with self.subTest(certification=certification):
+                decision = evaluate(movie(), {"certification": certification}, block, now=NOW)
+                self.assertEqual(decision.outcome, REVIEW)
+                self.assertEqual(decision.reasons[0].text, text)
+
+
 class ResolutionAndTimeOperatorTests(unittest.TestCase):
     def test_resolution(self) -> None:
         self.assertTrue(hit({"check": "resolution", "at_least": "1080p"}, "2160p"))

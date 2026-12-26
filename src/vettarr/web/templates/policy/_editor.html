@@ -219,6 +219,13 @@
                     <span>% of the votes say so, whatever the label reads.</span>
                 </div>
                 {% endif %}
+                {% if kind == 'certification' and op == 'at_least' %}
+                <div class="sentence text-sm mt-3">
+                    <label for="rule-{{ i }}-fallback">When a title has no rating of that country to compare, the first of</label>
+                    <input class="field-inline w-48 font-mono text-sm" id="rule-{{ i }}-fallback" name="rule-{{ i }}-fallback" value="{{ rule.fallback }}" placeholder="GB:15, DE:16"{{ bad(e.fallback, 'err-rule-' ~ i) }}>
+                    <span>whose country rated it decides. Empty: its data is missing.</span>
+                </div>
+                {% endif %}
                 {% if signal.types|length > 1 %}
                 <fieldset class="plain-fieldset sentence text-sm mt-3"{{ bad(e.types, 'err-rule-' ~ i) }}>
                     <legend class="float-left mr-2 py-2">Only for</legend>

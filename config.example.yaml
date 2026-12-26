@@ -390,6 +390,7 @@ policy:
   #       - id: kids-rating
   #         check: certification
   #         at_least: US:PG-13
+  #         fallback: [GB:12, DE:12]    # with no US rating, the first of these that rated it
   #         on_hit: reject
   #     skip: [nudity]
 

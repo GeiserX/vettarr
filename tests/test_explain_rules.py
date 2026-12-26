@@ -227,6 +227,21 @@ class EveryConditionKindTests(unittest.TestCase):
         self.assertEqual(explained2.rules[0].found, "Found US:R")
         self.assertEqual(explained2.rules[1].verdict, "Clear")
 
+    def test_a_fallback_is_part_of_the_sentence_and_of_what_was_found(self) -> None:
+        policy = make_policy({"id": "kids", "check": "certification", "at_least": "US:R",
+                              "fallback": ["GB:15", "DE:16"], "on_hit": "reject"})
+        for certification, outcome, found in (
+            ({"US": "R"}, pol.HIT, "Found US:R"),
+            ({"DE": "18"}, pol.HIT, "Found DE:18, with no US rating to compare"),
+            ({"GB": "PG"}, pol.CLEAR, "Found GB:PG, with no US rating to compare"),
+            ({"FR": "TP"}, pol.MISSING, "No US rating, nor one from GB, DE"),
+        ):
+            with self.subTest(certification=certification):
+                explained = pol.explain(make_item(), {"certification": certification}, policy, now=NOW)
+                [rule] = explained.rules
+                self.assertEqual((rule.outcome, rule.found), (outcome, found))
+                self.assertIn("US:R or above (with no US rating to compare: GB:15, then DE:16)", str(rule))
+
     def test_an_empty_list_of_resolutions_is_said(self) -> None:
         policy = make_policy(
             {"id": "res", "check": "resolution", "any_of": "none-yet", "on_hit": "review"}, lists={"none-yet": []})
