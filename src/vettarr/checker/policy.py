@@ -88,6 +88,7 @@ from vettarr.checker.content_rules import IDENTITY_UNCONFIRMED
 from vettarr.config.schema import Condition, Policy, Rule, Scope, TypePolicy
 from vettarr.config.signals import (
     MEDIA_TYPES,
+    RECORD_LISTS,
     RESOLUTIONS,
     SEVERITIES,
     SIGNALS,
@@ -206,9 +207,57 @@ class Decision:
         return [r.to_json() for r in self.reasons]
 
 
+def _waits_for_a_rating(rule: Rule, lists: Mapping[str, list[str]]) -> bool:
+    """Whether this rule reads a title with no age rating otherwise than it did up to 1.6.
+
+    Then it was a clean "nothing listed" for ``any_of``, and ``NR`` alone was
+    a rating for ``none_of`` in a rule that lets through. A check on an empty
+    list never reads the rating, so it reads nothing otherwise.
+    """
+    return any(
+        leaf.check == "certification"
+        and (leaf.operator == "any_of" or (leaf.operator == "none_of" and (rule.on_hit == APPROVE or not wanted)))
+        and _words(leaf.value, lists)
+        for leaf, wanted in _leaves_that_hit_when(rule)
+    )
+
+
+def _lists_a_resolution_in_capitals(rule: Rule, lists: Mapping[str, list[str]]) -> bool:
+    """A named list with ``1080P`` in it matched nothing up to version 1.6."""
+    return any(
+        SIGNALS[leaf.check].kind == "resolution" and leaf.operator in ("any_of", "none_of") and isinstance(leaf.value, str)
+        and any(v not in RESOLUTIONS and v.strip().lower() in RESOLUTIONS for v in map(str, lists.get(leaf.value, ())))
+        for leaf in rule.leaves()
+    )
+
+
+#: Fields a condition or a rule got after versions were stored, with what they are when nobody wrote them.
+_ADDED_LATER: dict[str, Any] = {"fallback": None, "empty_is_missing": False}
+
+
+def _without_unset(node: Any) -> Any:
+    """The dumped policy without the ``_ADDED_LATER`` fields it does not use, so its version stays."""
+    if isinstance(node, dict):
+        return {key: _without_unset(value) for key, value in node.items()
+                if not (key in _ADDED_LATER and value == _ADDED_LATER[key])}
+    return [_without_unset(value) for value in node] if isinstance(node, list) else node
+
+
 def policy_version(policy: Policy) -> str:
-    """A short hash of the policy block: equal blocks, equal versions."""
-    dumped = policy.model_dump(mode="json", by_alias=True)
+    """A short hash of the policy block: equal blocks, equal versions.
+
+    A policy whose rules now read the same data otherwise gets a version of
+    its own: what it decided before was not decided by this policy.
+    """
+    dumped = _without_unset(policy.model_dump(mode="json", by_alias=True))
+    rules = [*policy.rules, *(rule for scope in policy.scopes for rule in scope.rules)]
+    changed: list[str] = []
+    if any(_waits_for_a_rating(rule, policy.lists) for rule in rules):
+        changed.append("no age rating is missing data")
+    if any(_lists_a_resolution_in_capitals(rule, policy.lists) for rule in rules):
+        changed.append("1080P is 1080p")
+    if changed:
+        dumped["_reads"] = changed
     blob = json.dumps(dumped, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
@@ -421,24 +470,55 @@ def _telling(country: str, ratings: list[str]) -> list[str]:
     ]
 
 
-def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[str]], stops: bool) -> Outcome:
+def _rated(certs: Mapping[str, list[str]]) -> set[str]:
+    """The countries with a real rating: ``UNRATED`` alone is none."""
+    return {country for country, have in certs.items() if any(r.strip() and r.strip().upper() not in UNRATED for r in have)}
+
+
+def _deciding(rule: Condition, certs: Mapping[str, list[str]]) -> tuple[str, str]:
+    """The country and rating ``at_least`` compares a title with.
+
+    The check's own, else the first of ``fallback`` whose country gave the
+    title a rating that can be ordered; its own again when none did.
+    """
+    thresholds = [_split_cert(v) for v in (rule.value, *(rule.fallback or ()))]
+    return next(
+        ((country, rating) for country, rating in thresholds
+         if any(certification_rank(country, r) is not None for r in certs.get(country, ()))),
+        thresholds[0],
+    )
+
+
+def _fallback_countries(rule: Condition) -> str:
+    return ", ".join(_split_cert(v)[0] for v in rule.fallback or ())
+
+
+def _check_certification(
+    rule: Condition, value: Any, lists: Mapping[str, list[str]], stops: bool, turned: bool
+) -> Outcome:
     if not isinstance(value, Mapping):
         return None, "certification: no data"
     # Country -> its ratings: one as stored, or every one TMDB lists.
     certs = {str(k).upper(): [str(r) for r in (v if isinstance(v, list) else [v])] for k, v in value.items() if v}
     op = rule.operator
     if op == "at_least":
-        country, rating = _split_cert(rule.value)
+        own = _split_cert(rule.value)[0]
+        country, rating = _deciding(rule, certs)
         have = certs.get(country)
+        nor = ""
+        if country != own:
+            nor = f" (at least {country}:{rating} decides, with no {own} rating to compare)"
+        elif rule.fallback and not any(certification_rank(own, r) is not None for r in have or ()):
+            nor = f", and no rating to compare from {_fallback_countries(rule)}"
         if have is None:
             # No rating in the rule's country says nothing about the title.
-            return None, f"certification: none for {country}"
+            return None, f"certification: none for {country}{nor}"
         line = certification_rank(country, rating)
         telling = _telling(country, have)
         rank = certification_rank(country, telling[0])
         if rank is not None and line is not None and (rank >= line or len(telling) == 1):
-            return rank >= line, f"certification: {country}:{telling[0]}"
-        return None, f"certification: {country}:{telling[-1]} cannot be ordered against {rating}"
+            return rank >= line, f"certification: {country}:{telling[0]}{nor}"
+        return None, f"certification: {country}:{telling[-1]} cannot be ordered against {rating}{nor}"
     wanted = [_split_cert(v) for v in _words(rule.value, lists)]
     if not wanted:
         return False, ""
@@ -449,12 +529,17 @@ def _check_certification(rule: Condition, value: Any, lists: Mapping[str, list[s
         # not speak for a strict one, nor for one nobody can order.
         clear = {c for c, have in certs.items() if all((c, r.upper()) in listed for r in _telling(c, have))}
         found = [text for text in found if text.partition(":")[0] in clear]
-    if op == "any_of":
-        return (True, f"certification: {', '.join(found)}") if found else (False, "")
     named = {c for c, _ in wanted}
-    if not named & set(certs):
-        return None, f"certification: none for {', '.join(sorted(named))}"
     if found:
+        return (True, f"certification: {', '.join(found)}") if op == "any_of" else (False, "")
+    if not named & _rated(certs):
+        # Nobody rated it, so it is not clear of the listed ratings either.
+        # Only a rule that keeps out whatever is not listed (`none_of`, or `not`
+        # around `any_of`) reads "NR" as not listed: that stops the title.
+        keeps_out = stops != turned and turned == (op == "any_of")
+        if not (keeps_out and named & set(certs)):
+            return None, f"certification: none for {', '.join(sorted(named))}"
+    if op == "any_of":
         return False, ""
     shown = ", ".join(f"{c}:{have}" for c in sorted(named & set(certs)) for have in certs[c]
                       if (c, have.upper()) not in listed)
@@ -468,7 +553,7 @@ def _check_resolution(rule: Condition, value: Any, lists: Mapping[str, list[str]
     if op in ("at_least", "at_most"):
         rank, line = _RESOLUTION_RANK[value], _RESOLUTION_RANK[rule.value]
         return (rank >= line if op == "at_least" else rank <= line), f"resolution: {value}"
-    listed = {str(v) for v in _words(rule.value, lists)}
+    listed = {str(v).strip().lower() for v in _words(rule.value, lists)}
     if not listed:
         return False, ""
     inside = value in listed
@@ -490,12 +575,15 @@ def _check_time(rule: Condition, value: Any) -> Outcome:
 
 
 def check_rule(
-    rule: Condition, value: Any, lists: Mapping[str, list[str]], min_votes: int, stops: bool = True
+    rule: Condition, value: Any, lists: Mapping[str, list[str]], min_votes: int, stops: bool = True,
+    turned: bool = False,
 ) -> Outcome:
     """Whether one rule hits on one value: True, False, or None for missing data.
 
     ``stops`` says what a hit does: stop the title (or tell someone), or let
-    it through. Only a country with several ratings reads differently for it.
+    it through. ``turned`` says that an odd number of ``not`` stands around
+    it. Only a certification reads differently for them: a country with
+    several ratings, or with none but ``UNRATED``.
     """
     if isinstance(value, Mapping) and "unavailable" in value:
         if value.get("why"):
@@ -514,7 +602,7 @@ def check_rule(
     if kind == "bool":
         return _check_bool(rule, value)
     if kind == "certification":
-        return _check_certification(rule, value, lists, stops)
+        return _check_certification(rule, value, lists, stops, turned)
     if kind == "resolution":
         return _check_resolution(rule, value, lists)
     if kind == "time":
@@ -541,10 +629,10 @@ def _silence(cond: Condition, value: Any, lists: Mapping[str, list[str]]) -> str
         if cond.operator == "at_least":
             return None  # it already reads a country without a rating as missing
         named = {country for country, _ in map(_split_cert, _words(cond.value, lists))}
-        rated = {
-            str(country).upper() for country, ratings in value.items()
-            if any(r and str(r).upper() not in UNRATED for r in (ratings if isinstance(ratings, list) else [ratings]))
-        }
+        rated = _rated({
+            str(country).upper(): [str(r) for r in (ratings if isinstance(ratings, list) else [ratings]) if r]
+            for country, ratings in value.items()
+        })
         return f"certification: none for {', '.join(sorted(named))}" if named and not named & rated else None
     if isinstance(value, list) and not any(folding.fold(v) for v in value):
         return f"{cond.check}: TMDB lists none"
@@ -553,7 +641,7 @@ def _silence(cond: Condition, value: Any, lists: Mapping[str, list[str]]) -> str
 
 def _condition(
     cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes_default: int,
-    stops: bool = True, silence_clears: bool = True,
+    stops: bool = True, silence_clears: bool = True, turned: bool = False,
 ) -> tuple[bool | None, str, Condition | None]:
     """``check_condition``, plus the leaf whose missing data a missing outcome names.
 
@@ -563,7 +651,7 @@ def _condition(
     if not cond.is_group:
         min_votes = cond.min_votes if cond.min_votes is not None else min_votes_default
         value = _signal(cond.check, signals)
-        hit, text = check_rule(cond, value, lists, min_votes, stops)
+        hit, text = check_rule(cond, value, lists, min_votes, stops, turned)
         if hit is False and not silence_clears and (silence := _silence(cond, value, lists)):
             hit, text = None, silence
         return hit, text, cond if hit is None else None
@@ -571,9 +659,10 @@ def _condition(
     # settles `any` whatever a missing child would say, and the text needs
     # every child that hit.
     # `not` turns a hit into its opposite, so what it holds is read for the opposite effect.
-    inner = stops if cond.not_ is None else not stops
+    flips = cond.not_ is not None
     outcomes = [
-        _condition(child, signals, lists, min_votes_default, inner, silence_clears) for child in cond.children
+        _condition(child, signals, lists, min_votes_default, stops != flips, silence_clears, turned != flips)
+        for child in cond.children
     ]
     first_missing = next(((text, leaf) for hit, text, leaf in outcomes if hit is None), None)
     if cond.not_ is not None:
@@ -739,6 +828,17 @@ class _RuleStep:
     decided: bool = False
 
 
+def _as_read(rule: Rule, signals: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The snapshot as ``rule`` reads it: with ``empty_is_missing``, a record's empty list is missing data."""
+    if not rule.empty_is_missing:
+        return signals
+    empty = [
+        name for name in RECORD_LISTS
+        if isinstance(value := signals.get(name), list) and not any(folding.fold(v) for v in value)
+    ]
+    return {**signals, **dict.fromkeys(empty, missing("TMDB lists none"))}
+
+
 def _walk_rules(
     rules: Sequence[Rule],
     signals: Mapping[str, Any],
@@ -764,16 +864,17 @@ def _walk_rules(
             steps.append(_RuleStep(rule, False, "", None, not_reached=True))
             continue
         stops = rule.on_hit != APPROVE
-        hit, text, short = _condition(rule, signals, lists, min_votes_default, stops)
+        read = _as_read(rule, signals)
+        hit, text, short = _condition(rule, read, lists, min_votes_default, stops)
         silent = False
         if hit is False and check_silence:
             if not rule.is_group:
-                silence = _silence(rule, _signal(rule.check, signals), lists)
+                silence = _silence(rule, _signal(rule.check, read), lists)
                 if silence is not None:
                     silent, text, short = True, silence, rule
             else:
                 strict_hit, strict_text, strict_short = _condition(
-                    rule, signals, lists, min_votes_default, stops, silence_clears=False,
+                    rule, read, lists, min_votes_default, stops, silence_clears=False,
                 )
                 if strict_hit is None:
                     silent, text, short = True, strict_text, strict_short
@@ -1033,7 +1134,10 @@ def _describe_leaf(cond: Condition, lists: Mapping[str, list[str]], *, include_l
         return f"when {label} is {threshold}{split}"
     if sig.kind == "certification":
         if op == "at_least":
-            return f"at {val} or above" if not include_label else f"when {label} is {val} or above"
+            other = (
+                f" (with no {_split_cert(val)[0]} rating to compare: {', then '.join(cond.fallback)})" if cond.fallback else ""
+            )
+            return f"at {val} or above{other}" if not include_label else f"when {label} is {val} or above{other}"
         if op == "any_of":
             return f"at any of {_describe_list(val, lists)}" if not include_label else f"when {label} is any of {_describe_list(val, lists)}"
         return f"when {label} is none of {_describe_list(val, lists)}"
@@ -1076,8 +1180,9 @@ def _describe_condition(cond: Condition, lists: Mapping[str, list[str]]) -> str:
 
 def _describe_expects(rule: Rule, lists: Mapping[str, list[str]]) -> str:
     verb = _ON_HIT_VERB.get(rule.on_hit, rule.on_hit)
+    empty = " (an empty list on TMDB is missing data)" if rule.empty_is_missing else ""
     if rule.is_group:
-        return f"{verb} when {_describe_condition(rule, lists)}"
+        return f"{verb} when {_describe_condition(rule, lists)}{empty}"
     sig = SIGNALS[rule.check]
     short_label = False
     if sig.kind in ("certification", "resolution"):
@@ -1085,7 +1190,7 @@ def _describe_expects(rule: Rule, lists: Mapping[str, list[str]]) -> str:
     elif sig.voted and rule.name:
         category = rule.check.split(".", 1)[-1].replace("_", " ")
         short_label = category in rule.name.lower()
-    return f"{verb} {_describe_leaf(rule, lists, include_label=not short_label)}"
+    return f"{verb} {_describe_leaf(rule, lists, include_label=not short_label)}{empty}"
 
 
 def _leaf_list_is_empty(cond: Condition, lists: Mapping[str, list[str]]) -> bool:
@@ -1173,16 +1278,18 @@ def _describe_found_leaf(
             for k, v in value.items() if v
         }
         if cond.operator == "at_least":
-            country, rating = _split_cert(cond.value)
+            own = _split_cert(cond.value)[0]
+            country, rating = _deciding(cond, certs)
             have = certs.get(country)
+            nor = f", with no {own} rating to compare" if country != own else ""
             if have is None:
-                return f"No {country} rating"
+                return f"No {country} rating" + (f", nor one from {_fallback_countries(cond)}" if cond.fallback else "")
             telling = _telling(country, have)
             line = certification_rank(country, rating)
             rank = certification_rank(country, telling[0])
             if rank is not None and line is not None and (rank >= line or len(telling) == 1):
-                return f"Found {country}:{telling[0]}"
-            return f"Found {country}:{telling[-1]} (cannot be ordered against {rating})"
+                return f"Found {country}:{telling[0]}{nor}"
+            return f"Found {country}:{telling[-1]} (cannot be ordered against {rating}){nor}"
         wanted = [_split_cert(v) for v in _words(cond.value, lists)]
         if not wanted:
             return "The list in this rule is empty"
@@ -1281,7 +1388,9 @@ def _describe_found(
     # What made the rule hit comes first, so it is never hidden behind (+N more).
     ranked: list[tuple[int, Condition, bool | None]] = []
     for leaf, wanted in leaves:
-        leaf_hit, _, _ = _condition(leaf, signals, lists, min_votes_default, stops if wanted else not stops)
+        leaf_hit, _, _ = _condition(
+            leaf, signals, lists, min_votes_default, stops if wanted else not stops, turned=not wanted,
+        )
         priority = 1 if leaf_hit is None else 0 if leaf_hit is wanted else 2
         ranked.append((priority, leaf, leaf_hit))
     ranked.sort(key=lambda entry: entry[0])
@@ -1335,8 +1444,9 @@ def explain(
             ))
             continue
         stops = rule.on_hit != APPROVE
+        read = _as_read(rule, effective_signals)
         found = _describe_found(
-            rule, effective_signals, policy.lists, min_votes_default, hit=step.hit, stops=stops,
+            rule, read, policy.lists, min_votes_default, hit=step.hit, stops=stops,
         ).rstrip(".")
         found = found[:1].upper() + found[1:]
         if step.hit is True:
@@ -1347,7 +1457,7 @@ def explain(
             outcome = MISSING
             verdict = "Not read" if off else "Missing data"
             tone = "muted"
-        elif step.silent or _is_silent_clear(rule, effective_signals, policy.lists, min_votes_default, stops):
+        elif step.silent or _is_silent_clear(rule, read, policy.lists, min_votes_default, stops):
             outcome = SILENT
             verdict = "Did not apply, nothing to read" if rule.on_hit == APPROVE else "Clear, but nothing to read"
             tone = "muted"
@@ -1396,16 +1506,17 @@ def title_rules(policy: Policy, media_type: str, scope: Scope | None = None) -> 
 
 
 def _open_leaves(
-    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes: int, stops: bool = True
+    cond: Condition, signals: Mapping[str, Any], lists: Mapping[str, list[str]], min_votes: int, stops: bool = True,
+    turned: bool = False,
 ) -> list[Condition]:
     """Every leaf whose missing data leaves this condition open; a leaf in a settled part is none of them."""
     if not cond.is_group:
         return [cond]
-    inner = stops if cond.not_ is None else not stops
+    flips = cond.not_ is not None
     return [
         leaf for child in cond.children
-        if _condition(child, signals, lists, min_votes, inner, silence_clears=False)[0] is None
-        for leaf in _open_leaves(child, signals, lists, min_votes, inner)
+        if _condition(child, signals, lists, min_votes, stops != flips, False, turned != flips)[0] is None
+        for leaf in _open_leaves(child, signals, lists, min_votes, stops != flips, turned != flips)
     ]
 
 
@@ -1446,10 +1557,11 @@ def check_title(
     only_the_guide = True
     for step in _walk_rules(rules, signals, policy.lists, min_votes, check_silence=True):
         hit, text = step.hit, step.text
+        read = _as_read(step.rule, signals)
         if hit and step.rule.is_group:
             # `not` turns "nothing was found" into a hit, also when there was nothing to find it in.
             strict, said, _ = _condition(
-                step.rule, signals, policy.lists, min_votes, step.rule.on_hit != APPROVE, silence_clears=False)
+                step.rule, read, policy.lists, min_votes, step.rule.on_hit != APPROVE, silence_clears=False)
             if strict is None:
                 hit, text = None, said
         if hit:
@@ -1459,7 +1571,7 @@ def check_title(
             gaps.append(Reason(MISSING, step.rule.id, text))
             only_the_guide = only_the_guide and all(
                 signals.get(leaf.check) == missing(GUIDE_NOT_ASKED)
-                for leaf in _open_leaves(step.rule, signals, policy.lists, min_votes)
+                for leaf in _open_leaves(step.rule, read, policy.lists, min_votes)
             )
     if found[REJECT]:
         return REFUSED, (*found[REJECT], *found[REVIEW])

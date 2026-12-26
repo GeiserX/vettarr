@@ -26,6 +26,7 @@ from vettarr.config.signals import (
     CERTIFICATION_SCALES,
     GROUP_NEEDS,
     MEDIA_TYPES,
+    RECORD_LISTS,
     OPERATORS,
     RESOLUTIONS,
     SCOPE_SIGNALS,
@@ -455,7 +456,8 @@ class Condition(Block):
 
     A leaf checks one signal with one operator against one value, as a rule
     always has. A group combines conditions, which may be groups themselves.
-    ``split_vote`` and ``min_votes`` sit on the voted leaf they belong to.
+    ``split_vote`` and ``min_votes`` sit on the voted leaf they belong to, and
+    ``fallback`` on a ``certification: at_least`` one.
     """
 
     check: str | None = None
@@ -468,6 +470,9 @@ class Condition(Block):
     matches_any: list[str | int] | str | None = None
     split_vote: float | None = Field(default=None, gt=0, le=1)
     min_votes: int | None = Field(default=None, ge=0)
+    # `certification: at_least` only: thresholds of other countries, tried in
+    # order when the title has no rating of the check's own country to order.
+    fallback: list[str] | None = None
     all_: list[Condition] | None = Field(default=None, alias="all")
     any_: list[Condition] | None = Field(default=None, alias="any")
     not_: Condition | None = Field(default=None, alias="not")
@@ -487,6 +492,17 @@ class Condition(Block):
     def _a_list(cls, value: Any, info: Any) -> Any:
         if value is not None and (not isinstance(value, list) or not value):
             raise ValueError(f"{info.field_name.rstrip('_')} takes a list of at least one condition")
+        return value
+
+    @field_validator("fallback")
+    @classmethod
+    def _thresholds(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return value
+        if not value:
+            raise ValueError("fallback needs at least one COUNTRY:rating, e.g. GB:15")
+        for threshold in value:
+            _certification(threshold)
         return value
 
     @field_validator("not_", mode="before")
@@ -550,6 +566,8 @@ class Condition(Block):
                 raise ValueError(
                     "split_vote and min_votes go on the voted condition inside all, any or not, not on the rule"
                 )
+            if self.fallback is not None:
+                raise ValueError("fallback goes on the certification condition inside all, any or not, not on the rule")
             if used:
                 raise ValueError(f"{', '.join(used)} goes with a check inside {given[0]}, not beside it")
             return self
@@ -565,6 +583,12 @@ class Condition(Block):
         if not signal.voted and (self.split_vote is not None or self.min_votes is not None):
             raise ValueError(f"split_vote and min_votes apply to voted signals (imdb.*), not {self.check}")
         setattr(self, "is_" if op == "is" else op, _check_value(signal.kind, op, self._value_of(op)))
+        if self.fallback is not None:
+            if signal.kind != "certification" or op != "at_least":
+                raise ValueError("fallback goes with certification and at_least only")
+            countries = [threshold[:2] for threshold in (self.value, *self.fallback)]
+            if len(set(countries)) != len(countries):
+                raise ValueError("fallback names each country once, and not the one at_least names: a second never decides")
         return self
 
 
@@ -577,6 +601,10 @@ class Rule(Condition):
     # What the rule's missing data does to the item; unset, the type's
     # when_data_missing says. On a combined rule it covers the whole rule.
     when_missing: Literal["wait", "review", "approve"] | None = None
+    # An empty genre, keyword, cast, crew or studio list is missing data for
+    # this rule, not a list the value is not in. It covers every such check
+    # of a combined rule.
+    empty_is_missing: bool = False
 
     @property
     def media_types(self) -> tuple[str, ...]:
@@ -592,6 +620,8 @@ class Rule(Condition):
         if outside:
             what = self.check if not self.is_group else "this rule"
             raise ValueError(f"{what} applies to {', '.join(shared)}, not {', '.join(outside)}")
+        if self.empty_is_missing and not any(leaf.check in RECORD_LISTS for leaf in self.leaves()):
+            raise ValueError(f"empty_is_missing goes with a check on {', '.join(RECORD_LISTS)}")
         return self
 
 
@@ -619,9 +649,7 @@ def _check_value(kind: str, op: str, value: Any) -> Any:
                 raise ValueError(f"severity is one of {', '.join(SEVERITIES)}")
             return word
         if kind == "resolution":
-            if str(value) not in RESOLUTIONS:
-                raise ValueError(f"resolution is one of {', '.join(RESOLUTIONS)}")
-            return str(value)
+            return _resolution(value)
         if kind == "certification":
             return _certification(value)
         return _number(value)
@@ -633,9 +661,7 @@ def _check_value(kind: str, op: str, value: Any) -> Any:
     if kind == "certification":
         return [_certification(v) for v in value]
     if kind == "resolution":
-        for v in value:
-            if str(v) not in RESOLUTIONS:
-                raise ValueError(f"resolution is one of {', '.join(RESOLUTIONS)}")
+        return [_resolution(v) for v in value]
     return value
 
 
@@ -643,6 +669,13 @@ def _number(value: Any) -> float | int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("expected a number")
     return value
+
+
+def _resolution(value: Any) -> str:
+    word = str(value).lower()
+    if word not in RESOLUTIONS:
+        raise ValueError(f"resolution is one of {', '.join(RESOLUTIONS)}")
+    return word
 
 
 def _certification(value: Any) -> str:
@@ -1019,16 +1052,21 @@ def _never_matches(who: str, loc: Loc, leaf: Condition, lists: dict[str, list[st
     """
     kind = SIGNALS[leaf.check].kind
     if kind == "certification" and leaf.operator == "at_least":
-        country, _, rating = leaf.value.partition(":")
-        if certification_rank(country, rating.strip()) is not None:
-            return []
-        scale = CERTIFICATION_SCALES.get(country)
-        why = (
-            f"the scale of {country} is {', '.join(scale)}" if scale
-            else f"the countries with a scale are {', '.join(CERTIFICATION_SCALES)}"
-        )
-        return [((*loc, "at_least"), f"{who} needs a rating the app can order, and this one is on no scale, so the "
-                 f"check always sees missing data; {why}. any_of takes any rating")]
+        unordered: list[tuple[Loc, str]] = []
+        then = "the check always sees missing data" if not leaf.fallback else \
+            "a title that is compared with it always sees missing data"
+        for at, threshold in [(("at_least",), leaf.value), *((("fallback", n), v) for n, v in enumerate(leaf.fallback or ()))]:
+            country, _, rating = threshold.partition(":")
+            if certification_rank(country, rating.strip()) is not None:
+                continue
+            scale = CERTIFICATION_SCALES.get(country)
+            why = (
+                f"the scale of {country} is {', '.join(scale)}" if scale
+                else f"the countries with a scale are {', '.join(CERTIFICATION_SCALES)}"
+            )
+            unordered.append(((*loc, *at), f"{who} needs a rating the app can order, and this one is on no scale, so "
+                              f"{then}; {why}. any_of takes any rating"))
+        return unordered
     # A list written in the rule itself is an error already when it holds such a value.
     if kind not in ("certification", "resolution") or leaf.operator not in ("any_of", "none_of") \
             or not isinstance(leaf.value, str):
@@ -1036,7 +1074,7 @@ def _never_matches(who: str, loc: Loc, leaf: Condition, lists: dict[str, list[st
     out: list[tuple[Loc, str]] = []
     for n, value in enumerate(lists.get(leaf.value, [])):
         at = ("policy", "lists", leaf.value, n)
-        if kind == "resolution" and value not in RESOLUTIONS:
+        if kind == "resolution" and str(value).strip().lower() not in RESOLUTIONS:
             out.append((at, f"{who} reads this as a resolution, and it can never match; "
                         f"write one of {', '.join(RESOLUTIONS)}"))
         elif kind == "certification" and not re.match(r"\s*[A-Za-z]{2}\s*:\s*\S", value):

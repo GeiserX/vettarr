@@ -77,6 +77,8 @@ def tmdb(**kwargs) -> TMDBResult:
         "year": POST_YEAR,
         "match_mode": MATCH_WITH_YEAR,
         "keywords": ["based on a novel"],
+        # An ordinary film is rated; one nobody rated is `test_an_unrated_...`.
+        "certifications": {"US": "PG-13"},
         # One record came back under exactly this title, which is what a post
         # with no year needs before it can be confirmed.
         "exact_title_hits": 1,
@@ -717,6 +719,16 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(result.reasons[0], IDENTITY_UNCONFIRMED)
         self.assertIn("2 records", result.reasons[1])
 
+    def test_two_records_of_the_title_in_the_posts_year_go_to_a_person(self) -> None:
+        """The year agreed, so the first of the two was approved with its own ratings, whichever was meant."""
+        found = {"title": "Lumo", "original_title": "Lumo", "year": 2015}
+        result = decide(post_title="Lumo", post_year=2015, tmdb=tmdb(**found, exact_title_hits=2))
+        self.assertEqual(result.decision, REVIEW)
+        self.assertEqual(result.reasons[0], IDENTITY_UNCONFIRMED)
+        self.assertIn("the post says 2015, and TMDB returned 2 records that fit 'Lumo'", result.reasons[1])
+        for hits in (0, 1):
+            self.assertTrue(decide(post_title="Lumo", post_year=2015, tmdb=tmdb(**found, exact_title_hits=hits)).approved)
+
     def test_two_series_of_the_same_name_are_ambiguous(self) -> None:
         """Nearly half the series posts carry no year, and Shameless is two
         different shows."""
@@ -882,9 +894,17 @@ class FrighteningTests(unittest.TestCase):
 
 
 class CertificationTests(unittest.TestCase):
-    def test_an_unrated_us_release_is_not_an_adult_one(self) -> None:
-        """NR means nobody submitted the film, not that it is adult."""
-        self.assertTrue(decide(tmdb=tmdb(certifications={"US": "NR"})).approved)
+    def test_an_unrated_release_is_neither_an_adult_one_nor_a_clear_one(self) -> None:
+        """Nobody rated the film, so the rating rule has nothing to clear it with.
+
+        It used to be approved: "NC-17 is not among its ratings" was read as an answer.
+        """
+        for certifications in ({}, {"US": "NR"}, {"FR": "TP"}):
+            with self.subTest(certifications=certifications):
+                result = decide(tmdb=tmdb(certifications=certifications))
+                self.assertEqual((result.decision, result.reasons), (WAIT, ("certification: none for ES, GB, US",)))
+        late = decide(tmdb=tmdb(certifications={}), now=CREATED + timedelta(hours=25))
+        self.assertEqual(late.decision, REVIEW)
 
     def test_the_real_us_adult_ratings_still_block(self) -> None:
         for cert in ("NC-17", "X"):
