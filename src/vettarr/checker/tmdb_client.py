@@ -85,7 +85,8 @@ class TMDBResult:
     season_episodes: dict[int, int] = field(default_factory=dict)
     #: How many records the search returned that the post could mean: each one
     #: whose title, normalised, is exactly the title that was searched for and,
-    #: when the post has a year, whose year fits it (see ``_pick``). A post with
+    #: when the post has a year, whose year fits it, and each better-known one
+    #: that a less known match can be mistaken for (see ``_pick``). A post with
     #: no year can only be confirmed when that number is 1: "Suspiria" returns
     #: two films called Suspiria, and nothing in the post says which one it is.
     exact_title_hits: int = 0
@@ -124,7 +125,13 @@ _KNOWN_VOTES = 100
 _UNKNOWN_VOTES = 10
 
 
-def _pick(results: list, title: str, year: int | None, fields: tuple[str, str], date_field: str) -> tuple[int, int]:
+def _votes(record: dict) -> int:
+    return _int(record.get("vote_count")) or 0
+
+
+def _pick(
+    results: list, title: str, year: int | None, fields: tuple[str, str], date_field: str
+) -> tuple[int | None, int]:
     """The record a post most likely means, and how many it could mean.
 
     TMDB sorts by popularity, so its first result can be a sequel, or another
@@ -134,17 +141,36 @@ def _pick(results: list, title: str, year: int | None, fields: tuple[str, str], 
     for a person, unless one is known and every other is not. Without an
     exact title that fits, it is TMDB's first result, as the checks after
     this one judge it.
+
+    A record few people know is also a doubt beside a known one the post can
+    mean: the same title a year away, or a longer title around it.
     """
+    results = [r for r in results if r.get("id") is not None]
+    if not results:
+        return None, 0
+
+    def away(record: dict) -> int | None:
+        found = _year_of(record.get(date_field))
+        return None if year is None or found is None else abs(found - year)
+
     fitting = _exact_titles(results, title, fields)
     if year is not None:
-        dated = [(abs(found - year), r) for r in fitting if (found := _year_of(r.get(date_field))) is not None]
-        nearest = min((away for away, _ in dated), default=2)
-        fitting = [r for away, r in dated if away == nearest] if nearest <= 1 else []
-        votes = [_int(r.get("vote_count")) or 0 for r in fitting]
-        known = [r for r, n in zip(fitting, votes, strict=True) if n >= _UNKNOWN_VOTES]
-        if len(fitting) > 1 and len(known) == 1 and max(votes) >= _KNOWN_VOTES:
+        near = [r for r in fitting if away(r) in (0, 1)]
+        fitting = [r for r in near if away(r) == 0] or near
+        known = [r for r in fitting if _votes(r) >= _UNKNOWN_VOTES]
+        if len(fitting) > 1 and len(known) == 1 and _votes(known[0]) >= _KNOWN_VOTES:
             fitting = known
-    return (fitting or results)[0]["id"], len(fitting)
+    if not fitting:
+        return results[0]["id"], 0
+    rivals = 0
+    if len(fitting) == 1 and _votes(fitting[0]) < _KNOWN_VOTES:
+        wanted = f" {normalise(title)} "
+        rivals = len({
+            r["id"] for r in results
+            if r["id"] != fitting[0]["id"] and _votes(r) >= _KNOWN_VOTES and (year is None or away(r) in (0, 1))
+            and any(wanted in f" {normalise(name)} " for name in written_names(*(r.get(field) for field in fields)))
+        })
+    return fitting[0]["id"], len(fitting) + rivals
 
 
 #: TMDB release types a viewer could watch: limited theatrical, theatrical,
@@ -329,7 +355,7 @@ class TMDBClient:
         results = resp.json().get("results", [])
         if results:
             tmdb_id, hits = _pick(results, title, year, _MOVIE_TITLE_FIELDS, "release_date")
-            return tmdb_id, MATCH_WITH_YEAR if year else MATCH_NO_YEAR, hits
+            return tmdb_id, (MATCH_WITH_YEAR if year else MATCH_NO_YEAR) if tmdb_id else MATCH_NONE, hits
         if not year:
             return None, MATCH_NONE, 0
         del params["year"]
@@ -338,7 +364,7 @@ class TMDBClient:
         if not results:
             return None, MATCH_NONE, 0
         tmdb_id, hits = _pick(results, title, year, _MOVIE_TITLE_FIELDS, "release_date")
-        return tmdb_id, MATCH_YEAR_DROPPED, hits
+        return tmdb_id, MATCH_YEAR_DROPPED if tmdb_id else MATCH_NONE, hits
 
     async def _search_tv(
         self, title: str, year: int | None, lookup: _Lookup | None = None
@@ -350,7 +376,7 @@ class TMDBClient:
         results = resp.json().get("results", [])
         if results:
             tmdb_id, hits = _pick(results, title, year, _TV_TITLE_FIELDS, "first_air_date")
-            return tmdb_id, MATCH_WITH_YEAR if year else MATCH_NO_YEAR, hits
+            return tmdb_id, (MATCH_WITH_YEAR if year else MATCH_NO_YEAR) if tmdb_id else MATCH_NONE, hits
         if not year:
             return None, MATCH_NONE, 0
         del params["first_air_date_year"]
@@ -359,7 +385,7 @@ class TMDBClient:
         if not results:
             return None, MATCH_NONE, 0
         tmdb_id, hits = _pick(results, title, year, _TV_TITLE_FIELDS, "first_air_date")
-        return tmdb_id, MATCH_YEAR_DROPPED, hits
+        return tmdb_id, MATCH_YEAR_DROPPED if tmdb_id else MATCH_NONE, hits
 
     async def _get_movie_details(self, tmdb_id: int, lookup: _Lookup | None = None) -> TMDBResult:
         params = {

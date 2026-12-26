@@ -85,7 +85,7 @@ def _yearless_problem(tmdb: TMDBResult, post_title: str) -> str | None:
     if tmdb.exact_title_hits != 1:
         return (
             f"the post carries no year, and TMDB returned "
-            f"{tmdb.exact_title_hits} records called '{shown}'"
+            f"{tmdb.exact_title_hits} records that fit '{shown}'"
         )
     return None
 
@@ -134,7 +134,7 @@ def identity_problem(
     if tmdb.exact_title_hits > 1:
         return (
             f"the post says {post_year}, and TMDB returned {tmdb.exact_title_hits} records "
-            f"called '{tmdb.title or tmdb.original_title or '?'}' that fit it"
+            f"that fit '{tmdb.title or tmdb.original_title or '?'}'"
         )
 
     return None

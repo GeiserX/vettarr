@@ -725,7 +725,7 @@ class IdentityTests(unittest.TestCase):
         result = decide(post_title="Lumo", post_year=2015, tmdb=tmdb(**found, exact_title_hits=2))
         self.assertEqual(result.decision, REVIEW)
         self.assertEqual(result.reasons[0], IDENTITY_UNCONFIRMED)
-        self.assertIn("the post says 2015, and TMDB returned 2 records called 'Lumo' that fit it", result.reasons[1])
+        self.assertIn("the post says 2015, and TMDB returned 2 records that fit 'Lumo'", result.reasons[1])
         for hits in (0, 1):
             self.assertTrue(decide(post_title="Lumo", post_year=2015, tmdb=tmdb(**found, exact_title_hits=hits)).approved)
 

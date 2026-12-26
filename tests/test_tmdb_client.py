@@ -225,9 +225,18 @@ class PickTests(unittest.TestCase):
     """Which of TMDB's results a post means, and when nothing tells two of them apart."""
 
     CASES = (
-        ("a sequel is the more popular", 2000, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 2000)], (2, 1)),
+        ("a sequel is the more popular", 2000, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 2000, 100)], (2, 1)),
+        ("a known longer title and one nobody saw", 2000,
+         [_found(1, "Lumo: The Movie", 2000, 900), _found(2, "Lumo", 2000, 2)], (2, 2)),
+        ("a known longer title of another time", 2000,
+         [_found(1, "Lumo: The Movie", 1980, 900), _found(2, "Lumo", 2000, 2)], (2, 1)),
+        ("the letters inside another word", 2000, [_found(1, "Plumo", 2000, 900), _found(2, "Lumo", 2000)], (2, 1)),
         ("a remake of another year", 1977, [_found(1, "Lumo", 2018, 900), _found(2, "Lumo", 1977, 800)], (2, 1)),
-        ("the same year beats a year away", 2015, [_found(1, "Lumo", 2016, 900), _found(2, "Lumo", 2015, 5)], (2, 1)),
+        ("the same year beats a year away", 2015, [_found(1, "Lumo", 2016, 900), _found(2, "Lumo", 2015, 100)], (2, 1)),
+        ("one nobody saw beside a known film a year away", 2024,
+         [_found(1, "Lumo", 2023, 5000), _found(2, "Lumo", 2024)], (2, 2)),
+        ("a record without an id is skipped", 2015, [_found(None, "Lumo", 2015, 500), _found(2, "Lumo", 2015)], (2, 1)),
+        ("nothing but a record without an id", 2015, [_found(None, "Lumo", 2015, 500)], (None, 0)),
         ("a year away is the only one", 2015, [_found(1, "Lumo Two", 2015), _found(2, "Lumo", 2014)], (2, 1)),
         ("an exact original title", 2015, [_found(1, "Lumos", 2015), _found(2, "Farol", 2015, original="Lúmo")], (2, 1)),
         ("one record listed twice", 2015, [_found(1, "Lumo", 2015), _found(1, "Lumo", 2015)], (1, 1)),
@@ -240,7 +249,8 @@ class PickTests(unittest.TestCase):
         ("no exact title is TMDB's first", 2015, [_found(1, "Lumos", 2015), _found(2, "Lumo Two", 2015)], (1, 0)),
         ("an exact title of a far year is no match", 2015, [_found(1, "Lumos", 2015), _found(2, "Lumo", 1990)], (1, 0)),
         ("an exact title with no date", 2015, [_found(1, "Lumos", 2015), _found(2, "Lumo", None)], (1, 0)),
-        ("no year, one exact title", None, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 1990)], (2, 1)),
+        ("no year, one exact title", None, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 1990, 100)], (2, 1)),
+        ("no year, an exact title nobody saw", None, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 1990)], (2, 2)),
         ("no year, two of them, one known", None, [_found(1, "Lumo", 2018, 900), _found(2, "Lumo", 1977)], (1, 2)),
     )
 
@@ -259,7 +269,7 @@ class PickTests(unittest.TestCase):
                         search = client._search_tv if kind == MediaType.SERIES else client._search_movie
                         tmdb_id, mode, hits = asyncio.run(search("Lumo", year))
                         self.assertEqual((tmdb_id, hits), expected)
-                        self.assertIn(mode, modes)
+                        self.assertIn(mode, modes if tmdb_id else (MATCH_NONE,))
 
 
 class MatchYearTests(unittest.TestCase):
