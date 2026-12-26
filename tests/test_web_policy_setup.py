@@ -2103,6 +2103,13 @@ class BlockTests(ConfigCase):
         self.assertEqual((ok.status_code, ok.headers["location"]), (303, self.saved("web")))
         self.assertEqual(self.written("web"), {"port": 4850, "base_url": "https://vettarr.example"})
 
+    def test_the_sites_that_may_frame_the_pages_are_shown_and_a_save_keeps_them(self) -> None:
+        self.assertNotIn("Shown in a frame by", self.get("/setup").text)
+        self.path.write_text("web:\n  port: 4850\n  frame_ancestors: [\"https://dashboard.example\"]\n")
+        self.assertRegex(self.get("/setup").text, r"Shown in a frame by[\s\S]{0,200}https://dashboard\.example")
+        self.save("web", headers={}, port="4851")
+        self.assertEqual(self.written("web"), {"port": 4851, "frame_ancestors": ["https://dashboard.example"]})
+
     def test_each_save_has_its_own_address_so_a_second_one_loads_the_page_again(self) -> None:
         # A browser sent to the address it is already at only scrolls: the old page would stay.
         first = self.save("web", port="4851").headers["HX-Redirect"]

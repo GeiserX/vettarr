@@ -16,11 +16,12 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
+from starlette.types import ASGIApp
 
 from vettarr.config.runtime import get_config
 from vettarr.config.schema import Config, Web
 from vettarr.web import shell
-from vettarr.web.auth import NONE, Gate, GateMiddleware
+from vettarr.web.auth import NONE, FrameMiddleware, Gate, GateMiddleware
 from vettarr.web.routes import auth, hooks, inbox, items, policy, review, setup, stats
 from vettarr.web.ui import WEB_DIR, is_htmx, templates
 
@@ -49,6 +50,15 @@ async def not_found(request: Request, exc: HTTPException):
     return templates.TemplateResponse(request, "missing.html", {}, status_code=404)
 
 
+class WebApp(FastAPI):
+    """FastAPI with the frame headers around everything, the answer to an uncaught error included."""
+
+    frame_ancestors: tuple[str, ...] = ()
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return FrameMiddleware(super().build_middleware_stack(), self.frame_ancestors)
+
+
 def create_web_app(ingester: PostActions | None, config: Config | None = None) -> FastAPI:
     """The app. ``ingester`` is what a rejection does to a post; ``config`` defaults to the process one."""
     web = (config or get_config()).web or Web()
@@ -60,10 +70,11 @@ def create_web_app(ingester: PostActions | None, config: Config | None = None) -
     if not (static / "app.css").exists():
         log.warning("%s is missing: the pages have no styles until scripts/build-css.sh runs", static / "app.css")
 
-    app = FastAPI(
+    app = WebApp(
         title="vettarr", docs_url=None, redoc_url=None,
         dependencies=[Depends(shell.load)],
     )
+    app.frame_ancestors = tuple(web.frame_ancestors)
     app.add_exception_handler(HTTPException, not_found)
     app.state.posts = ingester
     app.state.gate = gate

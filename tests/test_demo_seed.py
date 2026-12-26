@@ -105,6 +105,21 @@ class BuildTests(unittest.TestCase):
         self.assertIn("reject", rejected)
         self.assertIn("review", rejected)
 
+    def test_the_table_per_rule_has_something_to_say(self) -> None:
+        """A rule a person overrules, one they agree with, one that rejects, and a title that slipped through."""
+        from vettarr.web.routes import stats
+
+        for n, item in enumerate(self.items, start=1):
+            item.id = n
+        table = stats.rule_table(
+            stats.judged_from(i for i in self.items if i.auto_decided_at), Policy.model_validate(demo.POLICY))
+        rows = {row.rule: row.counts for row in table.rows}
+        self.assertGreaterEqual(rows["nudity"]["approved"], 3)
+        self.assertGreaterEqual(rows["violence"]["rejected"], 1)
+        self.assertGreaterEqual(rows["unwanted-keywords"]["kept"], 1)
+        self.assertGreaterEqual(table.totals["slipped"], 1)
+        self.assertGreater(table.totals["automatic"], table.totals["slipped"])
+
     def test_releases_and_downloads_sit_where_a_real_item_has_them(self) -> None:
         for item in self.items:
             if item.status in (ItemStatus.DOWNLOADING, ItemStatus.COMPLETED):

@@ -43,7 +43,7 @@ from typing import Any, Awaitable, Callable, Iterable
 import httpx
 from sqlalchemy import delete, or_, select, update
 
-from vettarr import dryrun, events, ingest, retry
+from vettarr import client_cache, dryrun, events, ingest, retry
 from vettarr.checker.policy import META_EPISODE, META_IDENTITY, legacy_reasons
 from vettarr.config import settings
 from vettarr.config.schema import Config
@@ -181,36 +181,53 @@ def whole_series_for(item: Any, config: Config | None = None) -> str | None:
 
 # --- the clients ------------------------------------------------------------
 
-_clients: dict[tuple, Any] = {}
+_clients: client_cache.Clients = {}
 
 
-def client_for(target: str, config: Config | None = None):
-    """The client of an arr, of Seerr or of AudioBookRequest, or None while its integration is off. One per URL and key."""
-    config = config or settings.config
+def _closer(client: Any):
+    return client._api.close
+
+
+def _client_of(target: str, config: Config) -> tuple[tuple, Callable[[], Any]] | None:
+    """(what the target's client is made from, how to make it), or None while its integration is off."""
     if target not in REMOTE or not config.integrations.enabled(target):
         return None
     block = getattr(config.integrations, target)
-    api_key = block.api_key.get_secret_value()
+    made_from = (block.url, block.api_key.get_secret_value())
     if target == SEERR:
-        key = (target, block.url, api_key, block.user_id)
-        build = lambda: SeerrClient(block.url, api_key, block.user_id)  # noqa: E731
-    elif target == ABREQ:
-        key = (target, block.url, api_key)
-        build = lambda: AbreqClient(block.url, api_key)  # noqa: E731
-    else:
-        key = (target, block.url, api_key)
-        build = lambda: (RadarrClient if target == RADARR else SonarrClient)(block.url, api_key)  # noqa: E731
-    if key not in _clients:
-        _clients[key] = build()
-    return _clients[key]
+        made_from = (*made_from, block.user_id)
+    build = {RADARR: RadarrClient, SONARR: SonarrClient, SEERR: SeerrClient, ABREQ: AbreqClient}[target]
+    return made_from, lambda: build(*made_from)
+
+
+def client_for(target: str, config: Config | None = None):
+    """The client of an arr, of Seerr or of AudioBookRequest, or None while its integration is off.
+
+    One is kept per target. Another URL or key, or switching it off, replaces
+    it, and the old one closes when nothing uses it any more (``client_cache``).
+    """
+    found = _client_of(target, config or settings.config)
+    if found is None:
+        client_cache.dropped(_clients, target, _closer)
+        return None
+    made_from, build = found
+    return client_cache.kept(_clients, target, made_from, build, _closer)
 
 
 async def test_connection(target: str, config: Config | None = None) -> str:
-    """Test connection, for the Setup page: the service's version, or a ``DeliveryError``."""
-    client = client_for(target, config)
-    if client is None:
+    """Test connection, for the Setup page: the service's version, or a ``DeliveryError``.
+
+    With a client of its own: the page tests what the file says now, which
+    can be ahead of what the running app delivers with.
+    """
+    found = _client_of(target, config or settings.config)
+    if found is None:
         raise DeliveryError(f"integrations.{target} is not enabled")
-    return await client.test()
+    client = found[1]()
+    try:
+        return await client.test()
+    finally:
+        await client.close()
 
 
 _tmdb = None

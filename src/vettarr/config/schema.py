@@ -860,12 +860,32 @@ class WebAuth(Block):
         return self
 
 
+# An origin as a browser names it: scheme, host and maybe a port, nothing after.
+# Only these characters, so no entry can end the directive it is written into
+# (``;``, ``,``, a space, a line break) or widen it (``*``, ``'self'``).
+_HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_ORIGIN = re.compile(rf"https?://{_HOST_LABEL}(?:\.{_HOST_LABEL})*(?::([1-9][0-9]{{0,4}}))?")
+
+
+def _origin(value: str) -> str:
+    text = value.lower()
+    match = _ORIGIN.fullmatch(text) if value.isascii() else None
+    if match is None or (match[1] is not None and int(match[1]) > 65535):
+        raise ValueError(
+            "takes an origin: http:// or https://, a host name or IPv4 address and maybe a port, "
+            "with nothing after it, for example https://dashboard.example"
+        )
+    return text
+
+
 class Web(Block):
     bind: str = "0.0.0.0"
     port: int = Field(default=4850, ge=1, le=65535)
     auth: WebAuth | None = None
     # Public address, used for links in bot messages.
     base_url: Url | None = None
+    # The origins that may show these pages in a frame. Empty: none may.
+    frame_ancestors: list[Annotated[str, AfterValidator(_origin)]] = Field(default_factory=list)
 
 
 class Telegram(Block):

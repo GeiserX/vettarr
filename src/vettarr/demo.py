@@ -419,7 +419,7 @@ def build(now: datetime | None = None) -> Seed:
     plan = [(status, media_type) for status, types in _PLAN for media_type in types]
     rng.shuffle(plan)
     used = dict.fromkeys(_TITLES, 0)
-    holds = rejections = 0
+    holds = rejections = approvals = 0
     seed = Seed()
 
     for n, (status, media_type) in enumerate(plan):
@@ -442,14 +442,21 @@ def build(now: datetime | None = None) -> Seed:
         # The lookups a real item gets, then the engine's own decision.
         watched = media_type in (_M, _S)
         hold = unwanted = None
+        slipped = False
         if watched and status is _ST.PENDING_REVIEW:
             hold = _HOLDS[holds % len(_HOLDS)]
             holds += 1
         elif watched and status is _ST.REJECTED:
-            # Two in three by the policy's reject rule, the rest by a person.
-            unwanted = rejections % 3 != 2
-            hold = None if unwanted else "violence"
+            # Half by the policy's reject rule, two by a person the policy
+            # had asked, and one the policy had approved on its own.
+            unwanted = rejections % 2 == 0
+            hold = None if unwanted or rejections == 3 else "violence"
+            slipped = rejections == 3
             rejections += 1
+        elif watched and status in _AFTER_APPROVAL and n < _SHADOW_FROM:
+            # A rule asks about every third, and a person says yes: what a rule that asks needlessly looks like.
+            hold = "nudity" if approvals % 3 == 1 else None
+            approvals += 1
         tmdb = guide = None
         if watched:
             tmdb = _tmdb(rng, n, item, hold, bool(unwanted))
@@ -493,7 +500,9 @@ def build(now: datetime | None = None) -> Seed:
         expected = {_ST.PENDING_REVIEW: REVIEW, _ST.AWAITING_DATA: WAIT}.get(status)
         if unwanted:
             expected = REJECT
-        elif watched and status in _AFTER_APPROVAL:
+        elif hold == "nudity":
+            expected = REVIEW
+        elif slipped or (watched and status in _AFTER_APPROVAL):
             expected = APPROVE
         if expected and decision.outcome != expected:
             raise AssertionError(f"demo item {n} ({status.value}): the policy said {decision.outcome}, not {expected}")

@@ -828,6 +828,7 @@ With `notify`, each row is POSTed as JSON (under `dry_run` it is a would-have in
 | `auth.password_hash` | secret | none | Exactly one of `password_hash` or `trusted_header`. The line `vettarr web hash-password` prints; anything else is an error at load. |
 | `auth.trusted_header` | string, not empty | none | Header a trusted reverse proxy sets to the signed-in user, e.g. `Remote-User`. |
 | `base_url` | http(s) URL | none | The address a reviewer's phone reaches the UI at. With it, every review card the bot sends links to the item's page (`<base_url>/item/<id>`), as a link in the text and as an "Open in vettarr" button. Telegram refuses a button to `localhost` or to a host without a dot, so for such an address the card carries the text link only. When it is `https`, the session cookie is `Secure`. |
+| `frame_ancestors` | list of origins | empty | The sites that may show these pages in a frame, e.g. `["https://dashboard.example"]`. Empty: no site may. See [Frames](#frames). |
 
 No `auth` block is valid, and `config check` warns: anyone who reaches the port can approve, reject and change the settings. The app logs the same warning at start and every page shows an `unprotected` badge. Running the UI for development is in [DEV.md](DEV.md).
 
@@ -842,6 +843,23 @@ Five wrong passwords from one address lock that address for 15 minutes, and the 
 **A proxy that signs people in.** With `trusted_header`, a request that carries the header comes in as that user and one that does not gets a 401. There is no login page. The app believes whoever reaches the port, so `bind` it where only the proxy can reach it, and have the proxy remove the header from what clients send.
 
 **Requests from other sites.** In every mode, with or without `auth`, the app answers 403 to a POST, PUT, PATCH or DELETE that a browser says another site sent. `Sec-Fetch-Site` must be `same-origin` or `none`. A browser sends no such header over plain http on a LAN address, and there `Origin` must name the host the request went to. A request with neither header did not come from another site's page in a current browser, and passes. A proxy that rewrites `Host` breaks that second comparison, so set `base_url` to the public address and the app accepts that origin as well. This check does not stop DNS rebinding, where a page points its own name at the app's address and so sends a `Host` and an `Origin` that agree. With a password that page has no session cookie and gets nowhere. With no `auth` block nothing stops it, which is one more reason an instance without sign-in belongs where only its operator's machines reach it.
+
+<a id="frames"></a>**Pages in another site's frame.** A site that shows vettarr in a frame can hide it under its own page and make you click Approve without knowing. So every answer says that no site may do that: `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+
+**If a dashboard shows vettarr in a frame today, it needs a line in `config.yaml` after the upgrade to 1.7.** Until then the frame stays empty. A plain link from a dashboard needs nothing. Name the dashboard's address, not vettarr's:
+
+```yaml
+web:
+  frame_ancestors: ["https://dashboard.example"]
+```
+
+- Each entry is an origin: `http://` or `https://`, a host name or an IPv4 address, and the port when the address has one. A path, a slash at the end, a `*`, an IPv6 address or anything else is an error at load.
+- Only the origins in the list may show the pages. Name only sites you trust: they could trick a click.
+- An `http://` entry also lets in the `https://` page of the same host. Browsers read the entry that way. An `https://` entry lets in only `https://`.
+- Versions before 1.7 refuse to start on a file with this key. Remove the line before you go back to one. An empty list is not enough.
+- With a list, `X-Frame-Options` is not sent, because it cannot name a site.
+- With a password, the sign-in works in a frame only when the dashboard is on the same site as vettarr, such as two names under one domain. The browser keeps the session cookie from any other site's frame.
+- An instance that runs on environment variables alone has no such list, so no site may show it. Write a `config.yaml` to change that (`config import-env` starts one).
 
 ## What starts
 
