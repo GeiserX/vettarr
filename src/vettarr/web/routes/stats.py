@@ -531,11 +531,16 @@ class RuleTable:
 
 
 def rule_names(policy: Policy | None) -> dict[str, str]:
-    """Rule id -> what the policy calls it, the scopes' own rules included."""
-    if policy is None:
-        return {}
-    scoped = [r for scope in policy.scopes for r in scope.rules]
-    return {r.id: r.name or r.id for r in (*scoped, *policy.rules)}
+    """Rule id -> what the policy calls it, the scopes' own rules included.
+
+    A reason holds only the id, so rules that share one are counted together
+    and are named together.
+    """
+    named: dict[str, dict[str, None]] = {}
+    if policy is not None:
+        for r in (*policy.rules, *(r for scope in policy.scopes for r in scope.rules)):
+            named.setdefault(r.id, {})[r.name or r.id] = None
+    return {rule: " / ".join(names) for rule, names in named.items()}
 
 
 def rule_table(judged: list[Judged], policy: Policy | None = None, cut: bool = False) -> RuleTable:
@@ -777,6 +782,8 @@ async def stats_items(
     """The items one number of the table per rule counts, the newest decision first."""
     period = _period(days)
     show = show if show in SHOWS else "stopped"
+    if show in ("other", "automatic", "slipped"):
+        rule = ""  # No rule stopped these, so none can narrow them.
     current = _policy()
     since = datetime.now(timezone.utc) - timedelta(days=period)
     async with async_session() as session:

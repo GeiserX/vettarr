@@ -576,6 +576,16 @@ class RuleTableTests(unittest.TestCase):
         # What stopped nothing is named, but not a rule that only approves.
         self.assertEqual(table.quiet, ("Violence is severe", "nudity"))
 
+    def test_rules_of_two_scopes_that_share_an_id_are_named_together(self) -> None:
+        night = {"check": "time_window", "between": ["22:00", "06:00"]}
+        policy = Policy.model_validate({"rules": [], "scopes": [
+            {"id": scope, "when": {"check": "source", "any_of": [scope]}, "rules": [{"id": "late", "name": name, **night}]}
+            for scope, name in (("guests", "Asked at night"), ("children", "After bedtime"), ("family", "After bedtime"))
+        ]})
+        row, = self.table(item_row(1, ItemStatus.PENDING_REVIEW, reasons=[said("rule", "late")]), policy=policy).rows
+        self.assertEqual(row.name, "Asked at night / After bedtime")
+        self.assertEqual(self.table(policy=policy).quiet, ("Asked at night / After bedtime",))
+
     def test_every_number_is_as_long_as_its_list(self) -> None:
         judged = stats.judged_from([
             item_row(1, ItemStatus.APPROVED, reasons=self.both, person=True), item_row(2, ItemStatus.REJECTED, "reject"),
@@ -639,6 +649,9 @@ class RuleItemsPageTests(ReaderCase, WebCase):
         self.assertIn("a&amp;b &lt;old&gt;", section)
         self.assertIn("Not in the policy now", section)
         self.assertEqual(self.listed("/stats/items?show=slipped"), ["6"])
+        # No rule stopped these, so a rule in the address changes nothing.
+        for show, ids in (("slipped", ["6"]), ("automatic", ["6", "7"]), ("other", ["5"])):
+            self.assertCountEqual(self.listed(f"/stats/items?show={show}&rule=violence"), ids, show)
 
     def test_the_period_is_the_one_chosen_and_an_unknown_one_is_thirty_days(self) -> None:
         for item_id, days in ((1, 1), (2, 20), (3, 60), (4, 100)):

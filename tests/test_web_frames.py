@@ -95,7 +95,7 @@ class EntryTests(unittest.TestCase):
         for entry in (
             "", " ", "*", "'self'", "'none'", "https:", "https://", "dashboard.example", "//dashboard.example",
             f"{DASHBOARD}/", f"{DASHBOARD}/path", f"{DASHBOARD}?a", f"{DASHBOARD}#a", "https://user@dashboard.example",
-            "https://*.example", "https://*", f"{DASHBOARD}:*", f"{DASHBOARD}:", f"{DASHBOARD}:0", f"{DASHBOARD}:65536",
+            "https://*.example", "https://*", f"{DASHBOARD}:*", f"{DASHBOARD}:", f"{DASHBOARD}:0", f"{DASHBOARD}:0443", f"{DASHBOARD}:65536",
             "data:text/html,x", "javascript:alert(1)", "ftp://dashboard.example", "https://[::1]", "https://-a.example",
             "https://a..example", "https://dashboard.example.",
             # Another directive, another source, another header.
