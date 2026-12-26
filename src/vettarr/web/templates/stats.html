@@ -2,7 +2,12 @@
 {% block title %}Stats · vettarr{% endblock %}
 {% block content %}
 {% set tab = 'stats' %}{% include "_stats_tabs.html" %}
-<p class="text-sm text-muted mb-4">What the policy and the providers did in the last {{ days }} days.</p>
+<div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 mb-4">
+    <p class="text-sm text-muted">What the policy and the providers did in the last {{ days }} days.</p>
+    <nav class="period" aria-label="Period">
+        {% for n in periods %}<a class="link" href="/stats?days={{ n }}" {% if n == days %}aria-current="page"{% endif %}>{{ n }} days</a>{% endfor %}
+    </nav>
+</div>
 
 <ul class="stat-tiles mb-6" aria-label="Decisions in the last {{ days }} days">
     <li class="card stat-tile">
@@ -66,6 +71,46 @@
     {% else %}
     <p class="text-muted text-sm">The policy decided nothing in the last {{ days }} days.</p>
     {% endif %}
+</section>
+
+{# A number that counts something is a link to the items it counts. #}
+{% macro count(n, show, rule, words) %}{% if n %}<a class="link" href="{{ items_link(days, show, rule) }}">{{ n }}<span class="sr-only"> {{ words }}</span></a>{% else %}<span class="text-muted">0</span>{% endif %}{% endmacro %}
+<section class="card p-4 mb-6" aria-labelledby="per-rule">
+    <h2 class="section-title" id="per-rule">What each rule stopped</h2>
+    <p class="text-sm text-muted mb-3">The items decided in the last {{ days }} days, by the policy's latest decision on each. A rule whose items you nearly always approve may be asking you needlessly.</p>
+    {% if rules.totals.automatic %}
+    <p class="mb-3"><span class="stat-value">{{ count(rules.totals.slipped, 'slipped', '', 'items approved automatically, then rejected by a person') }}</span>
+        <span class="text-sm text-muted">slipped through: approved automatically, and rejected by a person later. {{ count(rules.totals.automatic, 'automatic', '', 'items') }} {{ 'was' if rules.totals.automatic == 1 else 'were' }} approved automatically. An item can be rejected here until its download is done, so one you deleted after that is not counted.</span></p>
+    {% endif %}
+    {% if rules.rows %}
+    <table class="rule-table">
+        <thead>
+            <tr><th scope="col">Rule</th>{% for key, label, _ in columns %}<th scope="col" class="num">{{ label }}</th>{% endfor %}</tr>
+        </thead>
+        <tbody>
+            {% for row in rules.rows %}
+            <tr>
+                <th scope="row">{{ row.name }}
+                    {% if not row.known %}<span class="rule-note">Not in the policy now: renamed or removed</span>{% endif %}
+                    {% if row.gaps %}<span class="rule-note">{{ 'All' if row.gaps == row.counts.stopped else row.gaps }} for missing data</span>{% endif %}
+                </th>
+                {% for key, label, said in columns %}<td class="num" data-label="{{ label }}">{{ count(row.counts[key], key, row.rule, 'stopped by ' ~ row.name ~ said) }}</td>{% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+        <tfoot>
+            <tr>
+                <th scope="row">All rules<span class="rule-note">An item two rules stopped counts once here</span></th>
+                {% for key, label, said in columns %}<td class="num" data-label="{{ label }}">{{ count(rules.totals[key], key, '', 'stopped by a rule' ~ said) }}</td>{% endfor %}
+            </tr>
+        </tfoot>
+    </table>
+    {% else %}
+    <p class="text-muted text-sm">No rule stopped an item in the last {{ days }} days.</p>
+    {% endif %}
+    {% if rules.quiet %}<p class="text-sm text-muted mt-3">Stopped nothing: {{ rules.quiet|join(', ') }}.</p>{% endif %}
+    {% if rules.totals.other %}<p class="text-sm text-muted mt-3">{{ count(rules.totals.other, 'other', '', '') }} more {{ 'was' if rules.totals.other == 1 else 'were' }} held by something other than a rule, such as a possible copy, a doubtful match or a type you always decide.</p>{% endif %}
+    {% if rules.cut %}<p class="text-sm text-muted mt-3">Counted from the newest {{ rule_items }} decided items. There are more in this period.</p>{% endif %}
 </section>
 
 <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">

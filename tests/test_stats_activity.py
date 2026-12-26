@@ -18,9 +18,11 @@ from unittest import mock
 from sqlalchemy.dialects import postgresql
 
 from test_web_foundation import WEB_DIR, WebCase
+from test_web_readers import ReaderCase, _AsyncSession
 
 from vettarr import events
 from vettarr.checker.policy import APPROVE, AUTO_APPROVE_OFF, Decision, Reason, act
+from vettarr.config.schema import Policy
 from vettarr.models import AutoDecision, ItemStatus
 from vettarr.web import shell, ui
 from vettarr.web.routes import stats
@@ -472,6 +474,212 @@ class LogQueryTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The rules
+# ---------------------------------------------------------------------------
+
+
+def said(kind, rule=None, text="x"):
+    return {"kind": kind, "rule": rule, "text": text}
+
+
+RULES = Policy.model_validate({"rules": [
+    {"id": "violence", "name": "Violence is severe", "check": "imdb.violence", "at_least": "severe"},
+    {"id": "nudity", "check": "imdb.nudity", "at_least": "severe", "on_hit": "reject"},
+    {"id": "known", "check": "in_library", "is": True, "on_hit": "approve"},
+], "scopes": [{"id": "guests", "when": {"check": "source", "any_of": ["demo-group"]}, "rules": [
+    {"id": "late", "name": "Asked at night", "check": "time_window", "between": ["22:00", "06:00"]},
+]}]})
+
+
+def item_row(item_id, status, outcome="review", reasons=(said("rule", "violence"),), person=False, auto=None):
+    """An item as ``judged_query`` reads it. ``person`` is whether one decided it."""
+    if auto is None:
+        auto = {"review": AutoDecision.NEEDS_REVIEW, "wait": AutoDecision.WAIT, "approve": AutoDecision.AUTO_APPROVE}.get(outcome)
+    return SimpleNamespace(
+        id=item_id, status=status, reviewed_at=NOON if person or auto is AutoDecision.AUTO_APPROVE else None,
+        auto_decision=auto, policy_outcome=outcome, reasons=list(reasons),
+    )
+
+
+class StoppedByTests(unittest.TestCase):
+    def test_every_rule_that_hit_stopped_the_item(self) -> None:
+        reasons = [said("rule", "nudity"), said("rule", "violence"), said("notify", "n"), said("scope", "guests")]
+        for outcome in ("review", "reject"):
+            self.assertEqual(stats.stopped_by(outcome, reasons), {"nudity": False, "violence": False})
+
+    def test_a_rule_with_no_data_stopped_it_too_and_that_is_told_apart(self) -> None:
+        gaps = [said("missing", "violence"), said("unavailable", "nudity")]
+        for outcome, reasons in (("wait", gaps), ("review", gaps), ("review", [said("expired"), *gaps])):
+            self.assertEqual(stats.stopped_by(outcome, reasons), {"violence": True, "nudity": True})
+
+    def test_shadow_mode_does_not_hide_the_rule(self) -> None:
+        self.assertEqual(stats.stopped_by("reject", [said("shadow"), said("rule", "nudity")]), {"nudity": False})
+
+    def test_what_no_rule_stopped_is_charged_to_none(self) -> None:
+        for name, outcome, reasons in (
+            ("an approval with the rule that made it", "approve", [said("rule", "known")]),
+            ("shadow mode held an approval", "approve", [said("shadow"), said("rule", "known")]),
+            ("one episode of a series a rule approves", "review", [said("episode"), said("rule", "known")]),
+            ("a film or a series, nobody knows", "wait", [said("identity"), said("missing", "violence")]),
+            ("a .torrent that was not read", "review", [said("unread"), said("missing", "violence")]),
+            ("the switch is off, so nothing was looked up", "wait", [said("setting"), said("missing", "violence")]),
+            ("a copy", "review", [said("duplicate")]),
+            ("decided before reasons had rules", None, None),
+        ):
+            with self.subTest(name):
+                self.assertEqual(stats.stopped_by(outcome, reasons), {})
+
+
+class RuleTableTests(unittest.TestCase):
+    both = (said("rule", "violence"), said("rule", "nudity"))
+
+    def table(self, *rows, policy=RULES):
+        return stats.rule_table(stats.judged_from(rows), policy)
+
+    def test_what_a_person_did_with_the_items_a_rule_stopped(self) -> None:
+        table = self.table(
+            item_row(1, ItemStatus.COMPLETED, person=True), item_row(2, ItemStatus.APPROVED, person=True),
+            item_row(3, ItemStatus.REJECTED, person=True), item_row(4, ItemStatus.PENDING_REVIEW),
+            item_row(5, ItemStatus.AWAITING_DATA, "wait", [said("missing", "violence")]),
+            item_row(6, ItemStatus.REJECTED, "reject"),
+        )
+        row, = table.rows
+        self.assertEqual((row.name, row.known, row.gaps), ("Violence is severe", True, 1))
+        self.assertEqual(row.counts, {"stopped": 6, "approved": 2, "rejected": 1, "waiting": 2, "kept": 1})
+
+    def test_an_item_two_rules_stopped_is_in_both_rows_and_once_in_the_totals(self) -> None:
+        table = self.table(
+            item_row(1, ItemStatus.APPROVED, reasons=self.both, person=True),
+            item_row(2, ItemStatus.PENDING_REVIEW, reasons=self.both), item_row(3, ItemStatus.PENDING_REVIEW),
+        )
+        self.assertEqual([(r.rule, r.counts["stopped"]) for r in table.rows], [("violence", 3), ("nudity", 2)])
+        self.assertEqual({k: table.totals[k] for k in ("stopped", "approved", "waiting")}, {"stopped": 3, "approved": 1, "waiting": 2})
+
+    def test_an_automatic_approval_a_person_rejected_slipped_through(self) -> None:
+        clear = [said("clear")]
+        table = self.table(
+            item_row(1, ItemStatus.REJECTED, "approve", clear, person=True),
+            item_row(2, ItemStatus.COMPLETED, "approve", [said("rule", "known")]),
+            # Shadow mode left these two to a person: nothing was approved automatically.
+            item_row(3, ItemStatus.REJECTED, "approve", clear, person=True, auto=AutoDecision.NEEDS_REVIEW),
+            item_row(4, ItemStatus.PENDING_REVIEW, "approve", clear, auto=AutoDecision.NEEDS_REVIEW),
+        )
+        self.assertEqual((table.totals["automatic"], table.totals["slipped"], table.totals["other"]), (2, 1, 2))
+        self.assertEqual(table.rows, ())
+
+    def test_a_rule_that_is_gone_keeps_its_id_and_a_scope_s_rule_has_its_name(self) -> None:
+        table = self.table(
+            item_row(1, ItemStatus.PENDING_REVIEW, reasons=[said("rule", "old-id")]),
+            item_row(2, ItemStatus.PENDING_REVIEW, reasons=[said("rule", "late")]),
+        )
+        self.assertEqual([(r.name, r.known) for r in table.rows], [("Asked at night", True), ("old-id", False)])
+        # What stopped nothing is named, but not a rule that only approves.
+        self.assertEqual(table.quiet, ("Violence is severe", "nudity"))
+
+    def test_every_number_is_as_long_as_its_list(self) -> None:
+        judged = stats.judged_from([
+            item_row(1, ItemStatus.APPROVED, reasons=self.both, person=True), item_row(2, ItemStatus.REJECTED, "reject"),
+            item_row(3, ItemStatus.PENDING_REVIEW, reasons=[said("rule", "nudity")]),
+        ])
+        table = stats.rule_table(judged, RULES)
+        for row in table.rows:
+            for show, n in row.counts.items():
+                self.assertEqual(len(stats.shown(judged, show, row.rule)), n, (row.rule, show))
+        # A row's numbers add up: nobody has to guess where the rest went.
+        for counts in (table.totals, *(r.counts for r in table.rows)):
+            self.assertEqual(counts["stopped"], sum(counts[k] for k in ("approved", "rejected", "waiting", "kept")))
+
+
+class RuleItemsPageTests(ReaderCase, WebCase):
+    """The page and the lists behind its numbers, on real rows."""
+
+    AUTH = None
+
+    def setUp(self) -> None:
+        WebCase.setUp(self)
+        ReaderCase.setUp(self)
+        for patcher in (
+            mock.patch.object(stats, "async_session", lambda: _AsyncSession(self.engine)),
+            mock.patch.object(stats, "_DOWNLOADS_SQL", stats.text("SELECT 1 WHERE 0")),  # Postgres only
+            mock.patch.object(stats, "_policy", return_value=RULES),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def stopped(self, item_id, status=ItemStatus.PENDING_REVIEW, *, days=1, rule="violence", **values):
+        at = datetime.now(timezone.utc) - timedelta(days=days)
+        self.item(item_id, status, **{
+            "auto_decided_at": at, "auto_decision": AutoDecision.NEEDS_REVIEW, "policy_outcome": "review",
+            "reasons": [said("rule", rule, "imdb.violence: severe")], **values,
+        })
+
+    def listed(self, url) -> list[str]:
+        resp = self.get(url)
+        self.assertEqual(resp.status_code, 200)
+        return re.findall(r'href="/item/(\d+)"', resp.text)
+
+    def test_every_number_of_the_page_opens_that_many_items(self) -> None:
+        person = {"reviewed_at": datetime.now(timezone.utc)}
+        both = [said("rule", "violence"), said("rule", "a&b <old>")]
+        self.stopped(1)
+        self.stopped(2, ItemStatus.COMPLETED, reasons=both, **person)
+        self.stopped(3, ItemStatus.REJECTED, reasons=both, **person)
+        self.stopped(4, ItemStatus.REJECTED, policy_outcome="reject", auto_decision=None)
+        self.stopped(5, reasons=[said("duplicate")])
+        for item_id, status in ((6, ItemStatus.REJECTED), (7, ItemStatus.COMPLETED)):
+            self.stopped(item_id, status, policy_outcome="approve", auto_decision=AutoDecision.AUTO_APPROVE,
+                         reasons=[said("clear")], **person)
+        page = self.get("/stats").text
+        section = page.split('id="per-rule"')[1].split("</section>")[0]
+        links = re.findall(r'<a class="link" href="(/stats/items[^"]*)">(\d+)<', section)
+        self.assertGreater(len(links), 12)
+        for url, number in links:
+            with self.subTest(url):
+                self.assertEqual(len(self.listed(url.replace("&amp;", "&"))), int(number))
+        self.assertIn("a&amp;b &lt;old&gt;", section)
+        self.assertIn("Not in the policy now", section)
+        self.assertEqual(self.listed("/stats/items?show=slipped"), ["6"])
+
+    def test_the_period_is_the_one_chosen_and_an_unknown_one_is_thirty_days(self) -> None:
+        for item_id, days in ((1, 1), (2, 20), (3, 60), (4, 100)):
+            self.stopped(item_id, days=days)
+        for days, ids in (("7", ["1"]), ("30", ["1", "2"]), ("90", ["1", "2", "3"]), ("100000", ["1", "2"]), ("x", ["1", "2"])):
+            with self.subTest(days):
+                self.assertEqual(self.listed(f"/stats/items?days={days}"), ids)
+        page = self.get("/stats?days=7").text
+        self.assertIn('href="/stats?days=7" aria-current="page"', page)
+        self.assertIn("The items decided in the last 7 days", page)
+
+    def test_the_list_says_what_it_holds_and_why_each_was_stopped(self) -> None:
+        self.stopped(1)
+        page = self.get("/stats/items?rule=violence&show=waiting&days=7").text
+        self.assertIn("<h1 class=\"page-title mt-2\">Stopped by \u201cViolence is severe\u201d, still waiting</h1>", page)
+        self.assertIn("Violence (IMDb): severe", page)
+        self.assertIn("Needs you", page)
+
+    def test_a_list_is_paged_and_an_odd_address_is_still_a_page(self) -> None:
+        for n in range(1, 6):
+            self.stopped(n, days=n)
+        with mock.patch.object(stats, "PER_PAGE", 2):
+            self.assertEqual(self.listed("/stats/items"), ["1", "2"])
+            self.assertEqual(self.listed("/stats/items?page=3"), ["5"])
+            self.assertEqual(self.listed("/stats/items?page=99"), ["5"])
+            self.assertIn('href="/stats/items?show=stopped&amp;days=30&amp;page=3" rel="next"', self.get("/stats/items?page=2").text)
+        for odd in ("page=0", "page=-1", "page=x", "page=%C2%B2", "show=nonsense"):
+            self.assertEqual(len(self.listed(f"/stats/items?{odd}")), 5, odd)
+        self.assertEqual(self.listed("/stats/items?rule=%00"), [])
+
+    def test_only_the_newest_are_counted_and_the_page_says_so(self) -> None:
+        for n in range(1, 5):
+            self.stopped(n, days=n)
+        self.assertNotIn("There are more in this period", self.get("/stats").text)
+        with mock.patch.object(stats, "RULE_ITEMS", 3):
+            page = self.get("/stats").text
+            self.assertIn("Counted from the newest 3 decided items. There are more in this period.", page)
+            self.assertEqual(self.listed("/stats/items"), ["1", "2", "3"])
+
+
+# ---------------------------------------------------------------------------
 # The pages
 # ---------------------------------------------------------------------------
 
@@ -529,7 +737,7 @@ class _AtNoon(datetime):
 
 class StatsPageTests(PageCase):
     def page(self, decisions=(), shadow=(), guards=(), downloads=()) -> str:
-        self.serve(list(decisions), list(shadow), list(guards), list(downloads))
+        self.serve(list(decisions), list(shadow), list(guards), list(downloads), [])
         with mock.patch.object(stats, "_providers", return_value=["harbor", "northwind"]), \
                 mock.patch.object(stats, "datetime", _AtNoon):
             resp = self.get("/stats")
@@ -574,7 +782,7 @@ class StatsPageTests(PageCase):
         """A six-column table was 454 px wide in a 332 px card at 390: the last columns were cut off.
         Each day is a row of words now, as the downloads per provider are."""
         page = self.full()
-        self.assertNotIn("<table", page)
+        self.assertNotIn("<table", page.split('id="per-day"')[1].split("</section>")[0])
         self.assertNotIn("table-scroll", page)
 
     def test_no_chart_library_and_nothing_from_another_host(self) -> None:
@@ -609,16 +817,17 @@ class StatsPageTests(PageCase):
         page = self.full()
         self.assertEqual(len(re.findall(r"<h1", page)), 1)
         named = re.findall(r'<section[^>]*aria-labelledby="([^"]+)"', page)
-        self.assertEqual(named, ["per-day", "top-reasons", "per-type", "shadow", "guards", "downloads"])
+        self.assertEqual(named, ["per-day", "per-rule", "top-reasons", "per-type", "shadow", "guards", "downloads"])
         for name in named:
             self.assertRegex(page, rf'<h2 class="section-title" id="{name}">')
 
     def test_an_empty_database_says_so_in_every_section(self) -> None:
-        self.serve([], [], [], [])
+        self.serve([], [], [], [], [])
         with mock.patch.object(stats, "_providers", return_value=[]):
             page = self.get("/stats").text
         for text in (
             "The policy decided nothing in the last 30 days.",
+            "No rule stopped an item in the last 30 days.",
             "Nothing was held, left waiting or rejected.",
             "No decisions yet.",
             "No shadow decisions in the last 30 days.",
@@ -630,9 +839,9 @@ class StatsPageTests(PageCase):
         self.assertNotIn("<svg class=\"chart-plot\"", page)
 
     def test_the_page_reads_thirty_days_of_events(self) -> None:
-        session = self.serve([], [], [], [])
+        session = self.serve([], [], [], [], [])
         self.get("/stats")
-        decisions, shadow, guards, _downloads = (sql(s) for s in session.statements)
+        decisions, shadow, guards, _downloads, items = (sql(s) for s in session.statements)
         self.assertIn("events.kind = 'decision'", decisions)
         self.assertIn("events.kind = 'would_have'", shadow)
         self.assertIn("JOIN media_items ON media_items.id = events.item_id", shadow)
@@ -640,6 +849,9 @@ class StatsPageTests(PageCase):
         floor = datetime.now(timezone.utc) - timedelta(days=30)
         for text in (decisions, shadow, guards):
             self.assertIn(f"events.at >= '{floor:%Y-%m-%d}", text)
+        self.assertIn(f"media_items.auto_decided_at >= '{floor:%Y-%m-%d}", items)
+        self.assertIn(f"LIMIT {stats.RULE_ITEMS + 1}", items)
+        self.assertNotIn("signals", items)  # each is kilobytes, and no number needs one
 
     def test_stats_and_activity_link_to_each_other_and_say_which_is_open(self) -> None:
         page = self.full()

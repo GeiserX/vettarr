@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% import "partials/bits.html" as bits %}
+{% block title %}{{ heading }} · vettarr{% endblock %}
+{% block content %}
+<a class="link text-sm" href="/stats?days={{ days }}"><span aria-hidden="true">&larr;</span> Stats</a>
+<h1 class="page-title mt-2">{{ heading }}</h1>
+<p class="text-sm text-muted mb-4">{{ total }} item{{ '' if total == 1 else 's' }} decided in the last {{ days }} days, the newest decision first{% if pages > 1 %}, page {{ page }} of {{ pages }}{% endif %}.
+    {%- if cut %} Counted from the newest {{ rule_items }} decided items.{% endif %}</p>
+{% if cards %}
+<ol class="card log">
+    {% for card in cards %}
+    <li class="log-row">
+        <span class="log-time">{{ decided[card.id] }}</span>
+        <span class="badge badge-{{ card.status[1] }}">{{ card.status[0] }}</span>
+        <div class="log-what">
+            <a class="link font-semibold" href="/item/{{ card.id }}">{{ card.title }}</a>
+            {% for line in card.reasons %}<div>{{ bits.reason(line) }}</div>{% endfor %}
+        </div>
+    </li>
+    {% endfor %}
+</ol>
+{% else %}
+<div class="card p-6 text-muted">No item matches now. An item leaves this list when it is decided again.</div>
+{% endif %}
+{% if pages > 1 %}
+<nav class="pager" aria-label="Pages of the list">
+    {% if previous %}<a class="btn btn-secondary btn-lg" href="{{ previous }}" rel="prev">Newer</a>{% else %}<span></span>{% endif %}
+    <span class="text-sm text-muted">Page {{ page }} of {{ pages }}</span>
+    {% if next %}<a class="btn btn-secondary btn-lg" href="{{ next }}" rel="next">Older</a>{% else %}<span></span>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}
