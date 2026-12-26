@@ -2007,17 +2007,16 @@ async def release_post(
 ) -> None:
     """Act only while the item still has this torrent or the target has its files.
 
-    Hold the claim through the Telegram call. A stop before the call rolls it
-    back. Deleting the same message or setting the same reaction is idempotent
-    if Telegram got the call just before a stop.
+    Commit before calling Telegram so a slow call cannot block rejection.
+    A stop between the commit and the call leaves the post in place.
     """
     async with async_session() as session:
         if not await _spare(session, item_id, torrent_hash, download):
             return
-        if torrent_hash is None:
-            ingest.forget_torrent(item_id)
-        await _on_download(item_id, posts, torrent_hash)
         await session.commit()
+    if torrent_hash is None:
+        ingest.forget_torrent(item_id)
+    await _on_download(item_id, posts, torrent_hash)
 
 
 async def _on_download(item_id: int, posts: Any, torrent_hash: str | None) -> None:

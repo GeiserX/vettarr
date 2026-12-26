@@ -499,7 +499,7 @@ The app hands an item to its target once the policy or a person approves it.
 - **A type that could not be read** is `unknown` and has no entry of its own. A person can still approve such an item. It goes to the download client when at least one type is delivered there. Otherwise it is not delivered and comes back to a person, as a type the map leaves out does.
 - **Picking a release by hand**, from the release list on the item page or in the bot, adds that torrent to the download client. So it works only for a type delivered to `qbittorrent`. For any other target the app refuses and says why.
 
-[`on_download`](#sources) acts once when the download client confirms the torrent. For a release you pick by hand, the next five-minute check looks for it. The same checks catch a late confirmation, even after a restart. An older version may already have acted on a torrent, so the app leaves those posts alone on upgrade.
+[`on_download`](#sources) acts once when the download client confirms the torrent. For a release you pick by hand, the next five-minute check looks for it. The same checks catch a late confirmation, even after a restart. The app records the action before it calls Telegram. If it stops between those steps, the post stays in place. An older version may already have acted on a torrent, so the app leaves those posts alone on upgrade.
 
 For Radarr, Sonarr and Seerr, the post stays until the target has the files. The target can still decline the title or fail to find a release. With `none`, `dry_run` or `auto_approve: shadow`, the app leaves the post alone.
 

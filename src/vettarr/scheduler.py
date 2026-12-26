@@ -338,11 +338,14 @@ async def _recover(posts, live: set[int], silent: dict[str, Exception]) -> None:
             )
             if moved.scalar_one_or_none() is None:
                 continue  # Closing the session rolls back the item update too.
-            if target == delivery.QBITTORRENT and dl.post_pending and posts is not None:
-                # This answer may be the first sight of the torrent and its last.
-                if await delivery._spare(session, dl.media_item_id, dl.qbittorrent_hash, dl):
-                    await delivery._on_download(dl.media_item_id, posts, dl.qbittorrent_hash)
+            # This answer may be the first sight of the torrent and its last.
+            release = (
+                target == delivery.QBITTORRENT and dl.post_pending and posts is not None
+                and await delivery._spare(session, dl.media_item_id, dl.qbittorrent_hash, dl)
+            )
             await session.commit()
+        if release:
+            await delivery._on_download(dl.media_item_id, posts, dl.qbittorrent_hash)
         if not state.done:
             continue
         await delivery.completed(dl)

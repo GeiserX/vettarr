@@ -842,6 +842,29 @@ class SilentClientTests(OneDeliveryCase):
         await self.poll_after_restart(self.posts)
         self.posts.after.assert_awaited_once_with("download", item_id)
 
+    async def test_post_action_holds_no_row_locks_even_during_recovery(self) -> None:
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                item_id = await self.picked()
+                if recover:
+                    await self.set_item(item_id, status=S.ERROR, error_message=f"qBittorrent: {delivery.SILENT}")
+                    await self.set_download(item_id, status=D.ERROR)
+                slow = Slow()
+                self.posts.after = slow
+                task = asyncio.create_task(scheduler._check_downloads(self.posts))
+                try:
+                    await asyncio.wait_for(slow.sent.wait(), 10)
+                    async with self.session() as session:
+                        await session.get(MediaItem, item_id, with_for_update={"nowait": True})
+                        dl = (await session.execute(
+                            select(Download).where(Download.media_item_id == item_id).with_for_update(nowait=True)
+                        )).scalar_one()
+                        self.assertFalse(dl.post_pending)
+                finally:
+                    slow.go.set()
+                    await task
+                await self.set_download(item_id, status=D.COMPLETED)
+
     async def test_preview_modes_leave_the_post(self) -> None:
         for mode in ({"dry_run": True}, {"policy": {"auto_approve": "shadow"}}):
             with self.subTest(mode=mode), mock.patch.object(settings, "_config", config({"movie": "qbittorrent"}, **mode)):
