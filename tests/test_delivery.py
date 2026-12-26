@@ -614,11 +614,10 @@ class ClientForTests(unittest.TestCase):
     def test_the_setup_page_s_connection_test_goes_through_the_client(self) -> None:
         server = FakeSonarr()
         client = SonarrClient("http://sonarr:8989", API_KEY, http=server.http())
-        with mock.patch.object(delivery, "client_for", return_value=client):
-            self.assertEqual(run(delivery.test_connection("sonarr", config({}))), "4.0.11.2680")
-        with mock.patch.object(delivery, "client_for", return_value=None):
-            with self.assertRaises(DeliveryError):
-                run(delivery.test_connection("sonarr", config({})))
+        with mock.patch.object(delivery, "SonarrClient", return_value=client):
+            self.assertEqual(run(delivery.test_connection("sonarr", config({"series": "sonarr"}))), "4.0.11.2680")
+        with self.assertRaises(DeliveryError):
+            run(delivery.test_connection("sonarr", Config.model_validate({})))
 
 
 # ---------------------------------------------------------------------------

@@ -2,8 +2,9 @@
 
 Each probe sends the smallest request that proves the address answers and
 the credential is accepted. Radarr, Sonarr, Seerr and AudioBookRequest are asked by the
-delivery code itself (``delivery.test_connection``), with the client an
-approved item is handed over with. Nothing here runs on a page load. The answer is
+delivery code itself (``delivery.test_connection``), with the same kind of
+client an approved item is handed over with. Each test opens its own
+connection and closes it. Nothing here runs on a page load. The answer is
 one sentence for the page: it never holds the address, the key, or an
 exception's own text, which can carry either.
 """
@@ -60,7 +61,7 @@ DELIVERY_TARGETS = {"radarr": "Radarr", "sonarr": "Sonarr", "seerr": "Seerr", "a
 
 
 async def _delivery(name: str, config: Config) -> Result:
-    """A delivery target, through the client delivery uses. Its error is one line with no address or key."""
+    """A delivery target, through the kind of client delivery uses. Its error is one line with no address or key."""
     from vettarr import delivery
     from vettarr.delivery.http import DeliveryError
 
