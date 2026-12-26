@@ -339,9 +339,10 @@ class Download(Base):
     #: What this item's delivery turned on in Sonarr: `{"series": bool,
     #: "seasons": [numbers]}`. A series has one monitoring flag of its own and
     #: one per season, and `created_torrent` cannot say which of them were on
-    #: before. Rejecting the item turns off exactly these. While an add is
-    #: unconfirmed, this also holds the tag and title id sent with the add
-    #: to Radarr or Sonarr, or the facts identifying a Seerr request.
+    #: before. Rejecting the item turns off exactly these. Beside them, and
+    #: alone for Radarr, is the id the title was added by (`tmdbId`, in Sonarr
+    #: `tvdbId`). Rows from 1.6 have none. While an add is unconfirmed, this
+    #: also holds the tag sent with it, or the facts identifying a Seerr request.
     remote_changes: Mapped[dict | None] = mapped_column(JSONB)
     magnet_url: Mapped[str | None] = mapped_column(Text)
     download_url: Mapped[str | None] = mapped_column(Text)
@@ -409,6 +410,16 @@ def pass_torrent_on(download: Download, other: Download) -> None:
     download.created_torrent, other.created_torrent = False, True
 
 
+def merged_changes(before: dict | None, now: dict | None) -> dict | None:
+    """Two records of one entry (`Download.remote_changes`) as one."""
+    before, now = before or {}, now or {}
+    both = {**before, **now}
+    if "seasons" in both:
+        both["series"] = bool(before.get("series") or now.get("series"))
+        both["seasons"] = sorted({*before.get("seasons", ()), *now.get("seasons", ())})
+    return both or None
+
+
 def record_delivery(
     download: Download, target: str, remote_id, created: bool, changes: dict | None = None,
 ) -> None:
@@ -418,21 +429,20 @@ def record_delivery(
     the same pair of facts for Radarr, Sonarr and Seerr. `created` is what
     `reject_item` reads before it takes anything back: an entry that was
     already there and already monitored is not this item's to unmonitor.
-    `changes` is Sonarr's finer record of the same (`Download.remote_changes`).
+    `changes` is the finer record of the same (`Download.remote_changes`).
 
     An item handed to the same entry a second time (approved again after the
     target lost touch with it) finds there what its first hand-over made.
-    That is still this item's, so the record is added to, never overwritten.
+    That is still this item's, so the record is added to, never overwritten,
+    unless a rebuilt library gave that id to another title.
     """
     remote_id = str(remote_id) if remote_id is not None else None
-    if download.delivery_target == target and download.remote_id == remote_id and download.created_torrent:
-        before = download.remote_changes or {}
-        if changes or before:
-            changes = {
-                "series": bool(before.get("series") or (changes or {}).get("series")),
-                "seasons": sorted({*(before.get("seasons") or []), *((changes or {}).get("seasons") or [])}),
-            }
-        created = True
+    before = download.remote_changes or {}
+    if (
+        download.delivery_target == target and download.remote_id == remote_id and download.created_torrent
+        and all(before.get(k, v) == v for k, v in (changes or {}).items() if k in ("tmdbId", "tvdbId"))
+    ):
+        changes, created = merged_changes(before, changes), True
     download.unanswered_checks = download.missing_checks = None
     download.post_pending = None
     download.delivery_target = target

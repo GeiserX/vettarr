@@ -20,11 +20,14 @@ from unittest import mock
 from test_delivery import TMDB_ID, config, drain
 from test_wiring import _throwaway_postgres
 
+import delivery_fakes as fakes
 import httpx
 from sqlalchemy import event, select, update
 
 from vettarr import actions, delivery, events, ingest, retry, review, scheduler, search_jobs
 from vettarr.config import settings
+from vettarr.delivery.radarr import RadarrClient
+from vettarr.delivery.sonarr import SonarrClient
 from vettarr.models import (
     OP_APPROVAL,
     OP_MANUAL_DOWNLOAD,
@@ -572,6 +575,18 @@ class LostClaimTests(OneDeliveryCase):
             await self.reject(item_id)
         self.radarr.cancel_downloads.assert_awaited_once_with(11)
 
+    async def test_the_id_an_add_was_answered_with_is_kept_for_an_item_that_waits(self) -> None:
+        """Its tag call failed, so nothing but the answer says that the entry is this item's."""
+        def released(item_id):
+            return lambda: self.released(item_id)
+
+        item_id = await self.handed(delivery.Handed(remote_id=11, created=True, changes={"tmdbId": TMDB_ID}), released)
+        dl = await self.download(item_id)
+        self.assertEqual((dl.remote_id, dl.created_torrent, dl.remote_changes), ("11", True, {"tmdbId": TMDB_ID}))
+        self.assertFalse(delivery._in_doubt(dl))
+        await self.reject(item_id)
+        self.radarr.cancel_downloads.assert_awaited_once_with(11)
+
     async def test_an_item_back_with_a_person_says_what_was_added(self) -> None:
         def failed(item_id):
             async def go():
@@ -715,6 +730,183 @@ class LostClaimTests(OneDeliveryCase):
                 self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
                 self.assertEqual((await self.download(item_id)).qbittorrent_hash, info_hash)
                 self.assertEqual(self.qbt.remove_torrent.await_args_list, removed)
+
+
+class TwoItemsOneEntryTests(OneDeliveryCase):
+    """One tag serves every item, so it says that vettarr added an entry and not which item did."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.servers = {"radarr": fakes.FakeRadarr(), "sonarr": fakes.FakeSonarr()}
+        self.clients = {
+            "radarr": RadarrClient("http://radarr:7878", fakes.API_KEY, http=self.servers["radarr"].http()),
+            "sonarr": SonarrClient("http://sonarr:8989", fakes.API_KEY, http=self.servers["sonarr"].http()),
+        }
+        for client in self.clients.values():
+            self.addAsyncCleanup(client.close)
+        for patcher in (
+            mock.patch.object(settings, "_config", config({"movie": "radarr", "series": "sonarr"})),
+            mock.patch.object(delivery, "client_for", lambda target, _config=None: self.clients.get(target)),
+            mock.patch.object(delivery, "_tvdb_id", mock.AsyncMock(return_value=fakes.TVDB_ID)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    #: The target, the season of the item whose add is lost, and that of the other one.
+    CASES = (("radarr", None, None), ("sonarr", "S02", "S03"))
+
+    async def approved(self, target: str, season: str | None = None) -> int:
+        kind = {"media_type": MediaType.SERIES, "title": "Some Show", "raw_text": "Some Show", "season": season}
+        return await self.put(S.APPROVED, **(kind if target == "sonarr" else {}))
+
+    async def work(self, item_id: int) -> None:
+        retry._down.clear()
+        await self.set_item(item_id, retry_after=None)
+        await search_jobs._process_item(await self.ref(item_id), self.posts)
+
+    def adds(self, target: str) -> tuple[str, str]:
+        return "POST", "/api/v3/movie" if target == "radarr" else "/api/v3/series"
+
+    async def lost(self, target: str, season: str | None, *, arrives: bool = False) -> int:
+        """An item whose add got no answer, and which waits for its next try."""
+        server, item_id = self.servers[target], await self.approved(target, season)
+        if arrives:
+            server.lost.add(self.adds(target))
+            silence = delivery.DeliveryError("no answer", unanswered=True)
+            find = mock.patch.object(self.clients[target], "find", mock.AsyncMock(side_effect=[None, silence]))
+        else:
+            server.instead[self.adds(target)] = [httpx.ReadTimeout]
+            find = contextlib.nullcontext()
+        with find:
+            await self.work(item_id)
+        self.assertEqual(await self.statuses(item_id), (S.APPROVED, D.PENDING))
+        return item_id
+
+    async def delivered(self, target: str, season: str | None) -> int:
+        item_id = await self.approved(target, season)
+        await self.work(item_id)
+        self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
+        self.fetching(target, season)
+        return item_id
+
+    def entry(self, target: str) -> dict:
+        [entry] = getattr(self.servers[target], "movies" if target == "radarr" else "series").values()
+        return entry
+
+    def fetching(self, target: str, season: str | None) -> None:
+        of = {"movieId": 11} if target == "radarr" else {"seriesId": 21, "seasonNumber": int((season or "S02")[1:])}
+        self.servers[target].enqueue(501, **of)
+
+    def assert_goes_on(self, target: str, season: str | None) -> None:
+        entry = self.entry(target)
+        self.assertTrue(entry["monitored"])
+        if season:
+            self.assertTrue(entry["seasons"][int(season[1:])]["monitored"])
+        self.assertEqual(list(self.servers[target].queue), [501])
+
+    async def assert_left(self, item_id: int) -> None:
+        result = await actions.reject(item_id, None)
+        self.assertTrue(result.ok)
+        self.assertIn("left as it is", result.message)
+        self.assertIn("left as it is", (await self.reasons(item_id))[-1])
+
+    async def test_rejecting_the_one_whose_add_was_lost_leaves_the_other_s_download(self) -> None:
+        for target, mine, other in self.CASES:
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                first = await self.lost(target, mine)
+                second = await self.delivered(target, other)
+                await self.assert_left(first)
+                self.assert_goes_on(target, other)
+                await scheduler._check_downloads()
+                self.assertEqual(await self.statuses(second), (S.DOWNLOADING, D.DOWNLOADING))
+
+    async def test_the_next_try_does_not_claim_the_other_s_entry(self) -> None:
+        # The other one takes the whole series, so nothing is left for this one to turn on.
+        for target, mine in (("radarr", None), ("sonarr", "S02")):
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                first = await self.lost(target, mine)
+                await self.delivered(target, None)
+                await self.work(first)
+                self.assertFalse((await self.download(first)).created_torrent)
+                await self.assert_left(first)
+                self.assert_goes_on(target, mine)
+
+    async def test_the_next_try_takes_back_only_the_season_it_turned_on(self) -> None:
+        first = await self.lost("sonarr", "S02")
+        await self.delivered("sonarr", "S03")
+        await self.work(first)
+        self.assertEqual(
+            (await self.download(first)).remote_changes, {"tvdbId": fakes.TVDB_ID, "series": False, "seasons": [2]})
+        await self.reject(first)
+        self.assert_goes_on("sonarr", "S03")
+        self.assertFalse(self.entry("sonarr")["seasons"][2]["monitored"])
+
+    async def test_an_entry_found_right_after_the_lost_add_is_the_other_s(self) -> None:
+        for target, mine in (("radarr", None), ("sonarr", "S02")):
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                await self.delivered(target, None)
+                first, server = await self.approved(target, mine), self.servers[target]
+                server.hide_first_find = True
+                server.instead[self.adds(target)] = [httpx.ReadTimeout]
+                await self.work(first)
+                self.assertFalse((await self.download(first)).created_torrent)
+                await self.assert_left(first)
+                self.assert_goes_on(target, mine)
+
+    async def test_an_add_that_was_answered_and_is_not_recorded_yet_counts(self) -> None:
+        for target, mine, other in self.CASES:
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                first, second = await self.lost(target, mine), await self.approved(target, other)
+                record, slow = delivery._record_handed, Slow()
+
+                async def later(*args, **kwargs):
+                    await slow()
+                    return await record(*args, **kwargs)
+
+                async def meanwhile():
+                    self.fetching(target, other)
+                    await self.assert_left(first)
+
+                with mock.patch.object(delivery, "_record_handed", later):
+                    await slow.during(self.work(second), meanwhile)
+                self.assert_goes_on(target, other)
+                self.assertTrue((await self.download(second)).created_torrent)
+
+    async def test_an_add_nobody_heard_about_and_whose_tries_are_over_counts_too(self) -> None:
+        for target, mine, other in self.CASES:
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                first, second = await self.lost(target, mine), await self.lost(target, other, arrives=True)
+                self.fetching(target, other)
+                await self.set_item(second, status=S.ERROR)
+                async with self.session() as session:
+                    await delivery.forget_marks(session, [second])
+                    await session.commit()
+                await self.assert_left(first)
+                self.assert_goes_on(target, other)
+
+    async def test_an_item_that_is_rejected_claims_nothing(self) -> None:
+        for target, mine, other in self.CASES:
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                first, second = await self.lost(target, mine, arrives=True), await self.delivered(target, other)
+                await self.reject(second)
+                await self.reject(first)
+                self.assertFalse(self.entry(target)["monitored"])
+
+    async def test_an_entry_a_late_answer_said_was_there_before_is_not_claimed_by_the_next_try(self) -> None:
+        """The next try took the id on the row for the mark of something this item had turned on."""
+        self.servers["radarr"].hold(has_file=False)
+        item_id = await self.approved("radarr")
+        async with self.session() as session:
+            session.add(Download(media_item_id=item_id, **{**self.movie(), "created_torrent": False, "status": D.PENDING}))
+            await session.commit()
+        await self.work(item_id)
+        self.assertFalse((await self.download(item_id)).created_torrent)
 
 
 class RejectionNoteTests(OneDeliveryCase):

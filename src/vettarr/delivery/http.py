@@ -141,7 +141,7 @@ class ArrClient:
             raise DeliveryError(f"{self._api.name} did not return its tags")
         return next((t for t in tags if isinstance(t, dict) and t.get("label") == "vettarr"), None)
 
-    async def tag_for_add(self, entry: dict[str, Any], identity: str) -> dict[str, Any]:
+    async def tag_for_add(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Only a lost add needs the tag. Never let a tag failure stop the add."""
         if dryrun.active():
             return {}
@@ -166,17 +166,7 @@ class ArrClient:
         tags = entry.get("tags") or []
         if tag_id not in tags:
             entry["tags"] = [*tags, tag_id]
-        return {"tag": {"id": tag_id, identity: entry[identity]}}
-
-
-def tagged(entry: dict[str, Any], changes: dict[str, Any] | None) -> bool:
-    tag = (changes or {}).get("tag")
-    return (
-        isinstance(tag, dict) and type(tag.get("id")) is int and tag["id"] > 0
-        and any(tag.get(key) and tag[key] == entry.get(key) for key in ("tmdbId", "tvdbId"))
-        and isinstance(entry.get("tags"), list)
-        and any(type(n) is int and n == tag["id"] for n in entry["tags"])
-    )
+        return {"tag": tag_id}
 
 
 async def arr_profile_id(api: Api, wanted: str | int | None) -> int:

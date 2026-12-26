@@ -1097,7 +1097,7 @@ class SonarrDeliveryTests(DeliveryCase):
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
         dl = self.download()
         self.assertEqual((dl.delivery_target, dl.remote_id, dl.created_torrent), ("sonarr", "21", True))
-        self.assertEqual(dl.remote_changes, {"series": True, "seasons": [2]})
+        self.assertEqual(dl.remote_changes, {"tvdbId": TVDB_ID, "series": True, "seasons": [2]})
         self.assert_download_client_untouched()
 
     def test_an_episode_post_monitors_its_season(self) -> None:
@@ -1141,7 +1141,7 @@ class SonarrDeliveryTests(DeliveryCase):
         self.assertEqual(command.body, {"name": "SeriesSearch", "seriesId": held["id"]})
         self.assertTrue(self.download().created_torrent)
         # The series flag was on already; season 2 is all this delivery turned on.
-        self.assertEqual(self.download().remote_changes, {"series": False, "seasons": [2]})
+        self.assertEqual(self.download().remote_changes, {"tvdbId": TVDB_ID, "series": False, "seasons": [2]})
 
     def test_a_series_added_between_the_two_calls_is_a_success_too(self) -> None:
         """Sonarr answers 400 to a series it already has, as Radarr does to a movie."""
@@ -1207,17 +1207,43 @@ class OneEpisodeDeliveryTests(DeliveryCase):
         return len(self.sonarr.sent("POST", "/api/v3/series")) + len(self.seerr.sent("POST", "/api/v1/request"))
 
     def test_an_episode_in_the_stored_season_explains_the_order_once(self) -> None:
-        for deliver, label in ((self.SONARR, "Sonarr"), (self.SEERR, "Seerr")):
+        for deliver, label, season in (
+            (self.SONARR, "Sonarr", "S02E05"), (self.SEERR, "Seerr", "S02E05"), (self.SONARR, "Sonarr", "S02 E05"),
+        ):
             self.setUp()
-            with self.subTest(label=label), mock.patch.object(settings, "_config", config(deliver)):
-                item, ref = self.series("S02E05", raw_text="Some Show")
+            with self.subTest(label=label, season=season), mock.patch.object(settings, "_config", config(deliver)):
+                item, ref = self.series(season, raw_text="Some Show")
                 self.work(ref)
                 self.assertEqual(self.ordered(), 1)
-                note = f"it is one episode (S02E05), and {label} was asked for its whole season"
+                note = f"it is one episode ({season}), and {label} was asked for its whole season"
                 self.assertEqual(self.reasons(item).count(note), 1)
                 item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
                 self.work(ref)
                 self.assertEqual(self.reasons(item).count(note), 1)
+
+    def test_two_episodes_explain_the_order_too(self) -> None:
+        for deliver, label in ((self.SONARR, "Sonarr"), (self.SEERR, "Seerr")):
+            self.setUp()
+            with self.subTest(label=label), mock.patch.object(settings, "_config", config(deliver)):
+                item, ref = self.series("S02", raw_text="Some.Show.S02E05.S02E06.1080p.WEB-DL")
+                self.work(ref)
+                self.assertEqual(self.reasons(item), [
+                    f"it is only episodes S02E05 S02E06, and {label} was asked for the whole season"])
+
+    def test_an_add_whose_answer_and_tag_were_lost_explains_the_order(self) -> None:
+        self.sonarr.instead[("GET", "/api/v3/tag")] = [httpx.ReadTimeout]
+        self.sonarr.lost.add(("POST", "/api/v3/series"))
+        item, ref = self.series("S02", raw_text="Some.Show.S02E05.1080p.WEB-DL")
+        self.work(ref)
+        self.assertFalse(self.download().created_torrent)
+        self.assertEqual(
+            self.reasons(item), ["it is one episode (S02E05), and Sonarr was asked for its whole season"])
+
+    def test_a_season_sonarr_already_fetched_was_not_ordered(self) -> None:
+        self.sonarr.hold()
+        item, ref = self.series("S02", raw_text="Some.Show.S02E05.1080p.WEB-DL")
+        self.work(ref)
+        self.assertEqual((item.status, self.reasons(item)), (ItemStatus.DOWNLOADING, []))
 
     def test_a_season_already_in_the_library_was_not_ordered(self) -> None:
         self.sonarr.hold(files={2: fakes.EPISODES})
@@ -2195,7 +2221,7 @@ class RejectTests(CompletionCase):
         self.delivered(ref)
         result = self.reject()
         self.assertEqual(self.radarr.writes(), [])
-        self.assertIn("Radarr had it before this item did", result.message)
+        self.assertIn("Radarr has it, but nothing shows that this item added it", result.message)
 
     def test_sonarr_stops_monitoring_the_seasons_the_post_named(self) -> None:
         _item, ref = self.series("S02")
@@ -2235,7 +2261,7 @@ class RejectTests(CompletionCase):
         self.assertEqual(self.flags(), before)
         self.assertIn("Sonarr no longer monitors seasons 2 and 3", result.message)
         self.assertEqual(self.sonarr.sent("DELETE"), [])
-        self.assertEqual(dl.remote_changes, {"series": False, "seasons": [2, 3]})
+        self.assertEqual(dl.remote_changes, {"tvdbId": TVDB_ID, "series": False, "seasons": [2, 3]})
 
     def test_a_series_flag_this_delivery_turned_on_goes_off_again(self) -> None:
         self.sonarr.hold(monitored=False, monitored_seasons=(1,))
@@ -2252,7 +2278,7 @@ class RejectTests(CompletionCase):
         self.delivered(ref)
         result = self.reject()
         self.assertEqual(self.sonarr.writes(), [])
-        self.assertIn("Sonarr had it before this item did", result.message)
+        self.assertIn("Sonarr has it, but nothing shows that this item added it", result.message)
 
     def test_approving_again_keeps_what_the_first_hand_over_made(self) -> None:
         """The second hand-over finds the movie monitored and wrote "not this item's"."""
@@ -2387,7 +2413,7 @@ class SeerrRejectTests(CompletionCase):
         self.delivered(ref)
         result = run(actions.reject(1, None))
         self.assertEqual(self.seerr.sent("DELETE"), [])
-        self.assertIn("Seerr had it before this item did", result.message)
+        self.assertIn("Seerr has it, but nothing shows that this item added it", result.message)
 
 
 class BackToTheDownloadClientTests(CompletionCase):

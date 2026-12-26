@@ -30,12 +30,14 @@ from vettarr.models import (
     OP_MANUAL_SEARCH,
     OP_RECHECK,
     OP_REPARSE,
+    ContentCheck,
     Download,
     DownloadStatus,
     ItemStatus,
     MediaItem,
     MediaType,
     TorrentSearch,
+    record_delivery,
 )
 from vettarr.searcher.qbittorrent_client import QBittorrentClient
 from vettarr.searcher.unit3d_client import Unit3dClient
@@ -117,6 +119,82 @@ class SomebodyElsesTests(kt.KeepTryingCase):
         self.assertTrue(self.radarr.movies[11]["monitored"])
         self.assertIn("left", result.message)
         self.assertEqual(self.radarr.sent("PUT"), [])
+
+    def delivered_series(self, **fields) -> tuple[MediaItem, dict]:
+        item = self.approved(media_type=MediaType.SERIES, tmdb_id=SERIES_TMDB_ID, title="Some Show", season="S02", **fields)
+        self.turn()
+        self.assert_settled(item, ItemStatus.DOWNLOADING)
+        self.sonarr.enqueue(501, seriesId=21, seasonNumber=2)
+        return item, self.sonarr.series[21]
+
+    def assert_series_stopped(self, item: MediaItem, series: dict) -> None:
+        result = run(actions.reject(item.id, self.posts))
+        self.assertFalse(series["monitored"], result.message)
+        self.assertFalse(series["seasons"][2]["monitored"])
+        self.assertEqual(self.sonarr.queue, {})
+        self.assertIn("no longer monitors", result.message)
+
+    def test_a_series_sonarr_lists_under_another_tmdb_id_is_stopped(self) -> None:
+        item, series = self.delivered_series()
+        series["tmdbId"] = 9999
+        self.assert_series_stopped(item, series)
+
+    def test_a_reused_series_id_with_no_tmdb_id_stops_nothing(self) -> None:
+        item, series = self.delivered_series()
+        series["tvdbId"] = 70001
+        del series["tmdbId"]
+        result = run(actions.reject(item.id, self.posts))
+        self.assertTrue(series["monitored"] and series["seasons"][2]["monitored"])
+        self.assertEqual(list(self.sonarr.queue), [501])
+        self.assertIn("a different title", result.message)
+        self.assertIn("a different title", self.reasons(item)[-1])
+
+    def test_a_movie_delivered_by_1_6_is_stopped_after_its_match_changed(self) -> None:
+        item = self.approved()
+        self.turn()
+        self.download().remote_changes = None
+        self.store.rows[ContentCheck][item.id].tmdb_id = 604
+        self.radarr.enqueue(501, movieId=11)
+        run(actions.reject(item.id, self.posts))
+        self.assertFalse(self.radarr.movies[11]["monitored"])
+        self.assertEqual(self.radarr.queue, {})
+
+    def test_a_series_delivered_by_1_6_is_stopped_whatever_its_tmdb_id(self) -> None:
+        item, series = self.delivered_series()
+        self.download().remote_changes = {"series": True, "seasons": [2]}
+        series["tmdbId"] = 9999
+        self.assert_series_stopped(item, series)
+
+    def test_a_second_hand_over_keeps_the_id_the_title_was_added_by(self) -> None:
+        for first, then, kept in (
+            ({"tvdbId": 1, "series": True, "seasons": [1]}, {"tvdbId": 1, "series": False, "seasons": [2]},
+             {"tvdbId": 1, "series": True, "seasons": [1, 2]}),
+            ({"series": True, "seasons": [1]}, {"tvdbId": 1, "series": False, "seasons": [2]},
+             {"tvdbId": 1, "series": True, "seasons": [1, 2]}),
+            ({"tmdbId": 1}, None, {"tmdbId": 1}),
+            (None, {"tmdbId": 1}, {"tmdbId": 1}),
+            # Another title under the id a rebuilt library used again: what was done to the first is not done to it.
+            ({"tvdbId": 1, "series": True, "seasons": [1]}, {"tvdbId": 2, "series": False, "seasons": [2]},
+             {"tvdbId": 2, "series": False, "seasons": [2]}),
+        ):
+            with self.subTest(first=first, then=then):
+                dl = Download(media_item_id=1)
+                record_delivery(dl, "sonarr", 21, True, first)
+                record_delivery(dl, "sonarr", 21, then is not None, then)
+                self.assertEqual((dl.created_torrent, dl.remote_changes), (True, kept))
+
+    def test_what_nothing_proves_is_said_in_words_that_fit_both_cases(self) -> None:
+        said = "Radarr has it, but nothing shows that this item added it, so it is left as it is."
+        self.radarr.hold(has_file=False)
+        item = self.approved()
+        self.turn()
+        self.assertEqual(run(actions.reject(item.id, self.posts)).message.count(said), 1)
+        self.setUp()
+        self.radarr.instead[("GET", "/api/v3/tag")] = [httpx.ReadTimeout]
+        self.radarr.lost.add(("POST", self.MOVIES))
+        item = self.approved()
+        self.turn()
+        self.assertEqual(run(actions.reject(item.id, self.posts)).message.count(said), 1)
 
     def test_a_mark_from_before_tags_proves_nothing(self) -> None:
         item = self.approved()
@@ -284,7 +362,7 @@ class SomebodyElsesTests(kt.KeepTryingCase):
         series["monitored"] = series["seasons"][1]["monitored"] = True
         kt.due(item)
         self.turn()
-        self.assertEqual(self.download().remote_changes, {"series": False, "seasons": [2]})
+        self.assertEqual(self.download().remote_changes, {"tvdbId": fakes.TVDB_ID, "series": False, "seasons": [2]})
         run(actions.reject(item.id, self.posts))
         self.assertIs(series["monitored"], True)
 
