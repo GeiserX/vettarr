@@ -25,6 +25,7 @@ from vettarr.checker.gather import title_signals
 from vettarr.checker.policy import APPROVE, REJECT, REVIEW, evaluate
 from vettarr.checker.tmdb_client import TMDBClient
 from vettarr.config.schema import Policy
+from vettarr.config.signals import certification_rank
 
 
 class _Http:
@@ -61,6 +62,35 @@ def decide(signals, media_type="movie", **operator):
         "rules": [{"id": "r", "check": "certification", "on_hit": "reject", **operator}],
     })
     return evaluate(SimpleNamespace(media_type=media_type, created_at=None), signals, policy)
+
+
+class ScaleTests(unittest.TestCase):
+    """Orders taken from each country's rating body or TMDB's own list, mildest first."""
+
+    def test_the_order_of_the_later_scales(self) -> None:
+        for country, ratings in (
+            ("US", ("TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG", "TV-14", "TV-MA")),
+            ("IT", ("T", "6+", "10+", "VM12", "VM14", "VM18")), ("IT", ("T", "6+", "14+", "18+")),
+            ("SE", ("Btl", "7", "11", "15")), ("SE", ("Btl", "Från 7 år", "från 11 år", "FRÅN 15 ÅR")),
+            ("NO", ("A", "6", "9", "12", "15", "18")), ("DK", ("A", "7", "11", "15")),
+            ("FI", ("S", "K-7", "K-12", "K-16", "K-18")), ("FI", ("S", "K7", "K12", "K16", "K18")),
+        ):
+            with self.subTest(country=country, ratings=ratings):
+                ranks = [certification_rank(country, r) for r in ratings]
+                self.assertNotIn(None, ranks)
+                self.assertEqual(ranks, sorted(set(ranks)))
+
+    def test_two_spellings_of_one_rating_are_equal(self) -> None:
+        for country, one, other in (("IT", "VM14", "14+"), ("IT", "vm18", "18+"), ("SE", "Från 15 år", "15"),
+                                    ("FI", "K16", "K-16")):
+            with self.subTest(one=one):
+                self.assertEqual(certification_rank(country, one), certification_rank(country, other))
+                self.assertIsNotNone(certification_rank(country, one))
+                self.assertEqual(decide({"certification": {country: other}}, at_least=f"{country}:{one}").outcome, REJECT)
+
+    def test_a_rating_whose_place_is_not_known_stays_off_the_scale(self) -> None:
+        for country, rating in (("IT", "BA"), ("DK", "F"), ("FI", "KK"), ("NO", "7"), ("US", "VM14")):
+            self.assertIsNone(certification_rank(country, rating), rating)
 
 
 class SeveralRatingsTests(unittest.TestCase):
