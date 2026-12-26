@@ -855,6 +855,8 @@ web:
 
 - Each entry is an origin: `http://` or `https://`, a host name or an IPv4 address, and the port when the address has one. A path, a slash at the end, a `*`, an IPv6 address or anything else is an error at load.
 - Only the origins in the list may show the pages. Name only sites you trust: they could trick a click.
+- An `http://` entry also lets in the `https://` page of the same host. Browsers read the entry that way. An `https://` entry lets in only `https://`.
+- Versions before 1.7 refuse to start on a file with this key. Remove the line before you go back to one. An empty list is not enough.
 - With a list, `X-Frame-Options` is not sent, because it cannot name a site.
 - With a password, the sign-in works in a frame only when the dashboard is on the same site as vettarr, such as two names under one domain. The browser keeps the session cookie from any other site's frame.
 - An instance that runs on environment variables alone has no such list, so no site may show it. Write a `config.yaml` to change that (`config import-env` starts one).

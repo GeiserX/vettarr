@@ -108,6 +108,7 @@
     {% else %}
     <p class="text-muted text-sm">No rule stopped an item in the last {{ days }} days.</p>
     {% endif %}
+    {% if rules.rows|selectattr('gaps')|list %}<p class="text-sm text-muted mt-3">When data was missing, every rule that needed it is counted, even one that is set to let such a title pass.</p>{% endif %}
     {% if rules.quiet %}<p class="text-sm text-muted mt-3">Stopped nothing: {{ rules.quiet|join(', ') }}.</p>{% endif %}
     {% if rules.totals.other %}<p class="text-sm text-muted mt-3">{{ count(rules.totals.other, 'other', '', '') }} more {{ 'was' if rules.totals.other == 1 else 'were' }} held by something other than a rule, such as a possible copy, a doubtful match or a type you always decide.</p>{% endif %}
     {% if rules.cut %}<p class="text-sm text-muted mt-3">Counted from the newest {{ rule_items }} decided items. There are more in this period.</p>{% endif %}

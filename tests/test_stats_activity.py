@@ -670,6 +670,13 @@ class RuleItemsPageTests(ReaderCase, WebCase):
         self.assertIn("Violence (IMDb): severe", page)
         self.assertIn("Needs you", page)
 
+    def test_the_page_says_that_missing_data_counts_for_every_rule_that_needed_it(self) -> None:
+        self.stopped(1)
+        self.assertNotIn("When data was missing", self.get("/stats").text)
+        self.stopped(2, ItemStatus.AWAITING_DATA, policy_outcome="wait", auto_decision=AutoDecision.WAIT,
+                     reasons=[said("missing", "violence"), said("missing", "nudity")])
+        self.assertIn("When data was missing, every rule that needed it is counted", self.get("/stats").text)
+
     def test_a_list_is_paged_and_an_odd_address_is_still_a_page(self) -> None:
         for n in range(1, 6):
             self.stopped(n, days=n)
