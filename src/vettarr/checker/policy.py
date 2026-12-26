@@ -88,6 +88,7 @@ from vettarr.checker.content_rules import IDENTITY_UNCONFIRMED
 from vettarr.config.schema import Condition, Policy, Rule, Scope, TypePolicy
 from vettarr.config.signals import (
     MEDIA_TYPES,
+    RECORD_LISTS,
     RESOLUTIONS,
     SEVERITIES,
     SIGNALS,
@@ -229,7 +230,7 @@ def _lists_a_resolution_in_capitals(rule: Rule, lists: Mapping[str, list[str]]) 
 
 
 #: Fields a condition or a rule got after versions were stored, with what they are when nobody wrote them.
-_ADDED_LATER: dict[str, Any] = {"fallback": None}
+_ADDED_LATER: dict[str, Any] = {"fallback": None, "empty_is_missing": False}
 
 
 def _without_unset(node: Any) -> Any:
@@ -825,6 +826,17 @@ class _RuleStep:
     decided: bool = False
 
 
+def _as_read(rule: Rule, signals: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The snapshot as ``rule`` reads it: with ``empty_is_missing``, a record's empty list is missing data."""
+    if not rule.empty_is_missing:
+        return signals
+    empty = [
+        name for name in RECORD_LISTS
+        if isinstance(value := signals.get(name), list) and not any(folding.fold(v) for v in value)
+    ]
+    return {**signals, **dict.fromkeys(empty, missing("TMDB lists none"))}
+
+
 def _walk_rules(
     rules: Sequence[Rule],
     signals: Mapping[str, Any],
@@ -850,16 +862,17 @@ def _walk_rules(
             steps.append(_RuleStep(rule, False, "", None, not_reached=True))
             continue
         stops = rule.on_hit != APPROVE
-        hit, text, short = _condition(rule, signals, lists, min_votes_default, stops)
+        read = _as_read(rule, signals)
+        hit, text, short = _condition(rule, read, lists, min_votes_default, stops)
         silent = False
         if hit is False and check_silence:
             if not rule.is_group:
-                silence = _silence(rule, _signal(rule.check, signals), lists)
+                silence = _silence(rule, _signal(rule.check, read), lists)
                 if silence is not None:
                     silent, text, short = True, silence, rule
             else:
                 strict_hit, strict_text, strict_short = _condition(
-                    rule, signals, lists, min_votes_default, stops, silence_clears=False,
+                    rule, read, lists, min_votes_default, stops, silence_clears=False,
                 )
                 if strict_hit is None:
                     silent, text, short = True, strict_text, strict_short
@@ -1165,8 +1178,9 @@ def _describe_condition(cond: Condition, lists: Mapping[str, list[str]]) -> str:
 
 def _describe_expects(rule: Rule, lists: Mapping[str, list[str]]) -> str:
     verb = _ON_HIT_VERB.get(rule.on_hit, rule.on_hit)
+    empty = " (an empty list on TMDB is missing data)" if rule.empty_is_missing else ""
     if rule.is_group:
-        return f"{verb} when {_describe_condition(rule, lists)}"
+        return f"{verb} when {_describe_condition(rule, lists)}{empty}"
     sig = SIGNALS[rule.check]
     short_label = False
     if sig.kind in ("certification", "resolution"):
@@ -1174,7 +1188,7 @@ def _describe_expects(rule: Rule, lists: Mapping[str, list[str]]) -> str:
     elif sig.voted and rule.name:
         category = rule.check.split(".", 1)[-1].replace("_", " ")
         short_label = category in rule.name.lower()
-    return f"{verb} {_describe_leaf(rule, lists, include_label=not short_label)}"
+    return f"{verb} {_describe_leaf(rule, lists, include_label=not short_label)}{empty}"
 
 
 def _leaf_list_is_empty(cond: Condition, lists: Mapping[str, list[str]]) -> bool:
@@ -1428,8 +1442,9 @@ def explain(
             ))
             continue
         stops = rule.on_hit != APPROVE
+        read = _as_read(rule, effective_signals)
         found = _describe_found(
-            rule, effective_signals, policy.lists, min_votes_default, hit=step.hit, stops=stops,
+            rule, read, policy.lists, min_votes_default, hit=step.hit, stops=stops,
         ).rstrip(".")
         found = found[:1].upper() + found[1:]
         if step.hit is True:
@@ -1440,7 +1455,7 @@ def explain(
             outcome = MISSING
             verdict = "Not read" if off else "Missing data"
             tone = "muted"
-        elif step.silent or _is_silent_clear(rule, effective_signals, policy.lists, min_votes_default, stops):
+        elif step.silent or _is_silent_clear(rule, read, policy.lists, min_votes_default, stops):
             outcome = SILENT
             verdict = "Did not apply, nothing to read" if rule.on_hit == APPROVE else "Clear, but nothing to read"
             tone = "muted"
@@ -1540,10 +1555,11 @@ def check_title(
     only_the_guide = True
     for step in _walk_rules(rules, signals, policy.lists, min_votes, check_silence=True):
         hit, text = step.hit, step.text
+        read = _as_read(step.rule, signals)
         if hit and step.rule.is_group:
             # `not` turns "nothing was found" into a hit, also when there was nothing to find it in.
             strict, said, _ = _condition(
-                step.rule, signals, policy.lists, min_votes, step.rule.on_hit != APPROVE, silence_clears=False)
+                step.rule, read, policy.lists, min_votes, step.rule.on_hit != APPROVE, silence_clears=False)
             if strict is None:
                 hit, text = None, said
         if hit:
@@ -1553,7 +1569,7 @@ def check_title(
             gaps.append(Reason(MISSING, step.rule.id, text))
             only_the_guide = only_the_guide and all(
                 signals.get(leaf.check) == missing(GUIDE_NOT_ASKED)
-                for leaf in _open_leaves(step.rule, signals, policy.lists, min_votes)
+                for leaf in _open_leaves(step.rule, read, policy.lists, min_votes)
             )
     if found[REJECT]:
         return REFUSED, (*found[REJECT], *found[REVIEW])

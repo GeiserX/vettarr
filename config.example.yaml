@@ -360,6 +360,10 @@ policy:
     #   check: keyword
     #   matches_any: unwanted
     #   on_hit: reject
+    # - id: unwanted-genre
+    #   check: genre
+    #   any_of: [27]
+    #   empty_is_missing: true       # TMDB lists no genre: missing data, not a pass
     # A rule can combine checks with all, any and not, nested as deep as needed:
     # - id: old-and-rough
     #   name: Pre-2000 films with rough content

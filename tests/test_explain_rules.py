@@ -242,6 +242,14 @@ class EveryConditionKindTests(unittest.TestCase):
                 self.assertEqual((rule.outcome, rule.found), (outcome, found))
                 self.assertIn("US:R or above (with no US rating to compare: GB:15, then DE:16)", str(rule))
 
+    def test_an_empty_list_that_is_missing_data_is_said(self) -> None:
+        rule = {"check": "genre", "any_of": [27], "on_hit": "reject"}
+        policy = make_policy({"id": "strict", **rule, "empty_is_missing": True}, {"id": "plain", **rule})
+        strict, plain = pol.explain(make_item(), {"genre": []}, policy, now=NOW).rules
+        self.assertEqual((strict.outcome, plain.outcome), (pol.MISSING, pol.SILENT))
+        self.assertIn("an empty list on TMDB is missing data", strict.expects)
+        self.assertNotIn("empty", plain.expects)
+
     def test_an_empty_list_of_resolutions_is_said(self) -> None:
         policy = make_policy(
             {"id": "res", "check": "resolution", "any_of": "none-yet", "on_hit": "review"}, lists={"none-yet": []})

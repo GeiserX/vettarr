@@ -304,6 +304,43 @@ class CertificationFallbackTests(unittest.TestCase):
                 self.assertEqual(decision.reasons[0].text, text)
 
 
+class EmptyIsMissingTests(unittest.TestCase):
+    """`empty_is_missing`: TMDB listing nothing is no answer for the rule that says so."""
+
+    LISTS = ("genre", "keyword", "cast", "crew", "studio")
+
+    def outcome(self, signals, missing="review", **fields) -> str:
+        block = policy({"id": "r", "on_hit": "reject", **fields}, types={"movie": {"when_data_missing": missing}})
+        return evaluate(movie(), signals, block, now=NOW).outcome
+
+    def test_an_empty_list_is_missing_data_for_that_rule_only(self) -> None:
+        for name in self.LISTS:
+            for empty in ([], [""], [" "]):
+                with self.subTest(name=name, empty=empty):
+                    rule = {"check": name, "any_of": ["Lumo"]}
+                    self.assertEqual(self.outcome({name: empty}, **rule), APPROVE)
+                    self.assertEqual(self.outcome({name: empty}, **rule, empty_is_missing=True), REVIEW)
+                    self.assertEqual(self.outcome({name: empty}, "wait", **rule, empty_is_missing=True), WAIT)
+                    self.assertEqual(self.outcome({name: ["Lumo"]}, **rule, empty_is_missing=True), REJECT)
+                    self.assertEqual(self.outcome({name: ["Farol"]}, **rule, empty_is_missing=True), APPROVE)
+
+    def test_none_of_lacks_its_data_either_way(self) -> None:
+        for extra in ({}, {"empty_is_missing": True}):
+            self.assertEqual(self.outcome({"studio": []}, check="studio", none_of=["Lumo"], **extra), REVIEW)
+
+    def test_it_covers_a_combined_rule_and_its_known_part_still_settles_it(self) -> None:
+        parts = [{"check": "genre", "any_of": [27]}, {"not": {"check": "cast", "any_of": ["Lumo"]}}]
+        self.assertEqual(self.outcome({"genre": [27], "cast": []}, all=parts), REJECT)
+        self.assertEqual(self.outcome({"genre": [27], "cast": []}, all=parts, empty_is_missing=True), REVIEW)
+        self.assertEqual(self.outcome({"genre": [18], "cast": []}, all=parts, empty_is_missing=True), APPROVE)
+
+    def test_the_reason_says_what_is_empty(self) -> None:
+        block = policy({"id": "r", "check": "genre", "any_of": [27], "empty_is_missing": True},
+                       {"id": "other", "check": "genre", "any_of": [27]}, types={"movie": {"when_data_missing": "review"}})
+        decision = evaluate(movie(), {"genre": []}, block, now=NOW)
+        self.assertEqual([(r.kind, r.rule, r.text) for r in decision.reasons], [(MISSING, "r", "genre: TMDB lists none")])
+
+
 class ResolutionAndTimeOperatorTests(unittest.TestCase):
     def test_resolution(self) -> None:
         self.assertTrue(hit({"check": "resolution", "at_least": "1080p"}, "2160p"))

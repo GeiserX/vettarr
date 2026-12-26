@@ -244,6 +244,12 @@
                         {% for value, label in rule_when_missing %}<option value="{{ value }}" {% if rule.when_missing == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
                     </select>
                 </div>
+                {% if rule.check in record_lists %}
+                <label class="inline-flex items-center gap-2 text-sm mt-3" for="rule-{{ i }}-empty_is_missing">
+                    <input type="checkbox" id="rule-{{ i }}-empty_is_missing" name="rule-{{ i }}-empty_is_missing" value="1" {% if rule.empty_is_missing %}checked{% endif %}>
+                    An empty list on TMDB counts as missing data
+                </label>
+                {% endif %}
                 {% set rest = [] %}
                 {% for field, message in e.items() if field != 'id' %}{% set _ = rest.append(message) %}{% endfor %}
                 {{ error(rest|join('; '), 'err-rule-' ~ i) }}

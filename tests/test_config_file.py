@@ -352,6 +352,16 @@ class CertificationFallbackTests(unittest.TestCase):
             self.assertIn(message, str(caught.exception))
 
 
+class EmptyIsMissingTests(unittest.TestCase):
+    def test_it_needs_a_check_on_a_list_of_the_record(self) -> None:
+        text = "policy:\n  rules:\n    - {{id: x, {}, empty_is_missing: true}}\n"
+        for body in ("check: genre, any_of: [27]", "any: [{check: year, at_most: 1950}, {check: crew, any_of: [Lumo]}]"):
+            self.assertTrue(load_text(text.format(body), "c.yaml", {}).policy.rules[0].empty_is_missing)
+        with self.assertRaises(ConfigError) as caught:
+            load_text(text.format("check: country, any_of: [US]"), "c.yaml", {})
+        self.assertIn("empty_is_missing goes with a check on genre, keyword, cast, crew, studio", str(caught.exception))
+
+
 class CombinedRuleTests(unittest.TestCase):
     """A rule that combines checks with all, any and not: its shape, its types, and what cross_check reads."""
 

@@ -58,7 +58,7 @@ class PolicyVersionPinTests(unittest.TestCase):
             block = json.dumps(policy.model_dump(mode="json", by_alias=True), sort_keys=True,
                                separators=(",", ":"), ensure_ascii=False)
             # The fields that came later are not in the hash of a rule that does not use them.
-            for unset in ('"fallback":null,',):
+            for unset in ('"fallback":null,', '"empty_is_missing":false,'):
                 block = block.replace(unset, "")
             return policy_version(policy) != hashlib.sha256(block.encode()).hexdigest()[:12]
 
@@ -79,11 +79,20 @@ class PolicyVersionPinTests(unittest.TestCase):
         def reads(check: str, *words: str) -> bool:
             policy = Policy.model_validate({"lists": {"l": list(words)}, "rules": [{"id": "r", "check": check, "any_of": "l"}]})
             block = json.dumps(policy.model_dump(mode="json", by_alias=True), sort_keys=True,
-                               separators=(",", ":"), ensure_ascii=False).replace('"fallback":null,', "")
+                               separators=(",", ":"), ensure_ascii=False).replace('"fallback":null,', "").replace('"empty_is_missing":false,', "")
             return policy_version(policy) != hashlib.sha256(block.encode()).hexdigest()[:12]
 
         self.assertEqual([reads("resolution", "1080P"), reads("resolution", "1080p", "4k"), reads("keyword", "1080P")],
                          [True, False, False])
+
+    def test_empty_is_missing_counts_only_when_it_is_on(self) -> None:
+        def version(**extra) -> str:
+            return policy_version(Policy.model_validate(
+                {"rules": [{"id": "r", "check": "genre", "any_of": [27], **extra}]}))
+
+        self.assertEqual(version(), "784902476563")
+        self.assertEqual(version(empty_is_missing=False), version())
+        self.assertNotEqual(version(empty_is_missing=True), version())
 
     def test_a_fallback_is_part_of_the_policy_once_written(self) -> None:
         def version(**extra) -> str:

@@ -26,6 +26,7 @@ from vettarr.config.signals import (
     CERTIFICATION_SCALES,
     GROUP_NEEDS,
     MEDIA_TYPES,
+    RECORD_LISTS,
     OPERATORS,
     RESOLUTIONS,
     SCOPE_SIGNALS,
@@ -600,6 +601,10 @@ class Rule(Condition):
     # What the rule's missing data does to the item; unset, the type's
     # when_data_missing says. On a combined rule it covers the whole rule.
     when_missing: Literal["wait", "review", "approve"] | None = None
+    # An empty genre, keyword, cast, crew or studio list is missing data for
+    # this rule, not a list the value is not in. It covers every such check
+    # of a combined rule.
+    empty_is_missing: bool = False
 
     @property
     def media_types(self) -> tuple[str, ...]:
@@ -615,6 +620,8 @@ class Rule(Condition):
         if outside:
             what = self.check if not self.is_group else "this rule"
             raise ValueError(f"{what} applies to {', '.join(shared)}, not {', '.join(outside)}")
+        if self.empty_is_missing and not any(leaf.check in RECORD_LISTS for leaf in self.leaves()):
+            raise ValueError(f"empty_is_missing goes with a check on {', '.join(RECORD_LISTS)}")
         return self
 
 

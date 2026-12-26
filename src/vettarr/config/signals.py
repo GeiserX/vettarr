@@ -144,6 +144,11 @@ GROUP_NEEDS: dict[str, str] = {
 }
 
 
+# The lists of a TMDB record that `empty_is_missing` is about: an empty one is
+# TMDB's silence about the title as often as it is an answer.
+RECORD_LISTS: tuple[str, ...] = ("genre", "keyword", "cast", "crew", "studio")
+
+
 # Rating scales, mildest first, for `certification: {at_least: CC:rating}`.
 # A country not here, or a rating not on its scale, cannot be ordered, and
 # the rule then counts as missing data for that item.

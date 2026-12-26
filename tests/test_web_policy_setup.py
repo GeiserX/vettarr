@@ -801,6 +801,48 @@ class PolicyFallbackTests(PolicyCase):
         self.assertIsNone(self.file().policy.rules[0].fallback)
 
 
+class PolicyEmptyIsMissingTests(PolicyCase):
+    """`empty_is_missing` is a box on the cards it applies to, and a save never loses it."""
+
+    CONFIG = AS_WRITTEN.split("policy:")[0] + """policy:
+  auto_approve: off
+  rules:
+    - {id: horror, check: genre, any_of: [27], empty_is_missing: yes}
+    - {id: old, check: year, at_most: 1950}
+    - id: both
+      empty_is_missing: true
+      any: [{check: cast, any_of: [Lumo]}, {check: crew, any_of: [Lumo]}]
+    - {id: studio, check: studio, any_of: [Lumo], empty_is_missing: false}
+"""
+
+    def setUp(self) -> None:
+        patched = mock.patch.dict(os.environ, AS_WRITTEN_ENV)
+        patched.start()
+        self.addCleanup(patched.stop)
+        super().setUp()
+
+    def test_a_box_that_is_saved_and_kept(self) -> None:
+        page = self.get("/policy").text
+        self.assertIn("checked", tag(page, "rule-0-empty_is_missing"))
+        self.assertNotIn("checked", tag(page, "rule-3-empty_is_missing"))
+        self.assertNotIn('id="rule-1-empty_is_missing"', page)
+        self.assertNotIn("Nothing was saved", self.send().text)
+        self.unchanged()
+        self.send(rule__1__number="1940")
+        self.assertIn("empty_is_missing: yes}", self.path.read_text())
+        self.assertIn("any_of: [Lumo], empty_is_missing: false", self.path.read_text())
+        self.send(rule__3__empty_is_missing="1")
+        self.assertEqual([r.empty_is_missing for r in self.file().policy.rules], [True, False, True, True])
+        data = self.posted()
+        del data["rule-0-empty_is_missing"]
+        self.post("/policy", data=data, headers=HTMX)
+        self.assertEqual([r.empty_is_missing for r in self.file().policy.rules], [False, False, True, True])
+
+    def test_a_check_without_such_a_list_drops_it(self) -> None:
+        self.send(rule__0__check="year", rule__0__operator="at_least", rule__0__number="2000")
+        self.assertFalse(self.file().policy.rules[0].empty_is_missing)
+
+
 class PolicyWhenMissingTests(PolicyCase):
     """A rule's `when_missing` is a select on its card, saved when chosen and left unsaid when not."""
 
