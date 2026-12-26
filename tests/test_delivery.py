@@ -147,8 +147,6 @@ class DeliveryCase(unittest.TestCase):
             mock.patch.object(scheduler, "qbt", self.qbt),
             mock.patch.object(search_service, "qbittorrent", self.qbt),
             mock.patch.object(ingest, "TORRENTS_DIR", self.torrents),
-            mock.patch.dict(scheduler._unanswered, clear=True),
-            mock.patch.dict(scheduler._missing, clear=True),
             mock.patch.dict(retry._down, clear=True),
             mock.patch.object(retry, "uniform", lambda low, _high: low),
         ):
@@ -1686,7 +1684,7 @@ class RadarrCompletionTests(CompletionCase):
         item, ref = self.claimed()
         dl = self.delivered(ref)
         self.radarr.down = httpx.ReadTimeout
-        scheduler._unanswered[dl.id] = scheduler.UNANSWERED_LIMIT - 1
+        dl.unanswered_checks = scheduler.UNANSWERED_LIMIT - 1
         self.poll()
         self.assertEqual(item.status, ItemStatus.ERROR)
         drain()
@@ -1709,14 +1707,14 @@ class RadarrCompletionTests(CompletionCase):
                 status=DownloadStatus.ERROR if i < 3 else DownloadStatus.DOWNLOADING,
             ))
         self.radarr.down = httpx.ConnectError
-        scheduler._unanswered[3] = scheduler.UNANSWERED_LIMIT - 1
+        self.store.all(Download)[-1].unanswered_checks = scheduler.UNANSWERED_LIMIT - 1
         self.poll()
         self.assertEqual(len(self.radarr.calls), 1)
         self.assertEqual([kind for kind, _id, _p in drain()], [events.DELIVERY_FAILED, events.NEEDS_YOU])
         self.radarr.down, self.radarr.accepts = None, "another-key"
         self.poll()
         self.assertEqual(len(self.radarr.calls), 2)
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertFalse(any(d.unanswered_checks for d in self.store.all(Download)))
         self.assertEqual(drain(), [])
 
     def test_an_answer_starts_the_count_again(self) -> None:
@@ -1730,7 +1728,7 @@ class RadarrCompletionTests(CompletionCase):
             self.poll()
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
         self.assertEqual(drain(), [])
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertFalse(any(d.unanswered_checks for d in self.store.all(Download)))
 
     def test_a_target_that_is_down_is_asked_once_a_check_and_after_the_download_client(self) -> None:
         """Each delivered item waited out its own 15 s timeout before any torrent was read."""
@@ -1752,7 +1750,7 @@ class RadarrCompletionTests(CompletionCase):
         self.assertEqual(seen, [0])
         self.assertEqual(len(self.radarr.calls) - asked, 1)
         # Both items were left unanswered, the one that was not asked too.
-        self.assertEqual(sorted(scheduler._unanswered.values()), [1, 1])
+        self.assertEqual([d.unanswered_checks for d in self.store.all(Download) if d.unanswered_checks], [1, 1])
 
     def test_a_rejection_during_the_poll_is_not_reported_as_completed(self) -> None:
         item, ref = self.claimed()
@@ -2099,10 +2097,10 @@ class SeerrCompletionTests(CompletionCase):
         for _ in range(scheduler.UNANSWERED_LIMIT - 1):
             self.poll()
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
-        self.assertEqual(scheduler._unanswered, {dl.id: scheduler.UNANSWERED_LIMIT - 1})
+        self.assertEqual(dl.unanswered_checks, scheduler.UNANSWERED_LIMIT - 1)
         self.seerr.down = None
         self.poll()
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertFalse(any(d.unanswered_checks for d in self.store.all(Download)))
         self.assertEqual(drain(), [])
         self.assertEqual(len(self.seerr.writes()), 1)
         self.posts.after.assert_not_awaited()
@@ -2749,7 +2747,7 @@ class DeliveryMigrationTests(unittest.TestCase):
         cfg = AlembicConfig()
         cfg.set_main_option("script_location", str(_ROOT / "alembic"))
         scripts = ScriptDirectory.from_config(cfg)
-        self.assertEqual(scripts.get_heads(), ["0006_retries_and_named_title"])
+        self.assertEqual(scripts.get_heads(), ["0007_delivery_checks"])
 
 
 if __name__ == "__main__":

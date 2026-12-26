@@ -546,12 +546,12 @@ class BrokenAfterASilenceTests(kt.DownloadClientCase):
         self.turn()
         self.client.down = httpx.ConnectError
         self.poll()
-        self.assertEqual(list(scheduler._unanswered.values()), [1])
+        self.assertEqual(self.download().unanswered_checks, 1)
         self.client.down = None
         with mock.patch.object(scheduler.qbt, "get_torrent_progress", mock.AsyncMock(side_effect=scheduler.BrokenTorrent("it stopped"))):
             self.poll()
         self.assert_settled(item, ItemStatus.ERROR)
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertIsNone(self.download().unanswered_checks)
 
 
 class FinishedAndRemovedTests(kt.DownloadClientCase):

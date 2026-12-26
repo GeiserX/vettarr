@@ -311,6 +311,9 @@ class Download(Base):
         Integer, ForeignKey("torrent_searches.id", ondelete="SET NULL")
     )
 
+    # Consecutive checks of this delivery. NULL starts a fresh count.
+    unanswered_checks: Mapped[int | None] = mapped_column(Integer)
+    missing_checks: Mapped[int | None] = mapped_column(Integer)
     qbittorrent_hash: Mapped[str | None] = mapped_column(String(100))
     #: True only when this item's own add is what put the torrent into
     #: qBittorrent. Rejecting an item deletes the torrent and its files, and
@@ -385,6 +388,7 @@ def record_torrent_origin(download: Download, add_result) -> None:
     tracker paths, the web UI and the bot -- goes through here, so the rule
     lives in one place instead of four.
     """
+    download.unanswered_checks = download.missing_checks = None
     download.qbittorrent_hash = add_result.hash if add_result else None
     download.created_torrent = bool(add_result and add_result.created)
     # The row is the download client's from here on. An item handed to
@@ -425,6 +429,7 @@ def record_delivery(
                 "seasons": sorted({*(before.get("seasons") or []), *((changes or {}).get("seasons") or [])}),
             }
         created = True
+    download.unanswered_checks = download.missing_checks = None
     download.delivery_target = target
     download.remote_id = remote_id
     download.qbittorrent_hash = None

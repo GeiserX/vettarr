@@ -244,7 +244,6 @@ class SourceCase(unittest.TestCase):
             mock.patch.object(search_jobs, "add_direct", self.add_direct),
             mock.patch.object(search_jobs, "search_and_download", self.search_and_download),
             mock.patch.object(scheduler, "qbt", SimpleNamespace(get_torrent_progress=mock.AsyncMock(return_value=None))),
-            mock.patch.dict(scheduler._unanswered, clear=True),
             mock.patch.dict(retry._down, clear=True),
             mock.patch.object(retry, "uniform", lambda low, _high: low),
         ):
@@ -1637,10 +1636,10 @@ class RepeatedFailureTests(HookCase):
             resp = self.send(default_payload("MEDIA_AVAILABLE", request_id=request_id))
             self.assertEqual(resp.json(), {"result": "deferred"})
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
-        self.assertEqual(dict(scheduler._unanswered), {})
+        self.assertIsNone(self.download(item).unanswered_checks)
         # The five-minute check still counts, from the start.
         self.check_downloads()
-        self.assertEqual(list(scheduler._unanswered.values()), [1])
+        self.assertEqual(self.download(item).unanswered_checks, 1)
 
     def test_a_late_decline_seerr_keeps_refusing_is_reported_once(self) -> None:
         self.severe_violence()

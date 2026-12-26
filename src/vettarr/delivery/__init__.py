@@ -2051,7 +2051,10 @@ async def stalled(download: Any, state: RemoteState) -> None:
         live = await session.execute(
             update(Download)
             .where(*same_delivery(download), Download.status == DownloadStatus.DOWNLOADING)
-            .values(status=DownloadStatus.CANCELLED if elsewhere else DownloadStatus.ERROR)
+            .values(
+                status=DownloadStatus.CANCELLED if elsewhere else DownloadStatus.ERROR,
+                unanswered_checks=None, missing_checks=None,
+            )
             .returning(Download.id)
         )
         if live.scalar_one_or_none() is None:

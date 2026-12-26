@@ -8,6 +8,7 @@ answer. It runs on a real PostgreSQL, because the locks are part of the rule.
 
 import asyncio
 import contextlib
+import importlib.util
 import itertools
 import pathlib
 import tempfile
@@ -135,8 +136,6 @@ class OneDeliveryCase(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(search_jobs, "qbittorrent", self.qbt),
             mock.patch.object(search_service, "qbittorrent", self.qbt),
             mock.patch.object(ingest, "TORRENTS_DIR", pathlib.Path(tmp.name)),
-            mock.patch.dict(scheduler._unanswered, clear=True),
-            mock.patch.dict(scheduler._missing, clear=True),
             mock.patch.dict(retry._down, clear=True),
         ):
             stack.enter_context(patcher)
@@ -255,7 +254,7 @@ class LatePollTests(OneDeliveryCase):
 
     async def test_the_silence_of_the_old_entry_does_not_end_the_new_one(self) -> None:
         item_id = await self.put(download=self.movie())
-        scheduler._unanswered[(await self.download(item_id)).id] = scheduler.UNANSWERED_LIMIT - 1
+        await self.set_download(item_id, unanswered_checks=scheduler.UNANSWERED_LIMIT - 1)
         poll = Slow(delivery.DeliveryError("Radarr did not answer in time", unanswered=True))
         with mock.patch.object(delivery, "poll", poll):
             await poll.during(
@@ -773,6 +772,27 @@ class SilentClientTests(OneDeliveryCase):
         for _ in range(checks):
             await scheduler._check_downloads()
 
+    async def poll_after_restart(self) -> None:
+        # A new module has no state from the previous checks.
+        fresh = importlib.util.module_from_spec(scheduler.__spec__)
+        scheduler.__spec__.loader.exec_module(fresh)
+        fresh.async_session, fresh.qbt = self.session, self.qbt
+        await fresh._check_downloads()
+
+    async def test_silence_survives_a_restart(self) -> None:
+        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
+        await self.silent_for(scheduler.UNANSWERED_LIMIT - 1)
+        await self.poll_after_restart()
+        self.assertEqual(await self.statuses(item_id), (S.ERROR, D.ERROR))
+
+    async def test_missing_torrent_survives_a_restart(self) -> None:
+        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        self.qbt.get_torrent_progress.return_value = None
+        await self.silent_for(scheduler.MISSING_LIMIT - 1)
+        await self.poll_after_restart()
+        self.assertEqual(await self.statuses(item_id), (S.ERROR, D.ERROR))
+
     async def test_an_hour_of_silence_is_said_on_the_item(self) -> None:
         item_id = await self.put(download={"qbittorrent_hash": HASH})
         self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
@@ -794,7 +814,7 @@ class SilentClientTests(OneDeliveryCase):
             self.assertEqual(await self.statuses(item_id), (S.DOWNLOADING, D.DOWNLOADING))
             self.qbt.get_torrent_progress.side_effect = None
             await self.silent_for(1)
-            self.assertEqual(scheduler._unanswered, {})
+            self.assertIsNone((await self.download(item_id)).unanswered_checks)
         self.assertEqual(said(), [])
 
     async def test_silence_does_not_count_as_a_missing_torrent(self) -> None:
@@ -957,9 +977,9 @@ class SweepTests(OneDeliveryCase):
                 self.radarr.get = mock.AsyncMock(side_effect=down)
                 await scheduler._check_downloads()
                 self.assertEqual(self.radarr.get.await_count, asks)
-                self.assertEqual(sorted(scheduler._unanswered.values()), [1, 1, 1])
-                scheduler._unanswered.clear()
                 async with self.session() as session:
+                    counts = await session.scalars(select(Download.unanswered_checks).where(Download.status == D.DOWNLOADING))
+                    self.assertEqual(counts.all(), [1, 1, 1])
                     await session.execute(update(Download).values(status=D.COMPLETED))
                     await session.commit()
 
