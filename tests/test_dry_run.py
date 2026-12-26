@@ -888,7 +888,7 @@ class ArrTests(DryDeliveryCase):
         self.poll()
         self.assertEqual(item.status, ItemStatus.COMPLETED)
         self.assertEqual(len(self.radarr.calls), before)
-        self.posts.after.assert_awaited_once_with("download", item.id)
+        self.posts.after.assert_not_awaited()
 
     def test_monitoring_a_movie_radarr_holds_is_not_sent(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
@@ -1087,7 +1087,6 @@ class DownloadClientFlowTests(EnvCase):
         drained = drain()
         self.assertEqual([(i, p["target"], p["action"]) for i, p in would_haves(drained)], [
             (item.id, "download client", "add magnet"),
-            (item.id, "telegram bot", "setMessageReaction"),
         ])
         self.assertEqual(
             [kind for kind, i, _ in drained if i == item.id and kind in (events.DELIVERED, events.COMPLETED)],

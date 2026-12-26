@@ -660,7 +660,7 @@ class DownloadClientPathTests(DeliveryCase):
 
         async def added(_ref):
             item.status = ItemStatus.DOWNLOADING
-            self.store.put(Download(media_item_id=item.id, qbittorrent_hash="abc", status=DownloadStatus.DOWNLOADING))
+            self.store.put(Download(media_item_id=item.id, qbittorrent_hash="abc", post_pending=True, status=DownloadStatus.DOWNLOADING))
             return "downloading"
 
         self.search_and_download.side_effect = added
@@ -2747,7 +2747,7 @@ class DeliveryMigrationTests(unittest.TestCase):
         cfg = AlembicConfig()
         cfg.set_main_option("script_location", str(_ROOT / "alembic"))
         scripts = ScriptDirectory.from_config(cfg)
-        self.assertEqual(scripts.get_heads(), ["0007_delivery_checks"])
+        self.assertEqual(scripts.get_heads(), ["0008_torrent_post"])
 
 
 if __name__ == "__main__":

@@ -399,7 +399,9 @@ class DownloadClientCase(KeepTryingCase):
             *(mock.patch.object(module, "qbittorrent", qbt) for module in (search_jobs, search_service)),
             mock.patch.object(scheduler, "qbt", qbt),
             # What the post waits for has its own tests, and real seconds.
-            mock.patch.object(search_jobs, "_download_confirmed", mock.AsyncMock(return_value=True)),
+            mock.patch.object(search_jobs, "_download_confirmed", mock.AsyncMock(side_effect=lambda item_id: next(
+                d.qbittorrent_hash for d in self.store.all(Download) if d.media_item_id == item_id
+            ))),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

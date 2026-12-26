@@ -389,7 +389,7 @@ class LockOrderTests(OneDeliveryCase):
 class PostTests(OneDeliveryCase):
     async def worked(self, meanwhile) -> int:
         """The worker took a download the client confirms only after ``meanwhile``."""
-        item_id = await self.put(download={"qbittorrent_hash": HASH})
+        item_id = await self.put(download={"qbittorrent_hash": HASH, "post_pending": True})
         healthy = Slow(True)
         with (
             mock.patch.object(delivery, "deliver", mock.AsyncMock(return_value="downloading")),
@@ -772,12 +772,83 @@ class SilentClientTests(OneDeliveryCase):
         for _ in range(checks):
             await scheduler._check_downloads()
 
-    async def poll_after_restart(self) -> None:
+    async def poll_after_restart(self, posts=None) -> None:
         # A new module has no state from the previous checks.
         fresh = importlib.util.module_from_spec(scheduler.__spec__)
         scheduler.__spec__.loader.exec_module(fresh)
         fresh.async_session, fresh.qbt = self.session, self.qbt
-        await fresh._check_downloads()
+        await fresh._check_downloads(posts)
+
+    async def picked(self) -> int:
+        item_id = await self.put(S.PENDING_REVIEW, reviewed_at=None)
+        async with self.session() as session:
+            search = TorrentSearch(media_item_id=item_id, result_count=1, prowlarr_results=[
+                {"title": "Some.Film.2024.1080p", "magnet_url": "magnet:?xt=urn:btih:" + HASH}])
+            session.add(search)
+            await session.commit()
+        with mock.patch.object(search_service, "add_release", return_value=AddOutcome(HASH, True)):
+            self.assertTrue((await actions.grab(item_id, search.id, 0)).ok)
+        return item_id
+
+    async def test_picked_release_frees_post_once_when_seen(self) -> None:
+        item_id = await self.picked()
+        self.qbt.get_torrent_progress.side_effect = [None, 0.2, 1.0]
+        await scheduler._check_downloads(self.posts)
+        self.posts.after.assert_not_awaited()
+        await self.poll_after_restart(self.posts)
+        self.posts.after.assert_awaited_once_with("download", item_id)
+        await self.poll_after_restart(self.posts)
+        self.posts.after.assert_awaited_once_with("download", item_id)
+
+    async def test_late_confirmation_frees_post_even_at_completion(self) -> None:
+        item_id = await self.put(S.APPROVED)
+        ref = await self.ref(item_id)
+        async with self.session() as session:
+            await search_service.record_download(
+                session, item_id, AddOutcome(HASH, True), op=OP_APPROVAL,
+                media_type=MediaType.MOVIE, download_url=None,
+            )
+        self.qbt.confirm_torrent_healthy.return_value = False
+        with mock.patch.object(delivery, "deliver", return_value="downloading"):
+            await search_jobs._process_item(ref, self.posts)
+        self.posts.after.assert_not_awaited()
+        self.qbt.get_torrent_progress.return_value = 1.0
+        await self.poll_after_restart(self.posts)
+        self.posts.after.assert_awaited_once_with("download", item_id)
+        self.assertEqual(await self.statuses(item_id), (S.COMPLETED, D.COMPLETED))
+
+    async def test_first_sighting_after_an_outage_frees_post_once(self) -> None:
+        item_id = await self.picked()
+        self.qbt.get_torrent_progress.side_effect = self.TIMEOUT
+        await self.silent_for(scheduler.UNANSWERED_LIMIT)
+        self.assertEqual(await self.statuses(item_id), (S.ERROR, D.ERROR))
+        self.qbt.get_torrent_progress.side_effect = [1.0]
+        await self.poll_after_restart(self.posts)
+        self.posts.after.assert_awaited_once_with("download", item_id)
+        self.assertEqual(await self.statuses(item_id), (S.COMPLETED, D.COMPLETED))
+
+    async def test_an_old_download_does_not_repeat_the_action_on_upgrade(self) -> None:
+        await self.put(download={"qbittorrent_hash": HASH})
+        await scheduler._check_downloads(self.posts)
+        self.posts.after.assert_not_awaited()
+
+    async def test_only_one_confirmation_takes_the_post(self) -> None:
+        item_id = await self.picked()
+        await asyncio.gather(
+            delivery.release_post(item_id, self.posts, HASH),
+            scheduler._check_downloads(self.posts),
+            delivery.release_post(item_id, self.posts, HASH),
+        )
+        await self.poll_after_restart(self.posts)
+        self.posts.after.assert_awaited_once_with("download", item_id)
+
+    async def test_preview_modes_leave_the_post(self) -> None:
+        for mode in ({"dry_run": True}, {"policy": {"auto_approve": "shadow"}}):
+            with self.subTest(mode=mode), mock.patch.object(settings, "_config", config({"movie": "qbittorrent"}, **mode)):
+                item_id = await self.picked()
+                await delivery.release_post(item_id, self.posts, HASH)
+                await scheduler._check_downloads(self.posts)
+                self.posts.after.assert_not_awaited()
 
     async def test_silence_survives_a_restart(self) -> None:
         item_id = await self.put(download={"qbittorrent_hash": HASH})

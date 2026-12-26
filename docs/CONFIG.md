@@ -150,7 +150,7 @@ A list. Each entry is one place posts come from.
 | `formats` | list of format keys | `[]` = every profile, in file order | |
 | `allowed_senders` | `reviewers` \| `anyone` \| list of user ids | bot `reviewers`, others `anyone` | For a seerr source the ids are Seerr user ids. An abreq source takes `anyone` only: its requesters are usernames. |
 | `direct_adds` | `reviewers` \| `anyone` \| `off` | userbot and bot `reviewers`, seerr and abreq `off` | Whose own torrent (a `.torrent` attachment, a magnet) is downloaded as it is. See [Direct adds](#direct-adds). |
-| `on_download` | `delete` \| `react` \| `none` | `none` | What happens to the post once the item is downloaded: once the download client holds its torrent, or once Radarr, Sonarr or Seerr has taken the title or already has its files. A seerr or abreq source must use `none`. |
+| `on_download` | `delete` \| `react` \| `none` | `none` | What happens to the post when the download client confirms the torrent or Radarr, Sonarr or Seerr has the files. A seerr or abreq source must use `none`. |
 | `on_reject` | `delete` \| `react` \| `none` | `none` | Same, on reject. The web UI and the bot answer a rejection with what was done to the post. |
 | `notify_on_review` | bool | `false` | Push each item held for review to the reviewers. |
 | `poll_minutes` | int ≥ 1 | seerr and abreq `5` | Seerr and AudioBookRequest only: how often the requests are polled besides the webhook. |
@@ -499,7 +499,9 @@ The app hands an item to its target once the policy or a person approves it.
 - **A type that could not be read** is `unknown` and has no entry of its own. A person can still approve such an item. It goes to the download client when at least one type is delivered there. Otherwise it is not delivered and comes back to a person, as a type the map leaves out does.
 - **Picking a release by hand**, from the release list on the item page or in the bot, adds that torrent to the download client. So it works only for a type delivered to `qbittorrent`. For any other target the app refuses and says why.
 
-[`on_download`](#sources) acts on the post when the download client is seen downloading the torrent the app added, and for Radarr, Sonarr and Seerr only when the target has the files. Until then the post stays, with any torrent it carries, because the target can still decline the title or never find a release. It does not act for `none`, nor for a release a person picked by hand.
+[`on_download`](#sources) acts once when the download client confirms the torrent. For a release you pick by hand, the next five-minute check looks for it. The same checks catch a late confirmation, even after a restart. An older version may already have acted on a torrent, so the app leaves those posts alone on upgrade.
+
+For Radarr, Sonarr and Seerr, the post stays until the target has the files. The target can still decline the title or fail to find a release. With `none`, `dry_run` or `auto_approve: shadow`, the app leaves the post alone.
 
 #### Direct adds and linked torrents
 

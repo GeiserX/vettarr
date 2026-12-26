@@ -193,7 +193,7 @@ async def _check(dl: Download, posts, silent: dict[str, Exception], about) -> No
         if target in delivery.REMOTE:
             await _settle(dl, await delivery.poll(dl, about=about), posts)
         else:
-            await _check_torrent(dl)
+            await _check_torrent(dl, posts)
     except retry.HandoverError as exc:
         _note_silence(target, exc, silent)
         await _left_unanswered(dl, exc)
@@ -234,7 +234,7 @@ async def _progress(dl: Download) -> float | None:
         raise retry.failure_of(delivery.LABELS[delivery.QBITTORRENT], exc) from None
 
 
-async def _check_torrent(dl: Download) -> None:
+async def _check_torrent(dl: Download, posts=None) -> None:
     """A torrent in the download client: its progress, its end, or that it will not get there."""
     try:
         progress = await _progress(dl)
@@ -257,6 +257,8 @@ async def _check_torrent(dl: Download) -> None:
             "the item again, because that downloads it again; or reject it",
         ))
         return
+    if dl.post_pending and posts is not None:
+        await delivery.release_post(dl.media_item_id, posts, dl.qbittorrent_hash, download=dl)
     if progress >= 1.0:
         if await _complete(dl):
             log.info("Download complete for item %d", dl.media_item_id)
@@ -336,6 +338,10 @@ async def _recover(posts, live: set[int], silent: dict[str, Exception]) -> None:
             )
             if moved.scalar_one_or_none() is None:
                 continue  # Closing the session rolls back the item update too.
+            if target == delivery.QBITTORRENT and dl.post_pending and posts is not None:
+                # This answer may be the first sight of the torrent and its last.
+                if await delivery._spare(session, dl.media_item_id, dl.qbittorrent_hash, dl):
+                    await delivery._on_download(dl.media_item_id, posts, dl.qbittorrent_hash)
             await session.commit()
         if not state.done:
             continue

@@ -1975,35 +1975,49 @@ async def arrived(download: Any, posts: Any = None) -> None:
     declined or never found, and the post, with whatever torrent it carried,
     is then all there is to fall back on. So it stays until the files exist.
     """
-    await release_post(download.media_item_id, posts)
+    if not dryrun.simulated(download.remote_id):
+        await release_post(download.media_item_id, posts)
 
 
-async def _spare(item_id: int, torrent_hash: str | None = None) -> bool:
-    """Whether what the item came with is not needed any more, now that every wait is over.
+async def _spare(session, item_id: int, torrent_hash: str | None, download: Download | None) -> bool:
+    """Claim a confirmed torrent once, even if the worker and poller saw it together."""
+    item = await session.get(MediaItem, item_id, with_for_update=True)
+    if item is None or torrent_hash is None:
+        return item is not None and item.status == ItemStatus.COMPLETED
+    if item.status not in (ItemStatus.DOWNLOADING, ItemStatus.COMPLETED):
+        return False
+    dl = (await session.execute(
+        select(Download).where(
+            Download.media_item_id == item_id, Download.qbittorrent_hash == torrent_hash,
+            *(same_delivery(download) if download is not None else ()),
+        ).with_for_update()
+    )).scalar_one_or_none()
+    if dl is None or not dl.post_pending or dl.status not in (DownloadStatus.DOWNLOADING, DownloadStatus.COMPLETED):
+        return False
+    dl.post_pending = False
+    return True
 
-    The item is done, or it still downloads the very torrent the client was
-    asked about. A person can reject it, or approve it again, during the wait.
+
+async def release_post(
+    item_id: int, posts: Any, torrent_hash: str | None = None, *, download: Download | None = None,
+) -> None:
+    """Act only while the item still has this torrent or the target has its files.
+
+    Hold the claim through the Telegram call. A stop before the call rolls it
+    back. Deleting the same message or setting the same reaction is idempotent
+    if Telegram got the call just before a stop.
     """
     async with async_session() as session:
-        item = await session.get(MediaItem, item_id)
-        if item is None or torrent_hash is None:
-            return item is not None and item.status == ItemStatus.COMPLETED
-        held = (await session.execute(
-            select(Download.qbittorrent_hash).where(Download.media_item_id == item_id)
-        )).scalar_one_or_none()
-    return item.status in (ItemStatus.DOWNLOADING, ItemStatus.COMPLETED) and held == torrent_hash
+        if not await _spare(session, item_id, torrent_hash, download):
+            return
+        if torrent_hash is None:
+            ingest.forget_torrent(item_id)
+        await _on_download(item_id, posts, torrent_hash)
+        await session.commit()
 
 
-async def release_post(item_id: int, posts: Any, torrent_hash: str | None = None) -> None:
-    """Run the post's ``on_download``, unless the item moved on while its target was asked (``_spare``).
-
-    With no ``torrent_hash`` the target has the files, and the torrent the post carried goes too.
-    """
-    if not await _spare(item_id, torrent_hash):
-        return
-    if torrent_hash is None:
-        ingest.forget_torrent(item_id)
-    if posts is None:
+async def _on_download(item_id: int, posts: Any, torrent_hash: str | None) -> None:
+    if posts is None or dryrun.active() or dryrun.simulated(torrent_hash) or settings.config.policy.auto_approve == "shadow":
         return
     try:
         await posts.after("download", item_id)
