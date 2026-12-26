@@ -792,7 +792,8 @@ The block is outside `policy`, so changing it does not change `policy_version`: 
 
 A book's signals come from a catalogue record, so the record must be the same book. When in doubt, there is no match, and the signals are missing:
 
-- The author must agree, and so must the numbers in both full titles, subtitle included: `Part Two` is not `Part One`, and it is not a title with no number. `2`, `two`, `second` and `II` are one number, in English and Spanish. A Roman numeral counts after a word such as `Volume`, at the end of a title or of a clause, or in capitals of its own. A year counts only when both titles state one.
+- The author must agree. A name made only of words shorter than four letters agrees when the catalogue lists the same whole name, of two words or more.
+- The numbers in both full titles must agree, subtitle included: `Part Two` is not `Part One`, and it is not a title with no number. `2`, `two`, `second` and `II` are one number, in English and Spanish. A Roman numeral counts after a word such as `Volume`, at the end of a title or of a clause, or in capitals of its own. A year counts only when both titles state one.
 - When both titles have a subtitle, the subtitles must agree: `X: The Red Dawn` is not `X: The Black Night`.
 - A bracket that only one title has makes it another book: `(Study Guide)`, `(Graphic Novel)`. The exceptions are a number, which the rule above reads, an edition, and words the other title has as its subtitle.
 - The exact title comes first. Next comes the exact title without its edition, or one side of `Título = Title`, which states one title in two languages. `X / Another book` is two books, so it is not `X`. Last comes a similar title, and only when no other similar title is left.

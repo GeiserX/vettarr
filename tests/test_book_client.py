@@ -344,6 +344,17 @@ class MatchTests(unittest.TestCase):
 
 
 class AuthorTests(unittest.TestCase):
+    def test_a_name_of_short_words_agrees_only_when_it_is_the_whole_name(self) -> None:
+        for asked, listed, same in (
+            ("Bo Li", "Bo Li", True), ("Bó Li", "BO LI", True), ("Ana Paz", "Ana Paz", True), ("Li Bo An", "Li Bo An", True),
+            ("Li", "Li", False), ("Li", "Bo Li", False), ("Bo Li", "Li", False), ("Bo Li", "Bo Li An", False),
+            ("Bo Li", "Bai Li", False), ("Bo Li", "B. Li", False), ("J. K.", "J. K.", False),
+        ):
+            with self.subTest(asked=asked, listed=listed):
+                records = [BookRecord(title="Dune", authors=["Marcus Vance", listed])]
+                match = best_match(records, BookQuery(raw="x", title="Dune", author=asked))
+                self.assertEqual(match is not None, same)
+
     def test_who_is_the_same_author(self) -> None:
         for asked, listed, same in (
             ("Vance", "Marcus Vance", True), ("J. Vance", "Jane Vance", True), ("J. K. Vance", "Jane Vance", True),
