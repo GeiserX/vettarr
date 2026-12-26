@@ -80,7 +80,7 @@ Secrets stay in the environment: any value in the file can be `${VAR}`, read at 
 
 ### Rules for Seerr requests
 
-This is a whole `data/config.yaml`. Everybody's requests are checked. The two kids' accounts get stricter rules: a film rated PG-13 or a series rated TV-14 waits for you, and one rated R, TV-MA or higher is declined. For the kids, a title with no US rating waits for you too; for everybody else it is approved.
+This is a whole `data/config.yaml`. Everybody's requests are checked. The two kids' accounts get stricter rules: a film rated PG-13 or a series rated TV-14 waits for you, and one rated R, TV-MA or higher is declined. A title with no US rating waits for you, whoever asks: nothing says it is not NC-17.
 
 ```yaml
 sources:

@@ -38,7 +38,7 @@ from vettarr.checker.policy import OUTCOMES, Impact, preview_impact
 from vettarr.config import loader, schema
 from vettarr.config.loader import ConfigError
 from vettarr.config.schema import Config, Rule, TypePolicy
-from vettarr.config.signals import MEDIA_TYPES, OPERATORS, RESOLUTIONS, SEVERITIES, SIGNALS, canonical
+from vettarr.config.signals import MEDIA_TYPES, OPERATORS, RECORD_LISTS, RESOLUTIONS, SEVERITIES, SIGNALS, canonical
 from vettarr.config.writer import ConfigReadOnly
 from vettarr.web import configfile
 from vettarr.web.ui import is_htmx, templates, toast
@@ -98,8 +98,8 @@ def _blank_rule(rule_id: str, check: str = DEFAULT_SIGNAL, operator: str | None 
     return {
         "id": rule_id, "name": "", "check": check, "operator": operator or SIGNALS[check].operators[0],
         "severity": "severe", "number": "", "low": "", "high": "", "flag": "true", "list": "", "words": "",
-        "cert": "", "resolution": RESOLUTIONS[0], "from": "", "to": "", "types": [], "on_hit": "review",
-        "when_missing": "", "min_votes": "", "split": "", "errors": {},
+        "cert": "", "fallback": "", "resolution": RESOLUTIONS[0], "from": "", "to": "", "types": [], "on_hit": "review",
+        "when_missing": "", "empty_is_missing": False, "min_votes": "", "split": "", "errors": {},
     }
 
 
@@ -128,7 +128,7 @@ def _rule_form(rule: Rule, raw: dict[str, Any]) -> dict[str, Any]:
     form = _blank_rule(str(raw.get("id") or rule.id), rule.check, operator)
     form.update(
         name=str(raw.get("name") or rule.name or ""), types=list(rule.types), on_hit=rule.on_hit,
-        when_missing=rule.when_missing or "",
+        when_missing=rule.when_missing or "", empty_is_missing=rule.empty_is_missing,
         min_votes="" if rule.min_votes is None else str(rule.min_votes),
         split="" if rule.split_vote is None else f"{rule.split_vote * 100:g}",
     )
@@ -139,6 +139,8 @@ def _rule_form(rule: Rule, raw: dict[str, Any]) -> dict[str, Any]:
         form["flag"] = "true" if value else "false"
     elif operator in ("at_least", "at_most"):
         form[_single(signal.kind)] = str(value)
+        written = raw.get("fallback")
+        form["fallback"] = ", ".join(str(v) for v in (written if isinstance(written, list) else rule.fallback or ()))
     elif isinstance(value, str):
         form["list"] = value
     else:
@@ -190,7 +192,7 @@ def read_form(data: FormData) -> dict[str, Any]:
         signal = SIGNALS[check]
         operator = text(f"rule-{i}-operator")
         rule = _blank_rule(text(f"rule-{i}-id"), check, operator if operator in signal.operators else None)
-        for name in ("name", "number", "low", "high", "list", "cert", "from", "to", "min_votes", "split"):
+        for name in ("name", "number", "low", "high", "list", "cert", "fallback", "from", "to", "min_votes", "split"):
             rule[name] = text(f"rule-{i}-{name}")
         for name in ("severity", "resolution"):
             # Not on the form while the rule checked something else: the default stands.
@@ -198,6 +200,7 @@ def read_form(data: FormData) -> dict[str, Any]:
         rule["flag"] = text(f"rule-{i}-flag") or "true"
         rule["on_hit"] = text(f"rule-{i}-on_hit") or "review"
         rule["when_missing"] = text(f"rule-{i}-when_missing")
+        rule["empty_is_missing"] = bool(data.get(f"rule-{i}-empty_is_missing"))
         rule["words"] = str(data.get(f"rule-{i}-words") or "")
         rule["types"] = [t for t in data.getlist(f"rule-{i}-types") if t in signal.types]
         rules.append(rule)
@@ -320,6 +323,11 @@ def _rule_yaml(rule: dict[str, Any], old: dict[str, Any], shown: dict[str, Any] 
     # The file may name a signal by where it comes from (tmdb.keyword); that name stays.
     out["check"] = old["check"] if kept("check", "check") else rule["check"]
     out[operator] = _value(rule, old[operator] if kept(operator, "check", "operator") else None, shown)
+    if signal.kind == "certification" and operator == "at_least":
+        same = kept("fallback", "fallback", "check", "operator")
+        if rule["fallback"] or same:
+            typed = "\n".join(rule["fallback"].split(","))
+            out["fallback"] = old["fallback"] if same else _words(typed, old.get("fallback"))
     if signal.voted and rule["split"]:
         share = configfile.number(rule["split"])
         out["split_vote"] = (
@@ -331,6 +339,11 @@ def _rule_yaml(rule: dict[str, Any], old: dict[str, Any], shown: dict[str, Any] 
         out["min_votes"] = old["min_votes"] if kept("min_votes", "min_votes") else configfile.number(rule["min_votes"])
     if rule["on_hit"] != "review" or "on_hit" in old:
         out["on_hit"] = old["on_hit"] if kept("on_hit", "on_hit") else rule["on_hit"]
+    if rule["check"] in RECORD_LISTS:
+        if kept("empty_is_missing", "empty_is_missing"):
+            out["empty_is_missing"] = old["empty_is_missing"]
+        elif rule["empty_is_missing"]:
+            out["empty_is_missing"] = True
     if rule["when_missing"] or kept("when_missing", "when_missing"):
         out["when_missing"] = old["when_missing"] if kept("when_missing", "when_missing") else rule["when_missing"]
     return out
@@ -475,7 +488,7 @@ def _context(
         "scopes": _scopes(state),
         "warnings": _warnings(config) if config is not None else [],
         "auto_approve_options": AUTO_APPROVE, "modes": MODES, "when_missing": WHEN_MISSING,
-        "rule_when_missing": RULE_WHEN_MISSING,
+        "rule_when_missing": RULE_WHEN_MISSING, "record_lists": RECORD_LISTS,
         "operator_words": OPERATOR_WORDS, "on_hit": ON_HIT, "mark": MARK, "signals": SIGNALS,
         "groups": [(label, [s.name for s in SIGNALS.values() if s.group == group]) for group, label in GROUPS],
         "severities": SEVERITIES, "resolutions": RESOLUTIONS, "media_types": MEDIA_TYPES, "outcomes": OUTCOMES,

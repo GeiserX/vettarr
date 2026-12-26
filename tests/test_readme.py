@@ -45,7 +45,9 @@ class SeerrRulesTests(unittest.TestCase):
     def test_everybody_else_has_only_the_rule_for_everybody(self) -> None:
         self.assertEqual(self.outcome("movie", "R", ADULT), APPROVE)
         self.assertEqual(self.outcome("movie", "NC-17", ADULT), REJECT)
-        self.assertEqual(self.outcome("movie", None, ADULT), APPROVE)
+        # Nobody rated it, so nothing says it is not NC-17: a person is asked, as for the kids.
+        self.assertEqual(self.outcome("movie", None, ADULT), REVIEW)
+        self.assertEqual(self.outcome("series", None, ADULT), REVIEW)
 
     def test_the_library_check_it_shows_has_its_scope(self) -> None:
         self.assertIn("library-check --scope kids", (ROOT / "README.md").read_text())

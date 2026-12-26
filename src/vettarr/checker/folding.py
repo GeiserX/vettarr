@@ -76,6 +76,17 @@ def by_script(folded: str) -> dict[str, str]:
     return {**parts, "LATIN": latin} if latin else parts
 
 
+# Written without spaces between words. Japanese and Chinese are both "CJK" here.
+_NO_SPACES = {"CJK", "THAI", "LAO", "KHMER", "MYANMAR"}
+
+
+def holds_title(longer: str, title: str) -> bool:
+    """Whether one normalised title stands inside another as whole words, or as is in a script without spaces."""
+    if _NO_SPACES & set(by_script(title)):
+        return title.replace(" ", "") in longer.replace(" ", "")
+    return f" {title} " in f" {longer} "
+
+
 def only_scripts_of(folded: str, others: list[str], *, keep_latin: bool = False) -> str:
     """A folded title without its words in a script none of the others has: nothing there can agree or disagree."""
     def written(c: str) -> bool:  # A vowel sign goes with its letter. A number belongs to no script.
