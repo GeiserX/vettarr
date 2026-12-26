@@ -441,3 +441,5 @@ web:
   #   # or, behind a proxy that signs users in:
   #   # trusted_header: Remote-User
   # base_url: https://vettarr.example
+  # A dashboard that shows these pages in a frame. Without this line no site can:
+  # frame_ancestors: ["https://dashboard.example"]

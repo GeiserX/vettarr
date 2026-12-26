@@ -23,6 +23,9 @@ every route and both static mounts. In order, it:
    ``/photos`` included, and tells the browser not to keep what it serves
    there, so Back after signing out shows nothing.
 
+``FrameMiddleware`` is around all of that, and tells the browser on every
+answer which sites may show it in a frame.
+
 Which path a request is for is read from ``scope["path"]``, the one the
 router uses. ``request.url`` is built from the ``Host`` header, which is the
 client's to write.
@@ -48,7 +51,7 @@ import math
 import os
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -407,6 +410,37 @@ class GateMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_private)
+
+
+class FrameMiddleware:
+    """Says on every answer which sites may show it in a frame: none, or those of ``web.frame_ancestors``.
+
+    A page in another site's frame can be laid under that site's own, so a
+    click meant for one lands on the other. The request then comes from this
+    site's page, and ``cross_origin`` has nothing to refuse. It goes around
+    the whole app: Starlette answers an error nobody caught outside every
+    middleware that is added to it.
+    """
+
+    def __init__(self, app: ASGIApp, ancestors: Sequence[str] = ()) -> None:
+        self.app = app
+        self.headers = {"Content-Security-Policy": "frame-ancestors " + (" ".join(ancestors) or "'none'")}
+        if not ancestors:
+            # For a browser that does not read the line above. It cannot name a site, so a list goes without it.
+            self.headers["X-Frame-Options"] = "DENY"
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_framed(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                MutableHeaders(scope=message).update(self.headers)
+            await send(message)
+
+        await self.app(scope, receive, send_framed)
 
 
 def login_url(back: str | None) -> str:
