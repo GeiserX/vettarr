@@ -719,6 +719,16 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(result.reasons[0], IDENTITY_UNCONFIRMED)
         self.assertIn("2 records", result.reasons[1])
 
+    def test_two_records_of_the_title_in_the_posts_year_go_to_a_person(self) -> None:
+        """The year agreed, so the first of the two was approved with its own ratings, whichever was meant."""
+        found = {"title": "Lumo", "original_title": "Lumo", "year": 2015}
+        result = decide(post_title="Lumo", post_year=2015, tmdb=tmdb(**found, exact_title_hits=2))
+        self.assertEqual(result.decision, REVIEW)
+        self.assertEqual(result.reasons[0], IDENTITY_UNCONFIRMED)
+        self.assertIn("the post says 2015, and TMDB returned 2 records called 'Lumo' that fit it", result.reasons[1])
+        for hits in (0, 1):
+            self.assertTrue(decide(post_title="Lumo", post_year=2015, tmdb=tmdb(**found, exact_title_hits=hits)).approved)
+
     def test_two_series_of_the_same_name_are_ambiguous(self) -> None:
         """Nearly half the series posts carry no year, and Shameless is two
         different shows."""

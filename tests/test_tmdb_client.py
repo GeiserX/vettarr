@@ -216,6 +216,52 @@ class ExactTitleHitTests(unittest.TestCase):
         self.assertEqual(result.exact_title_hits, 2)
 
 
+def _found(tmdb_id, title, year, votes=0, original=None):
+    return {"id": tmdb_id, "title": title, "original_title": original or title, "vote_count": votes,
+            "release_date": f"{year}-05-01" if year else ""}
+
+
+class PickTests(unittest.TestCase):
+    """Which of TMDB's results a post means, and when nothing tells two of them apart."""
+
+    CASES = (
+        ("a sequel is the more popular", 2000, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 2000)], (2, 1)),
+        ("a remake of another year", 1977, [_found(1, "Lumo", 2018, 900), _found(2, "Lumo", 1977, 800)], (2, 1)),
+        ("the same year beats a year away", 2015, [_found(1, "Lumo", 2016, 900), _found(2, "Lumo", 2015, 5)], (2, 1)),
+        ("a year away is the only one", 2015, [_found(1, "Lumo Two", 2015), _found(2, "Lumo", 2014)], (2, 1)),
+        ("an exact original title", 2015, [_found(1, "Lumos", 2015), _found(2, "Farol", 2015, original="Lúmo")], (2, 1)),
+        ("one record listed twice", 2015, [_found(1, "Lumo", 2015), _found(1, "Lumo", 2015)], (1, 1)),
+        ("a known film and two nobody saw", 2015,
+         [_found(1, "Lumo", 2015, 2), _found(2, "Lumo", 2015, 100), _found(3, "Lumo", 2015, 9)], (2, 1)),
+        ("two known films", 2015, [_found(1, "Lumo", 2015, 5000), _found(2, "Lumo", 2015, 10)], (1, 2)),
+        ("two new films, no votes yet", 2015, [_found(1, "Lumo", 2015, 3), _found(2, "Lumo", 2015)], (1, 2)),
+        ("one with some votes is not known", 2015, [_found(1, "Lumo", 2015, 99), _found(2, "Lumo", 2015)], (1, 2)),
+        ("one on each side of the year", 2015, [_found(1, "Lumo", 2014), _found(2, "Lumo", 2016)], (1, 2)),
+        ("no exact title is TMDB's first", 2015, [_found(1, "Lumos", 2015), _found(2, "Lumo Two", 2015)], (1, 0)),
+        ("an exact title of a far year is no match", 2015, [_found(1, "Lumos", 2015), _found(2, "Lumo", 1990)], (1, 0)),
+        ("an exact title with no date", 2015, [_found(1, "Lumos", 2015), _found(2, "Lumo", None)], (1, 0)),
+        ("no year, one exact title", None, [_found(1, "Lumo II", 2000, 900), _found(2, "Lumo", 1990)], (2, 1)),
+        ("no year, two of them, one known", None, [_found(1, "Lumo", 2018, 900), _found(2, "Lumo", 1977)], (1, 2)),
+    )
+
+    def test_the_record_a_post_means(self) -> None:
+        for kind in (MediaType.MOVIE, MediaType.SERIES):
+            for name, year, results, expected in self.CASES:
+                if kind == MediaType.SERIES:
+                    results = [{"id": r["id"], "name": r["title"], "original_name": r["original_title"],
+                                "vote_count": r["vote_count"], "first_air_date": r["release_date"]} for r in results]
+                for payloads, modes in (([results], (MATCH_WITH_YEAR, MATCH_NO_YEAR)), ([[], results], (MATCH_YEAR_DROPPED,))):
+                    if year is None and len(payloads) == 2:
+                        continue
+                    with self.subTest(name, kind=kind, modes=modes):
+                        client = TMDBClient()
+                        client._client = _FakeHttp([{"results": p} for p in payloads])
+                        search = client._search_tv if kind == MediaType.SERIES else client._search_movie
+                        tmdb_id, mode, hits = asyncio.run(search("Lumo", year))
+                        self.assertEqual((tmdb_id, hits), expected)
+                        self.assertIn(mode, modes)
+
+
 class MatchYearTests(unittest.TestCase):
     def test_a_release_date_becomes_a_year(self) -> None:
         from vettarr.checker.tmdb_client import _year_of
