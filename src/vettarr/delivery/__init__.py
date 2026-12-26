@@ -819,8 +819,14 @@ async def _deliver_remote(item: Any, target: str, config: Config) -> str:
     notes = [overruled] if overruled else []
     if too_much:
         notes.append(f"sent on a person's approval: {too_much}")
-    elif row is not None and (episode := episode_of(row)):
-        notes.append(f"it is one episode ({episode}), and {label} was asked for its whole season")
+    elif (
+        row is not None and _type_name(row.media_type) == "series" and target in (SONARR, SEERR)
+        and not handed.in_library and (handed.created or handed.asked_again)
+    ):
+        # Older items can keep the episode in the season field alone.
+        episode = episode_of(row) or (row.season or "").upper()
+        if re.fullmatch(r"S\d{1,2}E\d{1,3}", episode):
+            notes.append(f"it is one episode ({episode}), and {label} was asked for its whole season")
     own = own_torrent_of(row, item, config)
     if own:
         notes.append(f"delivered by title: {label} picks its own release, not the {own}")

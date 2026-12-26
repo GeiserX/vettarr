@@ -1209,6 +1209,26 @@ class OneEpisodeDeliveryTests(DeliveryCase):
     def ordered(self) -> int:
         return len(self.sonarr.sent("POST", "/api/v3/series")) + len(self.seerr.sent("POST", "/api/v1/request"))
 
+    def test_an_episode_in_the_stored_season_explains_the_order_once(self) -> None:
+        for deliver, label in ((self.SONARR, "Sonarr"), (self.SEERR, "Seerr")):
+            self.setUp()
+            with self.subTest(label=label), mock.patch.object(settings, "_config", config(deliver)):
+                item, ref = self.series("S02E05", raw_text="Some Show")
+                self.work(ref)
+                self.assertEqual(self.ordered(), 1)
+                note = f"it is one episode (S02E05), and {label} was asked for its whole season"
+                self.assertEqual(self.reasons(item).count(note), 1)
+                item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+                self.work(ref)
+                self.assertEqual(self.reasons(item).count(note), 1)
+
+    def test_a_season_already_in_the_library_was_not_ordered(self) -> None:
+        self.sonarr.hold(files={2: fakes.EPISODES})
+        item, ref = self.series("S02", raw_text="Some.Show.S02E05.1080p")
+        self.work(ref)
+        self.assertEqual(self.ordered(), 0)
+        self.assertEqual(self.reasons(item), ["already in the library (Sonarr)"])
+
     def test_the_policy_s_own_approval_orders_nothing(self) -> None:
         for deliver in (self.SONARR, self.SEERR):
             for post in (self.POST, "Some.Show.2024.03.15.1080p.WEB-DL.x264-GRP"):
