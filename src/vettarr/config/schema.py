@@ -642,9 +642,7 @@ def _check_value(kind: str, op: str, value: Any) -> Any:
                 raise ValueError(f"severity is one of {', '.join(SEVERITIES)}")
             return word
         if kind == "resolution":
-            if str(value) not in RESOLUTIONS:
-                raise ValueError(f"resolution is one of {', '.join(RESOLUTIONS)}")
-            return str(value)
+            return _resolution(value)
         if kind == "certification":
             return _certification(value)
         return _number(value)
@@ -656,9 +654,7 @@ def _check_value(kind: str, op: str, value: Any) -> Any:
     if kind == "certification":
         return [_certification(v) for v in value]
     if kind == "resolution":
-        for v in value:
-            if str(v) not in RESOLUTIONS:
-                raise ValueError(f"resolution is one of {', '.join(RESOLUTIONS)}")
+        return [_resolution(v) for v in value]
     return value
 
 
@@ -666,6 +662,13 @@ def _number(value: Any) -> float | int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("expected a number")
     return value
+
+
+def _resolution(value: Any) -> str:
+    word = str(value).lower()
+    if word not in RESOLUTIONS:
+        raise ValueError(f"resolution is one of {', '.join(RESOLUTIONS)}")
+    return word
 
 
 def _certification(value: Any) -> str:
@@ -1044,7 +1047,7 @@ def _never_matches(who: str, loc: Loc, leaf: Condition, lists: dict[str, list[st
     out: list[tuple[Loc, str]] = []
     for n, value in enumerate(lists.get(leaf.value, [])):
         at = ("policy", "lists", leaf.value, n)
-        if kind == "resolution" and value not in RESOLUTIONS:
+        if kind == "resolution" and str(value).strip().lower() not in RESOLUTIONS:
             out.append((at, f"{who} reads this as a resolution, and it can never match; "
                         f"write one of {', '.join(RESOLUTIONS)}"))
         elif kind == "certification" and not re.match(r"\s*[A-Za-z]{2}\s*:\s*\S", value):

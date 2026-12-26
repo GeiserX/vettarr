@@ -75,6 +75,16 @@ class PolicyVersionPinTests(unittest.TestCase):
                 self.assertEqual(moved(**case), expected)
 
 
+    def test_only_a_list_of_resolutions_in_capitals_moves_it(self) -> None:
+        def reads(check: str, *words: str) -> bool:
+            policy = Policy.model_validate({"lists": {"l": list(words)}, "rules": [{"id": "r", "check": check, "any_of": "l"}]})
+            block = json.dumps(policy.model_dump(mode="json", by_alias=True), sort_keys=True,
+                               separators=(",", ":"), ensure_ascii=False).replace('"fallback":null,', "")
+            return policy_version(policy) != hashlib.sha256(block.encode()).hexdigest()[:12]
+
+        self.assertEqual([reads("resolution", "1080P"), reads("resolution", "1080p", "4k"), reads("keyword", "1080P")],
+                         [True, False, False])
+
     def test_a_fallback_is_part_of_the_policy_once_written(self) -> None:
         def version(**extra) -> str:
             return policy_version(Policy.model_validate(

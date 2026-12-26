@@ -60,8 +60,8 @@ class NeverMatchesTests(unittest.TestCase):
             lists: {sizes: ['1080P', '1080p', '4k']}
             rules: [{id: a, all: [{check: resolution, none_of: sizes}]}]
         """)
-        self.assertEqual(set(found), {("policy", "lists", "sizes", 0), ("policy", "lists", "sizes", 2)})
-        self.assertIn("1080p", found["policy", "lists", "sizes", 0])
+        self.assertEqual(set(found), {("policy", "lists", "sizes", 2)}, "1080P is 1080p")
+        self.assertIn("1080p", found["policy", "lists", "sizes", 2])
 
     def test_a_list_of_words_is_left_alone(self) -> None:
         self.assertEqual(said("""

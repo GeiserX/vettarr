@@ -219,6 +219,15 @@ def _waits_for_a_rating(rule: Rule) -> bool:
     )
 
 
+def _lists_a_resolution_in_capitals(rule: Rule, lists: Mapping[str, list[str]]) -> bool:
+    """A named list with ``1080P`` in it matched nothing up to version 1.6."""
+    return any(
+        SIGNALS[leaf.check].kind == "resolution" and leaf.operator in ("any_of", "none_of") and isinstance(leaf.value, str)
+        and any(v not in RESOLUTIONS and v.strip().lower() in RESOLUTIONS for v in map(str, lists.get(leaf.value, ())))
+        for leaf in rule.leaves()
+    )
+
+
 #: Fields a condition or a rule got after versions were stored, with what they are when nobody wrote them.
 _ADDED_LATER: dict[str, Any] = {"fallback": None}
 
@@ -238,8 +247,14 @@ def policy_version(policy: Policy) -> str:
     its own: what it decided before was not decided by this policy.
     """
     dumped = _without_unset(policy.model_dump(mode="json", by_alias=True))
-    if any(map(_waits_for_a_rating, [*policy.rules, *(rule for scope in policy.scopes for rule in scope.rules)])):
-        dumped["_reads"] = ["no age rating is missing data"]
+    rules = [*policy.rules, *(rule for scope in policy.scopes for rule in scope.rules)]
+    changed: list[str] = []
+    if any(map(_waits_for_a_rating, rules)):
+        changed.append("no age rating is missing data")
+    if any(_lists_a_resolution_in_capitals(rule, policy.lists) for rule in rules):
+        changed.append("1080P is 1080p")
+    if changed:
+        dumped["_reads"] = changed
     blob = json.dumps(dumped, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
@@ -535,7 +550,7 @@ def _check_resolution(rule: Condition, value: Any, lists: Mapping[str, list[str]
     if op in ("at_least", "at_most"):
         rank, line = _RESOLUTION_RANK[value], _RESOLUTION_RANK[rule.value]
         return (rank >= line if op == "at_least" else rank <= line), f"resolution: {value}"
-    listed = {str(v) for v in _words(rule.value, lists)}
+    listed = {str(v).strip().lower() for v in _words(rule.value, lists)}
     if not listed:
         return False, ""
     inside = value in listed

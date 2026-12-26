@@ -312,6 +312,16 @@ class ResolutionAndTimeOperatorTests(unittest.TestCase):
         self.assertTrue(hit({"check": "resolution", "none_of": ["2160p"]}, "1080p"))
         self.assertIsNone(hit({"check": "resolution", "at_least": "720p"}, {"missing": "x"}))
 
+    def test_a_resolution_is_read_in_any_case(self) -> None:
+        """A named list with 1080P in it never matched, so the rule let every such release through."""
+        for value, listed in (("1080p", ["1080P"]), ("2160p", ["720p", "2160P"])):
+            with self.subTest(listed=listed):
+                self.assertTrue(hit({"check": "resolution", "any_of": "sizes"}, value, {"sizes": listed}))
+                self.assertFalse(hit({"check": "resolution", "none_of": "sizes"}, value, {"sizes": listed}))
+                self.assertTrue(hit({"check": "resolution", "any_of": listed}, value))
+        self.assertTrue(hit({"check": "resolution", "at_least": "1080P"}, "2160p"))
+        self.assertFalse(hit({"check": "resolution", "any_of": "sizes"}, "720p", {"sizes": ["1080P"]}))
+
     def test_a_time_window_may_cross_midnight(self) -> None:
         night = {"check": "time_window", "between": ["23:00", "06:00"]}
         self.assertTrue(hit(night, "23:30"))
