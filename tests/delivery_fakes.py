@@ -114,11 +114,20 @@ class ArrQueue(FakeServer):
     def __init__(self) -> None:
         super().__init__()
         self.queue: dict[int, dict[str, Any]] = {}
+        self.tags: dict[int, str] = {}
 
     def enqueue(self, row_id: int, **fields: Any) -> None:
         self.queue[row_id] = {"id": row_id, "status": "downloading", "downloadId": f"DL{row_id}", **fields}
 
-    def queue_route(self, method, path, params) -> httpx.Response | None:
+    def arr_route(self, method, path, params, body) -> httpx.Response | None:
+        if (method, path) == ("GET", "/api/v3/tag"):
+            return _json(200, [{"id": i, "label": label} for i, label in self.tags.items()])
+        if (method, path) == ("POST", "/api/v3/tag"):
+            if body["label"] in self.tags.values():
+                return _json(400, {})
+            tag_id = len(self.tags) + 1
+            self.tags[tag_id] = body["label"]
+            return _json(201, {"id": tag_id, "label": body["label"]})
         if (method, path) == ("GET", "/api/v3/queue/details"):
             return _json(200, [r for r in self.queue.values() if r.get(self.OF) == int(params[self.OF])])
         if method == "DELETE" and path.startswith("/api/v3/queue/"):
@@ -170,7 +179,7 @@ class FakeRadarr(ArrQueue):
         return movie
 
     def route(self, method, path, params, body, request) -> httpx.Response:
-        queued = self.queue_route(method, path, params)
+        queued = self.arr_route(method, path, params, body)
         if queued is not None:
             return queued
         if (method, path) == ("GET", "/api/v3/system/status"):
@@ -285,7 +294,7 @@ class FakeSonarr(ArrQueue):
         self._refresh(self.series[series_id])
 
     def route(self, method, path, params, body, request) -> httpx.Response:
-        queued = self.queue_route(method, path, params)
+        queued = self.arr_route(method, path, params, body)
         if queued is not None:
             return queued
         if (method, path) == ("GET", "/api/v3/system/status"):

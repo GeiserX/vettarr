@@ -147,8 +147,6 @@ class DeliveryCase(unittest.TestCase):
             mock.patch.object(scheduler, "qbt", self.qbt),
             mock.patch.object(search_service, "qbittorrent", self.qbt),
             mock.patch.object(ingest, "TORRENTS_DIR", self.torrents),
-            mock.patch.dict(scheduler._unanswered, clear=True),
-            mock.patch.dict(scheduler._missing, clear=True),
             mock.patch.dict(retry._down, clear=True),
             mock.patch.object(retry, "uniform", lambda low, _high: low),
         ):
@@ -661,7 +659,7 @@ class DownloadClientPathTests(DeliveryCase):
 
         async def added(_ref):
             item.status = ItemStatus.DOWNLOADING
-            self.store.put(Download(media_item_id=item.id, qbittorrent_hash="abc", status=DownloadStatus.DOWNLOADING))
+            self.store.put(Download(media_item_id=item.id, qbittorrent_hash="abc", post_pending=True, status=DownloadStatus.DOWNLOADING))
             return "downloading"
 
         self.search_and_download.side_effect = added
@@ -1098,7 +1096,7 @@ class SonarrDeliveryTests(DeliveryCase):
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
         dl = self.download()
         self.assertEqual((dl.delivery_target, dl.remote_id, dl.created_torrent), ("sonarr", "21", True))
-        self.assertEqual(dl.remote_changes, {"series": True, "seasons": [2]})
+        self.assertEqual(dl.remote_changes, {"tvdbId": TVDB_ID, "series": True, "seasons": [2]})
         self.assert_download_client_untouched()
 
     def test_an_episode_post_monitors_its_season(self) -> None:
@@ -1142,7 +1140,7 @@ class SonarrDeliveryTests(DeliveryCase):
         self.assertEqual(command.body, {"name": "SeriesSearch", "seriesId": held["id"]})
         self.assertTrue(self.download().created_torrent)
         # The series flag was on already; season 2 is all this delivery turned on.
-        self.assertEqual(self.download().remote_changes, {"series": False, "seasons": [2]})
+        self.assertEqual(self.download().remote_changes, {"tvdbId": TVDB_ID, "series": False, "seasons": [2]})
 
     def test_a_series_added_between_the_two_calls_is_a_success_too(self) -> None:
         """Sonarr answers 400 to a series it already has, as Radarr does to a movie."""
@@ -1206,6 +1204,52 @@ class OneEpisodeDeliveryTests(DeliveryCase):
 
     def ordered(self) -> int:
         return len(self.sonarr.sent("POST", "/api/v3/series")) + len(self.seerr.sent("POST", "/api/v1/request"))
+
+    def test_an_episode_in_the_stored_season_explains_the_order_once(self) -> None:
+        for deliver, label, season in (
+            (self.SONARR, "Sonarr", "S02E05"), (self.SEERR, "Seerr", "S02E05"), (self.SONARR, "Sonarr", "S02 E05"),
+        ):
+            self.setUp()
+            with self.subTest(label=label, season=season), mock.patch.object(settings, "_config", config(deliver)):
+                item, ref = self.series(season, raw_text="Some Show")
+                self.work(ref)
+                self.assertEqual(self.ordered(), 1)
+                note = f"it is one episode ({season}), and {label} was asked for its whole season"
+                self.assertEqual(self.reasons(item).count(note), 1)
+                item.status, item.error_message = ItemStatus.SEARCHING, OP_APPROVAL
+                self.work(ref)
+                self.assertEqual(self.reasons(item).count(note), 1)
+
+    def test_two_episodes_explain_the_order_too(self) -> None:
+        for deliver, label in ((self.SONARR, "Sonarr"), (self.SEERR, "Seerr")):
+            self.setUp()
+            with self.subTest(label=label), mock.patch.object(settings, "_config", config(deliver)):
+                item, ref = self.series("S02", raw_text="Some.Show.S02E05.S02E06.1080p.WEB-DL")
+                self.work(ref)
+                self.assertEqual(self.reasons(item), [
+                    f"it is only episodes S02E05 S02E06, and {label} was asked for the whole season"])
+
+    def test_an_add_whose_answer_and_tag_were_lost_explains_the_order(self) -> None:
+        self.sonarr.instead[("GET", "/api/v3/tag")] = [httpx.ReadTimeout]
+        self.sonarr.lost.add(("POST", "/api/v3/series"))
+        item, ref = self.series("S02", raw_text="Some.Show.S02E05.1080p.WEB-DL")
+        self.work(ref)
+        self.assertFalse(self.download().created_torrent)
+        self.assertEqual(
+            self.reasons(item), ["it is one episode (S02E05), and Sonarr was asked for its whole season"])
+
+    def test_a_season_sonarr_already_fetched_was_not_ordered(self) -> None:
+        self.sonarr.hold()
+        item, ref = self.series("S02", raw_text="Some.Show.S02E05.1080p.WEB-DL")
+        self.work(ref)
+        self.assertEqual((item.status, self.reasons(item)), (ItemStatus.DOWNLOADING, []))
+
+    def test_a_season_already_in_the_library_was_not_ordered(self) -> None:
+        self.sonarr.hold(files={2: fakes.EPISODES})
+        item, ref = self.series("S02", raw_text="Some.Show.S02E05.1080p")
+        self.work(ref)
+        self.assertEqual(self.ordered(), 0)
+        self.assertEqual(self.reasons(item), ["already in the library (Sonarr)"])
 
     def test_the_policy_s_own_approval_orders_nothing(self) -> None:
         for deliver in (self.SONARR, self.SEERR):
@@ -1685,7 +1729,7 @@ class RadarrCompletionTests(CompletionCase):
         item, ref = self.claimed()
         dl = self.delivered(ref)
         self.radarr.down = httpx.ReadTimeout
-        scheduler._unanswered[dl.id] = scheduler.UNANSWERED_LIMIT - 1
+        dl.unanswered_checks = scheduler.UNANSWERED_LIMIT - 1
         self.poll()
         self.assertEqual(item.status, ItemStatus.ERROR)
         drain()
@@ -1698,7 +1742,7 @@ class RadarrCompletionTests(CompletionCase):
         self.assertIsNotNone(dl.completed_at)
         self.assertEqual([kind for kind, _id, _p in drain()], [events.COMPLETED])
         self.posts.after.assert_awaited_once_with("download", item.id)
-        self.assertEqual(len(self.radarr.writes()), 1)
+        self.assertEqual([c.path for c in self.radarr.writes()], ["/api/v3/tag", "/api/v3/movie"])
 
     def test_live_and_failed_downloads_share_one_outage_check(self) -> None:
         for i in (1, 2, 3):
@@ -1708,14 +1752,14 @@ class RadarrCompletionTests(CompletionCase):
                 status=DownloadStatus.ERROR if i < 3 else DownloadStatus.DOWNLOADING,
             ))
         self.radarr.down = httpx.ConnectError
-        scheduler._unanswered[3] = scheduler.UNANSWERED_LIMIT - 1
+        self.store.all(Download)[-1].unanswered_checks = scheduler.UNANSWERED_LIMIT - 1
         self.poll()
         self.assertEqual(len(self.radarr.calls), 1)
         self.assertEqual([kind for kind, _id, _p in drain()], [events.DELIVERY_FAILED, events.NEEDS_YOU])
         self.radarr.down, self.radarr.accepts = None, "another-key"
         self.poll()
         self.assertEqual(len(self.radarr.calls), 2)
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertFalse(any(d.unanswered_checks for d in self.store.all(Download)))
         self.assertEqual(drain(), [])
 
     def test_an_answer_starts_the_count_again(self) -> None:
@@ -1729,7 +1773,7 @@ class RadarrCompletionTests(CompletionCase):
             self.poll()
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
         self.assertEqual(drain(), [])
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertFalse(any(d.unanswered_checks for d in self.store.all(Download)))
 
     def test_a_target_that_is_down_is_asked_once_a_check_and_after_the_download_client(self) -> None:
         """Each delivered item waited out its own 15 s timeout before any torrent was read."""
@@ -1751,7 +1795,7 @@ class RadarrCompletionTests(CompletionCase):
         self.assertEqual(seen, [0])
         self.assertEqual(len(self.radarr.calls) - asked, 1)
         # Both items were left unanswered, the one that was not asked too.
-        self.assertEqual(sorted(scheduler._unanswered.values()), [1, 1])
+        self.assertEqual([d.unanswered_checks for d in self.store.all(Download) if d.unanswered_checks], [1, 1])
 
     def test_a_rejection_during_the_poll_is_not_reported_as_completed(self) -> None:
         item, ref = self.claimed()
@@ -2098,10 +2142,10 @@ class SeerrCompletionTests(CompletionCase):
         for _ in range(scheduler.UNANSWERED_LIMIT - 1):
             self.poll()
         self.assertEqual(item.status, ItemStatus.DOWNLOADING)
-        self.assertEqual(scheduler._unanswered, {dl.id: scheduler.UNANSWERED_LIMIT - 1})
+        self.assertEqual(dl.unanswered_checks, scheduler.UNANSWERED_LIMIT - 1)
         self.seerr.down = None
         self.poll()
-        self.assertEqual(scheduler._unanswered, {})
+        self.assertFalse(any(d.unanswered_checks for d in self.store.all(Download)))
         self.assertEqual(drain(), [])
         self.assertEqual(len(self.seerr.writes()), 1)
         self.posts.after.assert_not_awaited()
@@ -2176,7 +2220,7 @@ class RejectTests(CompletionCase):
         self.delivered(ref)
         result = self.reject()
         self.assertEqual(self.radarr.writes(), [])
-        self.assertIn("Radarr had it before this item did", result.message)
+        self.assertIn("Radarr has it, but nothing shows that this item added it", result.message)
 
     def test_sonarr_stops_monitoring_the_seasons_the_post_named(self) -> None:
         _item, ref = self.series("S02")
@@ -2216,7 +2260,7 @@ class RejectTests(CompletionCase):
         self.assertEqual(self.flags(), before)
         self.assertIn("Sonarr no longer monitors seasons 2 and 3", result.message)
         self.assertEqual(self.sonarr.sent("DELETE"), [])
-        self.assertEqual(dl.remote_changes, {"series": False, "seasons": [2, 3]})
+        self.assertEqual(dl.remote_changes, {"tvdbId": TVDB_ID, "series": False, "seasons": [2, 3]})
 
     def test_a_series_flag_this_delivery_turned_on_goes_off_again(self) -> None:
         self.sonarr.hold(monitored=False, monitored_seasons=(1,))
@@ -2233,7 +2277,7 @@ class RejectTests(CompletionCase):
         self.delivered(ref)
         result = self.reject()
         self.assertEqual(self.sonarr.writes(), [])
-        self.assertIn("Sonarr had it before this item did", result.message)
+        self.assertIn("Sonarr has it, but nothing shows that this item added it", result.message)
 
     def test_approving_again_keeps_what_the_first_hand_over_made(self) -> None:
         """The second hand-over finds the movie monitored and wrote "not this item's"."""
@@ -2368,7 +2412,7 @@ class SeerrRejectTests(CompletionCase):
         self.delivered(ref)
         result = run(actions.reject(1, None))
         self.assertEqual(self.seerr.sent("DELETE"), [])
-        self.assertIn("Seerr had it before this item did", result.message)
+        self.assertIn("Seerr has it, but nothing shows that this item added it", result.message)
 
 
 class BackToTheDownloadClientTests(CompletionCase):
@@ -2748,7 +2792,7 @@ class DeliveryMigrationTests(unittest.TestCase):
         cfg = AlembicConfig()
         cfg.set_main_option("script_location", str(_ROOT / "alembic"))
         scripts = ScriptDirectory.from_config(cfg)
-        self.assertEqual(scripts.get_heads(), ["0006_retries_and_named_title"])
+        self.assertEqual(scripts.get_heads(), ["0008_torrent_post"])
 
 
 if __name__ == "__main__":

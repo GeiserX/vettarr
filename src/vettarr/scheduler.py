@@ -39,14 +39,9 @@ _FIRST_SEERR_POLL = timedelta(seconds=20)
 # Long enough for a restart or an upgrade of the target, short enough that a
 # rotated API key is not a silent stall.
 UNANSWERED_LIMIT = 12
-# Download id -> checks in a row its target, the download client too, left
-# unanswered. In memory: a restart starts the hour again.
-_unanswered: dict[int, int] = {}
 # How many checks in a row the download client may answer without the torrent
 # before a person is told: one that restarts lists its torrents bit by bit.
 MISSING_LIMIT = 3
-# Download id -> checks in a row that answered without its torrent.
-_missing: dict[int, int] = {}
 
 
 def keep_alive_wait(
@@ -129,7 +124,10 @@ async def _complete(dl: Download, *, reason: str | None = None) -> bool:
         live = await session.execute(
             update(Download)
             .where(*delivery.same_delivery(dl), Download.status == DownloadStatus.DOWNLOADING)
-            .values(status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc))
+            .values(
+                status=DownloadStatus.COMPLETED, progress=1.0, completed_at=datetime.now(timezone.utc),
+                unanswered_checks=None, missing_checks=None,
+            )
             .returning(Download.id)
         )
         done = live.scalar_one_or_none() is not None and await _complete_item(session, dl.media_item_id, reason=reason)
@@ -137,18 +135,29 @@ async def _complete(dl: Download, *, reason: str | None = None) -> bool:
     return done
 
 
+async def _record_check(dl: Download, *, unanswered: int | None = None, missing: int | None = None) -> None:
+    """Only this delivery can inherit its last check. Skip writes on a healthy run."""
+    if (dl.unanswered_checks, dl.missing_checks) == (unanswered, missing):
+        return
+    async with async_session() as session:
+        await session.execute(
+            update(Download)
+            .where(*delivery.same_delivery(dl), Download.status == DownloadStatus.DOWNLOADING)
+            .values(unanswered_checks=unanswered, missing_checks=missing)
+        )
+        await session.commit()
+
+
 async def _left_unanswered(dl: Download, exc: Exception) -> None:
     """The target could not be asked. After ``UNANSWERED_LIMIT`` checks in a row, a person is told."""
     # Silence does not say that the torrent is missing.
-    _missing.pop(dl.id, None)
-    count = _unanswered.get(dl.id, 0) + 1
+    count = (dl.unanswered_checks or 0) + 1
     if count < UNANSWERED_LIMIT:
-        _unanswered[dl.id] = count
+        await _record_check(dl, unanswered=count)
         log.warning(
             "Could not ask %s about item %d (%d in a row): %s", _target(dl), dl.media_item_id, count, exc,
         )
         return
-    _unanswered.pop(dl.id, None)
     await delivery.stalled(dl, delivery.RemoteState(
         problem=f"{delivery.SILENT} for {count} checks in a row, an hour ({exc})",
     ))
@@ -184,7 +193,7 @@ async def _check(dl: Download, posts, silent: dict[str, Exception], about) -> No
         if target in delivery.REMOTE:
             await _settle(dl, await delivery.poll(dl, about=about), posts)
         else:
-            await _check_torrent(dl)
+            await _check_torrent(dl, posts)
     except retry.HandoverError as exc:
         _note_silence(target, exc, silent)
         await _left_unanswered(dl, exc)
@@ -195,7 +204,6 @@ async def _settle(dl: Download, state: delivery.RemoteState, posts) -> None:
     if state.failed_request is not None:
         # Before the silence is over: a Seerr that answers and takes no write is still counted.
         state = await delivery.ask_seerr_again(dl, state)
-    _unanswered.pop(dl.id, None)
     if state.done:
         if await _complete(dl):
             await delivery.completed(dl)
@@ -203,6 +211,8 @@ async def _settle(dl: Download, state: delivery.RemoteState, posts) -> None:
             log.info("%s has the files of item %d", dl.delivery_target, dl.media_item_id)
     elif state.problem:
         await delivery.stalled(dl, state)
+    else:
+        await _record_check(dl)
 
 
 async def check_delivery(dl: Download, posts=None) -> None:
@@ -224,20 +234,17 @@ async def _progress(dl: Download) -> float | None:
         raise retry.failure_of(delivery.LABELS[delivery.QBITTORRENT], exc) from None
 
 
-async def _check_torrent(dl: Download) -> None:
+async def _check_torrent(dl: Download, posts=None) -> None:
     """A torrent in the download client: its progress, its end, or that it will not get there."""
-    seen = _missing.pop(dl.id, 0)
     try:
         progress = await _progress(dl)
     except BrokenTorrent as exc:
-        # An answer too: the hour of silence starts again.
-        _unanswered.pop(dl.id, None)
         await delivery.stalled(dl, delivery.RemoteState(problem=str(exc)))
         return
-    _unanswered.pop(dl.id, None)
     if progress is None:
-        if seen + 1 < MISSING_LIMIT:
-            _missing[dl.id] = seen + 1
+        count = (dl.missing_checks or 0) + 1
+        if count < MISSING_LIMIT:
+            await _record_check(dl, missing=count)
             return
         if await delivery.film_in_library(dl.media_item_id):
             reason = "the torrent left the download client, and the library has the film"
@@ -250,6 +257,8 @@ async def _check_torrent(dl: Download) -> None:
             "the item again, because that downloads it again; or reject it",
         ))
         return
+    if dl.post_pending and posts is not None:
+        await delivery.release_post(dl.media_item_id, posts, dl.qbittorrent_hash, download=dl)
     if progress >= 1.0:
         if await _complete(dl):
             log.info("Download complete for item %d", dl.media_item_id)
@@ -259,7 +268,7 @@ async def _check_torrent(dl: Download) -> None:
         await session.execute(
             update(Download)
             .where(*delivery.same_delivery(dl), Download.status == DownloadStatus.DOWNLOADING)
-            .values(progress=progress)
+            .values(progress=progress, unanswered_checks=None, missing_checks=None)
         )
         await session.commit()
 
@@ -329,7 +338,14 @@ async def _recover(posts, live: set[int], silent: dict[str, Exception]) -> None:
             )
             if moved.scalar_one_or_none() is None:
                 continue  # Closing the session rolls back the item update too.
+            # This answer may be the first sight of the torrent and its last.
+            release = (
+                target == delivery.QBITTORRENT and dl.post_pending and posts is not None
+                and await delivery._spare(session, dl.media_item_id, dl.qbittorrent_hash, dl)
+            )
             await session.commit()
+        if release:
+            await delivery._on_download(dl.media_item_id, posts, dl.qbittorrent_hash)
         if not state.done:
             continue
         await delivery.completed(dl)
@@ -348,9 +364,6 @@ async def _check_downloads(posts=None) -> None:
     about = await delivery.subjects(dl for dl in downloads if dl.delivery_target in delivery.REMOTE)
 
     live = {dl.id for dl in downloads}
-    for counted in (_unanswered, _missing):
-        for gone in [dl_id for dl_id in counted if dl_id not in live]:
-            del counted[gone]
     silent: dict[str, Exception] = {}
     # The download client's torrents first: a target that is down must not
     # hold up reading their progress.

@@ -292,11 +292,36 @@ class SonarrOutageTests(KeepTryingCase):
         self.turn()
         self.assert_settled(item, ItemStatus.DOWNLOADING)
         dl = self.download()
-        self.assertEqual((dl.created_torrent, dl.remote_changes), (True, {"series": True, "seasons": [2]}))
+        self.assertEqual((dl.created_torrent, dl.remote_changes), (True, {"tvdbId": fakes.TVDB_ID, "series": True, "seasons": [2]}))
         self.assertEqual(len(self.sonarr.sent("POST", self.SERIES)), 1)
 
-    def test_only_a_series_from_the_lost_try_is_this_item_s(self) -> None:
-        for hours, ours in (0, True), (1, False):
+    def test_a_season_sonarr_lists_since_the_lost_add_does_not_shrink_the_record(self) -> None:
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                self.setUp()
+                item = self.approved_series()
+                item.season, item.raw_text = None, "Some Show 1080p WEB-DL"
+                self.sonarr.lost.add(("POST", self.SERIES))
+                silence = delivery.DeliveryError("Sonarr did not answer in time", unanswered=True)
+                with mock.patch.object(self.clients["sonarr"], "find", mock.AsyncMock(side_effect=[None, silence])):
+                    self.turn()
+                self.assert_waits(item, 30)
+                series = self.sonarr.series[21]
+                series["seasons"].append({"seasonNumber": 4, "monitored": False})
+                if refused:
+                    self.sonarr.instead[("PUT", f"{self.SERIES}/21")] = [httpx.ConnectError]
+                    due(item)
+                    self.turn()
+                due(item)
+                self.turn()
+                self.assert_settled(item, ItemStatus.DOWNLOADING)
+                self.assertTrue(series["seasons"][4]["monitored"])
+                self.assertTrue(run(actions.reject(item.id, self.posts)).ok)
+                self.assertFalse(series["monitored"])
+                self.assertEqual([s["seasonNumber"] for s in series["seasons"] if s["monitored"]], [])
+
+    def test_the_date_of_a_series_never_proves_ownership(self) -> None:
+        for hours in (0, 1):
             with self.subTest(hours=hours):
                 self.setUp()
                 item = self.approved_series()
@@ -308,8 +333,7 @@ class SonarrOutageTests(KeepTryingCase):
                 due(item)
                 self.turn()
                 dl = self.download()
-                self.assertEqual((dl.created_torrent, dl.remote_changes),
-                                 (ours, {"series": True, "seasons": [2]} if ours else None))
+                self.assertEqual((dl.created_torrent, dl.remote_changes), (False, None))
 
     def test_seasons_turned_on_before_the_silence_stay_this_item_s(self) -> None:
         self.sonarr.hold(monitored_seasons=(1,))
@@ -320,7 +344,7 @@ class SonarrOutageTests(KeepTryingCase):
         due(item)
         self.turn()
         self.assert_settled(item, ItemStatus.DOWNLOADING)
-        self.assertEqual(self.download().remote_changes, {"series": False, "seasons": [2]})
+        self.assertEqual(self.download().remote_changes, {"tvdbId": fakes.TVDB_ID, "series": False, "seasons": [2]})
         self.assertEqual(len(self.sonarr.sent("POST", "/api/v3/command")), 2)
 
     def test_a_search_sonarr_refuses_leaves_the_seasons_on_record(self) -> None:
@@ -399,7 +423,9 @@ class DownloadClientCase(KeepTryingCase):
             *(mock.patch.object(module, "qbittorrent", qbt) for module in (search_jobs, search_service)),
             mock.patch.object(scheduler, "qbt", qbt),
             # What the post waits for has its own tests, and real seconds.
-            mock.patch.object(search_jobs, "_download_confirmed", mock.AsyncMock(return_value=True)),
+            mock.patch.object(search_jobs, "_download_confirmed", mock.AsyncMock(side_effect=lambda item_id: next(
+                d.qbittorrent_hash for d in self.store.all(Download) if d.media_item_id == item_id
+            ))),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

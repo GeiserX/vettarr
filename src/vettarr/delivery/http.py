@@ -130,6 +130,45 @@ class Api:
             ) from None
 
 
+class ArrClient:
+    """Proof of an add, shared by the Radarr and Sonarr v3 APIs."""
+
+    _api: Api
+
+    async def _find_tag(self) -> dict[str, Any] | None:
+        tags = await self._api.request("GET", "/api/v3/tag")
+        if not isinstance(tags, list):
+            raise DeliveryError(f"{self._api.name} did not return its tags")
+        return next((t for t in tags if isinstance(t, dict) and t.get("label") == "vettarr"), None)
+
+    async def tag_for_add(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Only a lost add needs the tag. Never let a tag failure stop the add."""
+        if dryrun.active():
+            return {}
+        try:
+            tag = await self._find_tag()
+            if tag is None:
+                try:
+                    tag = await self._api.request("POST", "/api/v3/tag", json={"label": "vettarr"})
+                except DeliveryError as exc:
+                    if exc.status not in (400, 409):
+                        return {}
+                    # Another add may have created the tag after our GET.
+                    tag = await self._find_tag()
+        except DeliveryError:
+            return {}
+        if not isinstance(tag, dict) or tag.get("label") != "vettarr":
+            return {}
+        tag_id = tag.get("id")
+        if type(tag_id) is not int or tag_id <= 0:
+            return {}
+        # Attach it in the POST itself. A later PUT could tag someone else's entry.
+        tags = entry.get("tags") or []
+        if tag_id not in tags:
+            entry["tags"] = [*tags, tag_id]
+        return {"tag": tag_id}
+
+
 async def arr_profile_id(api: Api, wanted: str | int | None) -> int:
     """The quality profile id Radarr and Sonarr want, from an id or a name.
 

@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from vettarr.delivery.http import Api, DeliveryError, arr_cancel, arr_profile_id, arr_queue, arr_version
+from vettarr.delivery.http import Api, ArrClient, DeliveryError, arr_cancel, arr_profile_id, arr_queue, arr_version
 
 
 def season_numbers(series: dict[str, Any]) -> list[int]:
@@ -59,7 +59,7 @@ def _with_seasons(series: dict[str, Any], wanted: list[int] | None, monitored: b
     ]
 
 
-class SonarrClient:
+class SonarrClient(ArrClient):
     def __init__(self, url: str, api_key: str, http: httpx.AsyncClient | None = None) -> None:
         self._api = Api("Sonarr", url, {"X-Api-Key": api_key}, http)
 

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
+import delivery_fakes as fakes
 import httpx
 import test_actions
 import test_no_request_lost as lost
@@ -26,6 +27,7 @@ from vettarr.checker.imdb_client import ParentsGuide
 from vettarr.checker.tmdb_client import TMDBClient
 from vettarr.config import runtime, settings
 from vettarr.config.schema import Config
+from vettarr.delivery.radarr import RadarrClient
 from vettarr.models import (
     OP_RECHECK,
     ContentCheck,
@@ -310,6 +312,37 @@ class RefusalTests(SetMatchCase):
 
 
 class ChosenTests(SetMatchCase):
+    async def test_a_delivered_film_is_stopped_after_its_match_was_corrected(self) -> None:
+        """Radarr gave up, a person looked for a release, saw the wrong match, corrected it and rejected the item."""
+        server = fakes.FakeRadarr()
+        server.catalog[WRONG] = fakes.radarr_lookup(WRONG, "Harbour Lights Forever")
+        client = RadarrClient("http://radarr:7878", fakes.API_KEY, http=server.http())
+        self.addAsyncCleanup(client.close)
+        for name, value in (("async_session", self.session), ("client_for", lambda *_args: client)):
+            self.patch(delivery, name, value)
+        cfg = config().model_dump(mode="json")
+        cfg["integrations"] = {"tmdb": {"api_key": "k"}, "radarr": {
+            "url": "http://radarr:7878", "api_key": fakes.API_KEY, "root_folder": "/movies", "quality_profile": 4}}
+        cfg["deliver"], cfg["providers"] = {"movie": "radarr"}, []
+        self.use(Config.model_validate(cfg))
+        item_id = await self.mismatched(S.APPROVED, reviewed_at=datetime.now(timezone.utc))
+        [ref] = await search_jobs._claim_approved_items(1)
+        self.assertEqual(await delivery.deliver(ref, download_client=mock.AsyncMock()), delivery.DELIVERED)
+        async with self.session() as session:
+            download = (await session.execute(select(Download).where(Download.media_item_id == item_id))).scalar_one()
+        await delivery.stalled(download, delivery.RemoteState(problem="it does not answer"))
+        async with self.session() as session:
+            # What a search that found releases leaves behind.
+            await session.execute(update(MediaItem).values(status=S.PENDING_REVIEW, error_message=None, reviewed_at=None))
+            await session.commit()
+        result = await actions.set_match(item_id, str(RIGHT))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual((await self.check(item_id)).tmdb_id, RIGHT)
+        server.enqueue(501, movieId=11)
+        result = await actions.reject(item_id, None)
+        self.assertFalse(server.movies[11]["monitored"], result.message)
+        self.assertEqual(server.queue, {})
+
     DATABASE = "set_match_chosen_probe"
 
     async def test_the_policy_decides_on_the_new_title(self) -> None:
