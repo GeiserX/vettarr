@@ -12,7 +12,7 @@
 name: vettarr-demo
 services:
   app:
-    image: drumsergio/vettarr:1.6.0
+    image: drumsergio/vettarr:1.7.0
     command: ["vettarr", "demo-seed", "--serve", "--bind", "0.0.0.0"]   # published on this machine only, below
     ports:
       - "127.0.0.1:4850:4850"
