@@ -514,7 +514,7 @@ async def _to_radarr(item: Any, config: Config) -> Handed:
     turned_on = marked is not None and marked.remote_id == str(movie["id"])
     if movie.get("monitored") and not turned_on:
         ours = marked is not None and await _made_by(item.id, RADARR, movie, marked.changes)
-        return Handed(remote_id=movie["id"], created=ours, changes=changes if ours else None)
+        return Handed(remote_id=movie["id"], created=ours, changes=changes)
     # There, with no file, and nobody is looking for one, or an earlier try
     # turned it on and its search was not answered.
     if not movie.get("monitored"):
@@ -588,7 +588,7 @@ async def _to_sonarr(item: Any, config: Config) -> Handed:
         await _unmark(item, {"remote_id": str(series["id"]), "remote_changes": proven, "started_at": retry.now()})
         changes = merged_changes(proven, changes)
     if not off["series"] and not off["seasons"] and not turned_on:
-        return Handed(remote_id=series["id"], created=ours, changes=changes if ours else None)
+        return Handed(remote_id=series["id"], created=ours, changes=changes)
     if off["series"] or off["seasons"]:
         await _turn_on(item, SONARR, series["id"], client.monitor(series, wanted), changes)
     await client.search(series["id"])

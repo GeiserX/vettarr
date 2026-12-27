@@ -183,6 +183,29 @@ class SomebodyElsesTests(kt.KeepTryingCase):
                 record_delivery(dl, "sonarr", 21, then is not None, then)
                 self.assertEqual((dl.created_torrent, dl.remote_changes), (True, kept))
 
+    def test_another_title_under_the_same_id_ends_what_the_first_hand_over_claimed(self) -> None:
+        """The match was corrected and the library rebuilt, and the new title was there already."""
+        for target in ("radarr", "sonarr"):
+            with self.subTest(target=target):
+                self.setUp()
+                if target == "radarr":
+                    item = self.approved()
+                    self.turn()
+                    entry, key = self.radarr.movies[11], "tmdbId"
+                else:
+                    item, entry = self.delivered_series()
+                    key = "tvdbId"
+                # The row of the first title, and the entry that now has the id it had.
+                self.download().remote_changes = {**self.download().remote_changes, key: 70001}
+                item.status, self.download().status = ItemStatus.ERROR, DownloadStatus.ERROR
+                self.assertTrue(run(actions.approve(item.id)).ok)
+                kt.due(item)
+                self.turn()
+                self.assertEqual(item.status, ItemStatus.DOWNLOADING, item.error_message)
+                self.assertEqual((self.download().created_torrent, self.download().remote_changes), (False, None))
+                run(actions.reject(item.id, self.posts))
+                self.assertTrue(entry["monitored"])
+
     def test_what_nothing_proves_is_said_in_words_that_fit_both_cases(self) -> None:
         said = "Radarr has it, but nothing shows that this item added it, so it is left as it is."
         self.radarr.hold(has_file=False)
