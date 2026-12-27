@@ -426,6 +426,14 @@ class TargetChangedBetweenTriesTests(kt.KeepTryingCase):
                     self.assertIs(self.download().created_torrent, False)
                 self.assertIn("Radarr was asked for it before and never answered, so it may have it", said)
 
+    def test_a_lost_answer_is_still_said_after_the_tries_ran_out(self) -> None:
+        item = self.approved()
+        SomebodyElsesTests.give_up(self, item, self.radarr, ("POST", "/api/v3/movie"), httpx.ReadTimeout)
+        self.assertTrue(run(actions.approve(item.id)).ok)
+        said = self.after_the_change(item, {"movie": "none"})
+        self.assertEqual(item.status, ItemStatus.COMPLETED, item.error_message)
+        self.assertIn("Radarr was asked for it before and never answered, so it may have it", said)
+
     def test_what_a_try_did_turn_on_stays_this_item_s_to_take_back(self) -> None:
         movie = self.radarr.hold(has_file=False, monitored=False)
         item = self.approved()

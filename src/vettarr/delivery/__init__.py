@@ -343,7 +343,10 @@ async def _made_by(item_id: int, target: str, entry: dict[str, Any], changes: di
                 or_(Download.remote_id == str(entry["id"]), Download.remote_id.is_(None)),
             )
         )
-        return not any(known or (theirs or {}).get(key) == entry[key] for known, theirs in others.all())
+        # A row on this very entry counts unless it names another title: a rebuilt library used the id again.
+        return not any(
+            (theirs or {}).get(key, entry[key] if known else None) == entry[key] for known, theirs in others.all()
+        )
 
 
 async def _mark(
@@ -416,11 +419,14 @@ async def _leave_target(item: Any, target: str) -> None:
         ).scalar_one_or_none()
         if not held_by(row, OP_APPROVAL):
             raise retry.ClaimLost(f"item {item.id}")
-        if dl is None or dl.status != DownloadStatus.PENDING or dl.delivery_target not in {*REMOTE} - {target}:
+        if dl is None or dl.delivery_target not in {*REMOTE} - {target}:
+            return
+        # A mark whose tries ran out (`forget_marks`) is one that was never answered too.
+        if dl.status != DownloadStatus.PENDING and (dl.status, dl.started_at) != (DownloadStatus.ERROR, None):
             return
         label = LABELS[dl.delivery_target]
         note = f"{label} was asked for it before and never answered, so it may have it. Look in {label}"
-        if not _in_doubt(dl):
+        if dl.started_at is not None:
             note = f"{label} has it from an earlier try, and may still fetch it"
         await forget_marks(session, [item.id])
         dl.status = DownloadStatus.ERROR
@@ -454,6 +460,14 @@ async def _turn_on(
     if before is not None:
         # Done, whatever becomes of the search after it.
         await _unmark(item, {"started_at": retry.now()})
+        async with async_session() as session:
+            row = await session.get(MediaItem, item.id)
+        if row is not None and row.status == ItemStatus.REJECTED:
+            # Rejected while this was asked, so the rejection was undone just now. A search that fails must not hide it.
+            await _undo(
+                item.id, row.origin_key, target, entry_id, Handed(remote_id=entry_id, created=True, changes=changes),
+            )
+            raise retry.ClaimLost(f"item {item.id}")
 
 
 async def _add_once(

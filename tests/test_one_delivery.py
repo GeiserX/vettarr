@@ -889,6 +889,40 @@ class TwoItemsOneEntryTests(OneDeliveryCase):
                 await self.assert_left(first)
                 self.assert_goes_on(target, other)
 
+    async def test_an_old_item_of_another_title_under_the_same_id_claims_nothing(self) -> None:
+        """A rebuilt library counts its ids from one again."""
+        for target, mine, _ in self.CASES:
+            with self.subTest(target=target):
+                await self.asyncSetUp()
+                first = await self.lost(target, mine, arrives=True)
+                key = delivery._TITLE_ID[target]
+                old = {
+                    **self.movie(), "delivery_target": target, "remote_id": str(self.entry(target)["id"]),
+                    "status": D.COMPLETED, "remote_changes": {key: 70001},
+                }
+                await self.put(S.COMPLETED, download=old)
+                await self.reject(first)
+                self.assertFalse(self.entry(target)["monitored"])
+
+    async def test_monitoring_turned_on_after_the_rejection_is_turned_off_again(self) -> None:
+        """The answer came after the item was rejected, and then the search failed."""
+        server, client = self.servers["radarr"], self.clients["radarr"]
+        server.hold(has_file=False, monitored=False)
+        server.instead[("POST", "/api/v3/command")] = [httpx.ReadTimeout]
+        item_id = await self.approved("radarr")
+        put = client.set_monitored
+
+        async def late(movie, on):
+            if on:
+                await self.released(item_id)
+                await self.reject(item_id)
+            return await put(movie, on)
+
+        with mock.patch.object(client, "set_monitored", late):
+            await self.work(item_id)
+        self.assertEqual((await self.statuses(item_id))[0], S.REJECTED)
+        self.assertFalse(self.entry("radarr")["monitored"])
+
     async def test_an_item_that_is_rejected_claims_nothing(self) -> None:
         for target, mine, other in self.CASES:
             with self.subTest(target=target):
